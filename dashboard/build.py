@@ -44,18 +44,26 @@ def relay_usage(relay_dir):
 
 
 def requirement_coverage(repo, spec, code_paths):
-    """要件一覧のうち、指定の位置づけ（例：MVP）の要件が、コード・テストから番号で指されているか"""
+    """要件一覧のうち、指定の位置づけ（例：MVP）の要件の例（「例1：」）に、名前が「R29_1_…」のテストがあるか。
+    要件の番号がどこかに書いてあるだけでは数えない（コメントやほかの例のテストで指していても、例が確かめられたとは限らない）"""
     rows = [l for l in open(f'{repo}/{spec["file"]}') if re.match(r'\| ' + spec['id_pattern'] + r' \|', l)]
-    target = {}
+    examples, titles = {}, {}
     for l in rows:
         c = [x.strip() for x in l.split('|')]
         if len(c) > spec['phase_column'] and c[spec['phase_column']] == spec['phase']:
-            target[c[1]] = c[2]
+            examples[c[1]] = set(re.findall(r'例(\d+)：', l))
+            titles[c[1]] = c[2]
     inc = ' '.join(f"--include='{g}'" for g in spec.get('grep_include', []))
-    out = subprocess.run(f"grep -rhoE '{spec['id_pattern']}' {code_paths} {inc}",
+    out = subprocess.run(f"grep -rhoE '{spec['id_pattern']}_[0-9]+_' {code_paths} {inc}",
                          shell=True, capture_output=True, text=True, cwd=repo).stdout
-    used = set(out.split())
-    return target, [k for k in target if k in used], [k for k in target if k not in used]
+    tested = {}
+    for r, n in re.findall(r'([A-Z]+\d+)_(\d+)_', out):
+        tested.setdefault(r, set()).add(n)
+    n_ex = sum(len(v) for v in examples.values())
+    n_hit = sum(len(v & tested.get(k, set())) for k, v in examples.items())
+    untested = {k: sorted(v - tested.get(k, set())) for k, v in examples.items() if v - tested.get(k, set())}
+    no_example = [k for k, v in examples.items() if not v]
+    return len(examples), n_ex, n_hit, untested, no_example, titles
 
 
 def bars(items, w=560):
@@ -91,10 +99,13 @@ def main(name):
 
     req_card, req_note = '', ''
     if repo and cfg.get('requirements'):
-        target, ref, missing = requirement_coverage(repo, cfg['requirements'], code_paths)
-        req_card = (f'<div class="c"><b>{len(ref)}/{len(target)}</b><span>{e(cfg["requirements"]["phase"])} の要件のうち'
-                    f'コード・テストが番号で指すもの</span></div>')
-        req_note = f'<p><small>番号で指されていない要件：{e("、".join(f"{k} {target[k][:30]}…" for k in missing))}</small></p>'
+        n_req, n_ex, n_hit, untested, no_example, titles = requirement_coverage(repo, cfg['requirements'], code_paths)
+        phase = e(cfg["requirements"]["phase"])
+        req_card = f'<div class="c"><b>{n_hit}/{n_ex}</b><span>{phase} の要件の例のうち、例のテストがあるもの</span></div>'
+        req_note = ('<p><small>例のテストがまだない：'
+                    + e('、'.join(f'{k} 例{"・".join(v)}（{titles[k][:24]}…）' for k, v in untested.items()) or 'なし')
+                    + f'<br>例がなく数えられない要件（{len(no_example)}/{n_req}）：{e("、".join(no_example))}'
+                    + '<br>例のテストは API・計算の確かめが多く、画面ができたかは上の表で見る。</small></p>')
 
     def items(xs):
         return ''.join(f'<li>{e(x[:160])}</li>' for x in xs) or '<li>なし</li>'
