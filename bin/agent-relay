@@ -18,7 +18,8 @@
 #   <案件>/prompt.md      … 案件の指示（共通の指示の「この案件の約束」に続ける）
 #   <案件>/queue.md       … 順番。<案件>/state … 状態。<案件>/log/ … stream-json。<案件>/usage.tsv
 # 試すときは AGENT_RELAY_HOME=別のフォルダ で全部を分ける。
-# 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、IDLE_KILL=秒
+# 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、IDLE_KILL=秒、
+#           MAX_FAILS=回（区切りを終えられないのが何回続いたら止めるか。既定2。使用量の上限を待って続けるなら大きく。30分ごとにやり直す）
 set -u
 HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
 
@@ -288,7 +289,7 @@ for i in $(seq 1 "$MAX"); do
       notify "$NAME" "$ITEM が終わった（コミット $COMMITS 件）$USUM：$(git log -1 --format=%s | cut -c1-50)$EXTRA" ;;
     *)
       FAILS=$((FAILS + 1))
-      if [ "$FAILS" -ge 2 ]; then notify "$NAME" "2回続けて区切りを終えられなかった（終了コード $RC）。ログを見て"; exit 3; fi
+      if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then notify "$NAME" "${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード $RC）。ログを見て"; exit 3; fi
       echo "区切りを終えられなかった（終了コード $RC。使用量の上限かもしれない）。30分待ってやり直す"
       sleep 1800 ;;
   esac
