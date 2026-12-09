@@ -15,19 +15,78 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `bin/agent-relay` | ループ本体 | 入れる |
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
 | `tools/<案件>/` | 案件ごとの道具（ダッシュボード・手元で画面を確かめるスクリプト）。ループは使わない | 入れる |
+| `templates/` | 新しい案件の config・prompt.md・queue.md の見本 | 入れる |
 | `devlog/<案件>.md` | この手法でどれだけの時間と費用で作れたかの記録 | 入れる |
 | `~/.agent-relay/<案件>/` | 案件の設定と動いている状態（config・prompt.md・queue.md・state・log・usage.tsv・回答） | 入れない |
 
 案件の中身（会社の情報）が tools/ と devlog/ に入る。repo は private のままにする。
+
+## 使い方
+
+### 回す・見る・止める
+
+| コマンド | すること |
+|---|---|
+| `agent-relay` | 案件の一覧と状態 |
+| `agent-relay <案件> [数]` | 回す。`queue.md` の「## 次にやる」の一番上から、1項目＝1会話（`claude -p`）で順に進める。数は区切りの上限（既定 6） |
+| `agent-relay <案件> watch` | 今の区切りのログを読みやすく追う（別の端末で） |
+| `agent-relay <案件> status` / `usage` | state と次の項目 ／ 区切りごとの時間・費用・トークン |
+| `agent-relay <案件> stop` | 今の区切りが終わったら止める |
+| `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける） |
+
+長く回すときの形（Claude Code の監督の会話から run_in_background で流すことが多い）：
+
+    caffeinate -is env SKIP_ON_STOP=1 UNTIL=23:30 agent-relay <案件> 30
+
+- `UNTIL=HH:MM`：その時刻を過ぎたら新しい区切りを始めない
+- `SKIP_ON_STOP=1`：止まった項目を「## 止めたもの（人が見る）」に移して次へ（3回続けば全体が止まる）
+- `IDLE_KILL=秒`：区切りが終わったのに裏のプロセスが残って抜けないとき、止めるまでの秒（既定 600）
+
+### queue.md の積み方
+
+1行＝1項目＝1会話。一番上が次の区切り。くわしい決まりは各案件の `queue.md` 冒頭の「## 書き方」（見本は `templates/queue.md`）。
+
+    - Q12 S11 の残り（稼働上限・主な所属）を作る            … 既定のモデル（config の MODEL）
+    - Q37 [Opus] 機能の権限の作り。大きければ分ける          … Opus で回る
+    - Q45 [Opus] [要承認] 権限設計の計画を plans/Q45.md に  … 書いたら STOP して人を待つ
+
+- 番号は「次の番号」から振り、振り直さない。並べ替えは行を動かすだけ
+- 終わった項目は区切りの会話が「## 済んだもの」に移し、コミット・仮で決めたこと・人に聞くことを書く
+- 「## 触らないもの」：人の答えが要るので手を付けないもの。区切りの会話は暫定案で避けて進める
+- モデルを後から変える：`<案件>/models` に `Q12 opus` と1行（[Opus] より優先。Teams から `r Q12 opus` でも書ける）
+- 回っている間に queue.md を人が直すときは、`.new` に書いて `mv` する（読みかけと混ざらないように）
+
+### state（`<案件>/state`）
+
+1行目が状態：`CONTINUE`（次へ）・`RUNNING`（区切りの途中）・`STOP: 理由`（止まった。直したら `CONTINUE` に戻す）・`DONE`（queue が空）。
+2行目からは監督への申し送り（例：`PUBLISH: viewer`）で、区切りの会話は消さない。
+
+### 区切りの会話が従う決まりはどこにあるか
+
+人が読まなくても、区切りの会話はこれを毎回読む。
+
+| ファイル | 中身 |
+|---|---|
+| `common.md` | 全案件の区切りの進め方：inbox の答えの取り込み、暫定案で進める（`decisions.md` に1行）、止めるとき（`git stash` と STOP）、`[要承認]`、終わったら queue・state を直す |
+| `<案件>/prompt.md` | 案件の約束（見本は `templates/prompt.md`） |
+| `<案件>/queue.md` の「## 書き方」 | 番号・並べ方・[Opus] |
+| `bin/agent-relay` の冒頭のコメント | コマンド・config の項目・環境変数・窓口が書くファイル |
+| `desk.md` | 窓口（Teams）の受け答えの表 |
+| `<案件>/supervisor.md`（案件にあれば） | 監督の会話の手順：回し方・終わったら何をするか（公開・問いを人に聞く） |
+
+### 自動で止める・知らせる
+
+- `CODE_PATHS` が変わったのに、レビューのエージェントを呼んでいなければ STOP
+- レビューのモデルが `REVIEW_MODEL` でない・`FLOW_PATTERN` のコマンド（アプリを起こして通す）がないときは通知に ⚠
+- 区切りが終わるたびに macOS の通知と `usage.tsv` に1行
 
 ## ほかの案件で使う
 
 案件ごとに `~/.agent-relay/<名前>/` を作れば、別々に回せる（`agent-relay` だけで案件の一覧と状態が出る）。
 
     mkdir -p ~/.agent-relay/foo
-    # config：REPO=/path/to/repo・MODEL=sonnet・PERMISSION_MODE=auto・CODE_PATHS・FLOW_PATTERN・REVIEW_MODEL（templates/config を見本に）
-    # prompt.md：案件の約束（common.md の「この案件の約束」に続く）
-    # queue.md：「## 次にやる」の下に「- Q01 …」を並べる
+    cp templates/config templates/prompt.md templates/queue.md ~/.agent-relay/foo/
+    # config の REPO、prompt.md の案件の約束、queue.md の「## 次にやる」を書く
     agent-relay foo 10
 
 - 2つの案件を同時に回してもよい（案件ごとに state・log が分かれる）。週の利用の上限は共有なので、合わせて考える

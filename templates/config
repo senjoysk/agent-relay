@@ -1,0 +1,7 @@
+# agent-relay の案件の設定（zsh で読み込む）
+REPO=/path/to/repo
+MODEL=sonnet            # 書き手の既定。項目に [Opus] があれば opus
+PERMISSION_MODE=auto
+CODE_PATHS="src tests"  # ここが変わったのにレビューのエージェントを呼んでいなければ STOP
+FLOW_PATTERN="curl |npm run dev"  # コードが変わったのに、これに当たるコマンド（アプリを起こして通す）がなければ知らせる
+REVIEW_MODEL=opus       # レビューのエージェントがこれ以外のモデルなら知らせる
