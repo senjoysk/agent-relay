@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# agent-relay を使えるようにする。何度実行しても安全（既存のファイルは *.bak.<日時> に退避してからリンク）。
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${AGENT_RELAY_HOME:-$HOME/.agent-relay}"
+STAMP="$(date +%Y%m%d%H%M%S)"
+link() { local src="$REPO/$1" dst="$2"
+  if [[ -L "$dst" && "$(readlink "$dst")" == "$src" ]]; then echo "ok      $dst"; return; fi
+  if [[ -e "$dst" || -L "$dst" ]]; then mv "$dst" "$dst.bak.$STAMP"; echo "backup  $dst -> $dst.bak.$STAMP"; fi
+  ln -s "$src" "$dst"; echo "link    $dst -> $src"; }
+mkdir -p ~/.local/bin "$HOME_DIR"
+link bin/agent-relay ~/.local/bin/agent-relay
+for f in common.md desk.md desk.py; do link "$f" "$HOME_DIR/$f"; done
+command -v jq >/dev/null || echo "注意：jq が要る（brew install jq）"
+command -v claude >/dev/null || echo "注意：Claude Code（claude）が要る"

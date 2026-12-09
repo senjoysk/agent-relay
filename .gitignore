@@ -1,0 +1,3 @@
+# 案件ごとの動いている状態（queue・state・log・回答）は ~/.agent-relay/<案件>/ に置き、ここには入れない
+*.html
+__pycache__/
