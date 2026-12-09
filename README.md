@@ -67,7 +67,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | ファイル | 中身 |
 |---|---|
 | `common.md` | 全案件の区切りの進め方：inbox の答えの取り込み、暫定案で進める（`decisions.md` に1行）、止めるとき（`git stash` と STOP）、`[要承認]`、終わったら queue・state を直す |
-| `<案件>/prompt.md` | 案件の約束（見本は `templates/prompt.md`） |
+| `<案件>/prompt.md` | 案件の約束（見本は `templates/prompt.md`。案件の指示と監督の手順は ~/.agent-relay を別途 private repo 等で管理） |
 | `<案件>/queue.md` の「## 書き方」 | 番号・並べ方・[Opus] |
 | `bin/agent-relay` の冒頭のコメント | コマンド・config の項目・環境変数・窓口が書くファイル |
 | `desk.md` | 窓口（Teams）の受け答えの表 |
