@@ -221,7 +221,8 @@ for i in $(seq 1 "$MAX"); do
   LINE=$(awk '/^## 次にやる/{f=1;next} /^## /{f=0} f && /^- /{print; exit}' "$DIR/queue.md")
   ITEM=$(echo "$LINE" | awk '{print $2}')
   # 窓口からの答え・指示（inbox）があれば、区切りの会話が先に取り込んで一番上に足す項目を行う。名前は inbox にしておく
-  [ -n "$(ls "$DIR"/inbox/*.md(N) 2>/dev/null)" ] && ITEM=inbox && LINE="inbox"
+  # 配列で数える（ls に何も渡らないと今のフォルダを並べて、空でも inbox と見てしまう。12/9 に [Opus] が効かなかった）
+  INBOX=("$DIR"/inbox/*.md(N)); (( ${#INBOX} )) && ITEM=inbox && LINE="inbox"
   M=$MODEL; case "$LINE" in *\[Opus\]*) M=opus ;; esac
   # 窓口（desk）で人が指定したモデル（models の「Q12 opus」）が、queue.md の [Opus] より優先
   MO=$(awk -v it="$ITEM" '$1==it{m=$2} END{print m}' "$DIR/models" 2>/dev/null)
