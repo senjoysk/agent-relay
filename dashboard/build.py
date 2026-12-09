@@ -1,0 +1,151 @@
+"""案件の進み具合と、時間・費用のダッシュボード。
+
+    python3 dashboard/build.py <案件>   → ~/.agent-relay/<案件>/dashboard.html
+
+読むもの：~/.agent-relay/<案件>/{config,queue.md,usage.tsv,log/}・projects/<案件>/dashboard.json・会話の記録
+"""
+import datetime
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+
+from cost import estimate
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+HOME_DIR = os.environ.get('AGENT_RELAY_HOME', os.path.expanduser('~/.agent-relay'))
+e = html.escape
+
+
+def config_repo(relay_dir):
+    m = re.search(r'^REPO=(\S+)', open(f'{relay_dir}/config').read(), re.M)
+    return m.group(1) if m else None
+
+
+def queue_sections(relay_dir):
+    q = open(f'{relay_dir}/queue.md').read()
+
+    def section(name):
+        m = re.search(r'## ' + name + r'.*?\n(.*?)(?=\n## |\Z)', q, re.S)
+        return [l[2:] for l in (m.group(1) if m else '').splitlines() if re.match(r'- [A-Z]+\d+', l)]
+    return section('次にやる'), section('済んだもの'), section('止めたもの')
+
+
+def relay_usage(relay_dir):
+    p = f'{relay_dir}/usage.tsv'
+    rows = [l.split('\t') for l in open(p).read().splitlines()[1:] if l.strip()] if os.path.exists(p) else []
+    by_item = {}
+    for r in rows:
+        by_item[r[1]] = by_item.get(r[1], 0) + float(r[4])
+    return len(rows), sum(float(r[4]) for r in rows), sum(int(r[3]) for r in rows), by_item
+
+
+def requirement_coverage(repo, spec, code_paths):
+    """要件一覧のうち、指定の位置づけ（例：MVP）の要件が、コード・テストから番号で指されているか"""
+    rows = [l for l in open(f'{repo}/{spec["file"]}') if re.match(r'\| ' + spec['id_pattern'] + r' \|', l)]
+    target = {}
+    for l in rows:
+        c = [x.strip() for x in l.split('|')]
+        if len(c) > spec['phase_column'] and c[spec['phase_column']] == spec['phase']:
+            target[c[1]] = c[2]
+    inc = ' '.join(f"--include='{g}'" for g in spec.get('grep_include', []))
+    out = subprocess.run(f"grep -rhoE '{spec['id_pattern']}' {code_paths} {inc}",
+                         shell=True, capture_output=True, text=True, cwd=repo).stdout
+    used = set(out.split())
+    return target, [k for k in target if k in used], [k for k in target if k not in used]
+
+
+def bars(items, w=560):
+    if not items:
+        return ''
+    mx = max(v for _, v in items) or 1
+    return ''.join(f'<div class="b"><span class="l">{e(k)}</span><span class="r" style="width:{v / mx * w:.0f}px"></span>'
+                   f'<span class="v">${v:.2f}</span></div>' for k, v in items)
+
+
+def hm(m):
+    return f'{m // 60}時間{m % 60}分'
+
+
+def main(name):
+    relay_dir = f'{HOME_DIR}/{name}'
+    cfg = json.load(open(f'{ROOT}/projects/{name}/dashboard.json'))
+    repo = config_repo(relay_dir)
+    nxt, done, stopped = queue_sections(relay_dir)
+    n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
+    talk = estimate(relay_dir, cfg.get('claude_projects', []))
+    code_paths = cfg.get('code_paths', 'src tests')
+    commits = subprocess.run(f'git log --oneline -- {code_paths} | wc -l', shell=True,
+                             capture_output=True, text=True, cwd=repo).stdout.strip() if repo else '-'
+
+    scope = cfg.get('scope', [])
+    cnt = {s: sum(1 for i in scope if i['status'] == s) for s in ('done', 'partial', 'todo', 'out')}
+    in_scope = len(scope) - cnt['out']
+    badge = {'done': ('できた', 'ok'), 'partial': ('一部', 'mid'), 'todo': ('未着手', 'ng'), 'out': ('範囲の外', 'out')}
+    scope_rows = ''.join(
+        f'<tr><td>{e(i["code"])}</td><td>{e(i["name"])}</td><td><span class="t {badge[i["status"]][1]}">'
+        f'{badge[i["status"]][0]}</span></td><td>{e(i.get("note", ""))}</td></tr>' for i in scope)
+
+    req_card, req_note = '', ''
+    if repo and cfg.get('requirements'):
+        target, ref, missing = requirement_coverage(repo, cfg['requirements'], code_paths)
+        req_card = (f'<div class="c"><b>{len(ref)}/{len(target)}</b><span>{e(cfg["requirements"]["phase"])} の要件のうち'
+                    f'コード・テストが番号で指すもの</span></div>')
+        req_note = f'<p><small>番号で指されていない要件：{e("、".join(f"{k} {target[k][:30]}…" for k in missing))}</small></p>'
+
+    def items(xs):
+        return ''.join(f'<li>{e(x[:160])}</li>' for x in xs) or '<li>なし</li>'
+    unpriced = '、'.join(f'{m} {v:,}' for m, v in talk['unpriced_tokens'].items() if m != '<synthetic>')
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
+
+    page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><title>{e(cfg.get("title", name))}</title><style>
+body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1100px;color:#1f2328;background:#fff;padding:0 16px}}
+h1{{font-size:22px}} h2{{font-size:17px;margin-top:32px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
+.k{{display:flex;gap:12px;flex-wrap:wrap}} .c{{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:150px}}
+.c b{{display:block;font-size:26px}} .c span{{color:#59636e;font-size:12px}}
+table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom:1px solid #eaeef2;padding:6px;text-align:left;vertical-align:top}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+.b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
+li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
+</style></head><body>
+<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}）</small>
+<h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
+<div class="k">
+<div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
+<div class="c"><b>{cnt["partial"]}</b><span>一部できた</span></div>
+<div class="c"><b>{cnt["todo"]}</b><span>未着手</span></div>
+{req_card}
+<div class="c"><b>{len(done)}</b><span>queue の済んだ区切り</span></div>
+<div class="c"><b>{len(nxt)}</b><span>queue の残り</span></div>
+<div class="c"><b>{commits}</b><span>{e(code_paths)} のコミット</span></div>
+</div>
+<h2>画面・塊ごと</h2><table><tr><th></th><th>名前</th><th>状態</th><th>メモ</th></tr>{scope_rows}</table>
+{req_note}
+<h2>時間</h2><div class="k">
+<div class="c"><b>{hm(talk["active_min"])}</b><span>対話の会話の稼働（5分を超える間は除く）</span></div>
+<div class="c"><b>{hm(relay_min)}</b><span>放置ループ {n_runs} 回（人は見ていない）</span></div>
+</div>
+<h2>費用（USD）</h2><div class="k">
+<div class="c"><b>${relay_usd:.0f}</b><span>放置ループ（実額）</span></div>
+<div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話の会話（推定 ±15%）</span></div>
+<div class="c"><b>≈${relay_usd + talk["usd"]:.0f}</b><span>合計</span></div>
+</div>
+<p><small>対話の会話は、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
+<h3 style="font-size:14px">日ごと（対話の会話の稼働・推定費用）</h3>
+<table><tr><th>日</th><th>稼働</th><th>費用</th></tr>{"".join(f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>' for d in sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"])))}</table>
+<h3 style="font-size:14px">ループの区切りごと</h3>{bars(sorted(by_item.items(), key=lambda x: (not x[0][1:].isdigit(), int(x[0][1:]) if x[0][1:].isdigit() else 0, x[0])))}
+<h2>queue：次にやる</h2><ol>{items(nxt)}</ol>
+<h2>止めたもの（人が見る）</h2><ul>{items(stopped)}</ul>
+</body></html>'''
+    out = f'{relay_dir}/dashboard.html'
+    open(out, 'w').write(page)
+    print(out)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        sys.exit('使い方：python3 dashboard/build.py <案件>')
+    main(sys.argv[1])

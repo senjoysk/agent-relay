@@ -14,12 +14,12 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 |---|---|---|
 | `bin/agent-relay` | ループ本体 | 入れる |
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
-| `tools/<案件>/` | 案件ごとの道具（ダッシュボード・手元で画面を確かめるスクリプト）。ループは使わない | 入れる |
+| `dashboard/` | 進み具合と時間・費用のダッシュボード（全案件で共通。`build.py <案件>`） | 入れる |
 | `templates/` | 新しい案件の config・prompt.md・queue.md の見本 | 入れる |
-| `devlog/<案件>.md` | この手法でどれだけの時間と費用で作れたかの記録 | 入れる |
+| `projects/<案件>/` | 案件ごとの設定と記録：`dashboard.json`（画面の状態など）・`devlog.md`（この手法でどれだけの時間と費用で作れたか）・案件だけの道具（案件固有の確認スクリプトなど）。ループは使わない | 入れる |
 | `~/.agent-relay/<案件>/` | 案件の設定と動いている状態（config・prompt.md・queue.md・state・log・usage.tsv・回答） | 入れない |
 
-案件の中身（会社の情報）が tools/ と devlog/ に入る。repo は private のままにする。
+案件の中身（会社の情報）が projects/ に入る。repo は private のままにする。
 
 ## 使い方
 
@@ -79,6 +79,17 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 - `CODE_PATHS` が変わったのに、レビューのエージェントを呼んでいなければ STOP
 - レビューのモデルが `REVIEW_MODEL` でない・`FLOW_PATTERN` のコマンド（アプリを起こして通す）がないときは通知に ⚠
 - 区切りが終わるたびに macOS の通知と `usage.tsv` に1行
+
+## ダッシュボード（案件の進み具合と、時間・費用）
+
+    python3 /path/to/agent-relay/dashboard/build.py <案件>   # 作り直す（数秒）
+    open ~/.agent-relay/<案件>/dashboard.html                       # 見る
+
+- 開くたびには変わらない。見る前に build.py を流す
+- 材料：`usage.tsv`（ループの実額）・`queue.md`・案件の要件一覧・`~/.claude/projects/` の会話の記録（対話の会話の時間と、推定の費用）
+- 案件ごとの設定は `projects/<案件>/dashboard.json`：題・目的・会話の記録の場所（`~/.claude/projects/` の下のフォルダ名）・要件の番号の数え方（なくてもよい）・画面ごとの「できた／一部／未着手」（scope。これだけは手で直す）。repo の場所は `~/.agent-relay/<案件>/config` の REPO から読む
+- 節目の数字は `projects/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
+- ほかの案件では `projects/<案件>/dashboard.json` を `projects/<案件>/` に写して直すだけで、スクリプトは直さない
 
 ## ほかの案件で使う
 
