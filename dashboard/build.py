@@ -21,8 +21,11 @@ e = html.escape
 
 
 def config_repo(relay_dir):
-    m = re.search(r'^REPO=(\S+)', open(f'{relay_dir}/config').read(), re.M)
-    return m.group(1) if m else None
+    r = subprocess.run(
+        ['zsh', '-fc', 'REPO=""; source "$1" >/dev/null && print -rn -- "$REPO"', '_', f'{relay_dir}/config'],
+        stdout=subprocess.PIPE, text=True, check=True,
+    )
+    return r.stdout or None
 
 
 def queue_sections(relay_dir):
