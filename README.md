@@ -16,10 +16,9 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
 | `dashboard/` | 進み具合と時間・費用のダッシュボード（全案件で共通。`build.py <案件>`） | 入れる |
 | `templates/` | 新しい案件の config・prompt.md・queue.md の見本 | 入れる |
-| `projects/<案件>/` | 案件ごとの設定と記録：`dashboard.json`（画面の状態など）・`devlog.md`（この手法でどれだけの時間と費用で作れたか）・案件だけの道具（案件固有の確認スクリプトなど）。ループは使わない | 入れる |
-| `~/.agent-relay/<案件>/` | 案件の設定と動いている状態（config・prompt.md・queue.md・state・log・usage.tsv・回答） | 入れない |
+| `~/.agent-relay/<案件>/` | 案件の設定・動いている状態・記録：config・prompt.md・queue.md・state・log・usage.tsv・回答・`dashboard.json`（画面の状態など）・`devlog.md`（節目の時間と費用）・案件だけの道具 | 入れない |
 
-案件の中身（会社の情報）が projects/ に入る。repo は private のままにする。
+この repo には道具だけを入れ、案件の中身（会社の情報）と進みは入れない。案件が進んでもコミットは増えない。
 
 ## 使い方
 
@@ -87,9 +86,9 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
 - 開くたびには変わらない。見る前に build.py を流す
 - 材料：`usage.tsv`（ループの実額）・`queue.md`・案件の要件一覧・`~/.claude/projects/` の会話の記録（対話の会話の時間と、推定の費用）
-- 案件ごとの設定は `projects/<案件>/dashboard.json`：題・目的・会話の記録の場所（`~/.claude/projects/` の下のフォルダ名）・要件の番号の数え方（なくてもよい）・画面ごとの「できた／一部／未着手」（scope。これだけは手で直す）。repo の場所は `~/.agent-relay/<案件>/config` の REPO から読む
-- 節目の数字は `projects/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
-- ほかの案件では `projects/<案件>/dashboard.json` を `projects/<案件>/` に写して直すだけで、スクリプトは直さない
+- 案件ごとの設定は `~/.agent-relay/<案件>/dashboard.json`：題・目的・会話の記録の場所（`~/.claude/projects/` の下のフォルダ名）・要件の番号の数え方（なくてもよい）・画面ごとの「できた／一部／未着手」（scope。これだけは手で直す）。repo の場所は `~/.agent-relay/<案件>/config` の REPO から読む
+- 節目の数字は `~/.agent-relay/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
+- ほかの案件では `~/.agent-relay/<見本案件>/dashboard.json` を `~/.agent-relay/<案件>/` に写して直すだけで、スクリプトは直さない
 
 ## ほかの案件で使う
 

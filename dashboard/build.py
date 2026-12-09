@@ -2,7 +2,7 @@
 
     python3 dashboard/build.py <案件>   → ~/.agent-relay/<案件>/dashboard.html
 
-読むもの：~/.agent-relay/<案件>/{config,queue.md,usage.tsv,log/}・projects/<案件>/dashboard.json・会話の記録
+読むもの：~/.agent-relay/<案件>/{config,queue.md,usage.tsv,log/}・dashboard.json・会話の記録
 """
 import datetime
 import html
@@ -80,7 +80,7 @@ def hm(m):
 
 def main(name):
     relay_dir = f'{HOME_DIR}/{name}'
-    cfg = json.load(open(f'{ROOT}/projects/{name}/dashboard.json'))
+    cfg = json.load(open(f'{relay_dir}/dashboard.json'))
     repo = config_repo(relay_dir)
     nxt, done, stopped = queue_sections(relay_dir)
     n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
