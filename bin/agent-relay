@@ -7,26 +7,68 @@
 #   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
 #   agent-relay <案件> status           … state と「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
+#   agent-relay <案件> queue-edit begin|end … ロックと差分で安全に queue.md を直す
+#   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
 #     窓口が書くもの：<案件>/inbox/*.md（区切りの会話への答え・指示）・until（HH:MM）・models（「Q12 opus」）・stop・desk/resume
 #     DESK_INTERVAL=秒（リレーが動いている間。既定 180）・DESK_IDLE=秒（止まっている間。既定 600）
+# 退避ブランチ（relay/stopped/...・relay/leftover/...）からの戻し方（REPO で実行）：
+#   stopped（コミット＋未コミット変更）：git checkout -b restore/<項目> main && git cherry-pick main..<ブランチ>^1 && git stash apply <ブランチ>
+#   stopped（未コミット変更だけ）：      git checkout -b restore/<項目> main && git stash apply <ブランチ>
+#   stopped（コミットだけ）：            git checkout -b restore/<項目> main && git cherry-pick main..<ブランチ>
+#   leftover（main で）：                git stash apply <ブランチ>
 # 置き場所：$AGENT_RELAY_HOME（既定 ~/.agent-relay）
-#   common.md             … 共通の指示（{DIR} を案件のフォルダに置き換える）
+#   common.md             … 共通の指示（{DIR} を案件のフォルダ、{LANE} をレーンのフォルダに置き換える）
 #   <案件>/config         … REPO=・MODEL=（既定のモデル。項目に [Opus] があれば opus）・PERMISSION_MODE=・
+#                           LANES=（既定 1。1 でも lanes/1 の worktree で回す）・LANE_ROOT=（既定 ${REPO}-lanes）・
+#                           LANE_LINK=（REPO から worktree に symlink する相対パスの並び）・
+#                           LANE_SETUP=（worktree を作ったとき1回流すコマンド）・
+#                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
 #                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
 #   <案件>/prompt.md      … 案件の指示（共通の指示の「この案件の約束」に続ける）
-#   <案件>/queue.md       … 順番。<案件>/state … 状態。<案件>/log/ … stream-json。<案件>/usage.tsv
+#   <案件>/queue.md       … 順番。<案件>/state … 状態の要約。<案件>/handover … 申し送り。<案件>/log/ … stream-json。<案件>/usage.tsv
 # 試すときは AGENT_RELAY_HOME=別のフォルダ で全部を分ける。
 # 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、IDLE_KILL=秒、
 #           MAX_FAILS=回（区切りを終えられないのが何回続いたら止めるか。既定2。使用量の上限を待って続けるなら大きく。30分ごとにやり直す）
 set -u
+zmodload zsh/system || { echo "zsh/system が使えない" >&2; exit 1; }
+
 HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
+SCRIPT_DIR=${0:A:h}
+OPS="$SCRIPT_DIR/relay-ops"
 
 notify() { osascript -e "display notification \"$2\" with title \"agent-relay $1\"" 2>/dev/null; echo "$2"; }
+
+with_lock() {
+  local lf=$1; shift
+  local fd rc
+  : >> "$lf"
+  zsystem flock -f fd "$lf" || return 1
+  "$@"
+  rc=$?
+  zsystem flock -u "$fd" 2>/dev/null
+  return $rc
+}
+
+is_relay_pid() {
+  local p=$1 cmd
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  cmd=$(ps -p "$p" -o args= 2>/dev/null)
+  case "$cmd" in *agent-relay*) return 0 ;; *) return 1 ;; esac
+}
+
+kill_tree() {
+  local p=$1 c
+  [ -n "$p" ] || return 0
+  for c in $(pgrep -P "$p" 2>/dev/null); do
+    kill_tree "$c"
+  done
+  kill -TERM "$p" 2>/dev/null
+}
 
 pretty() {
   jq -rR --unbuffered '
@@ -43,12 +85,13 @@ pretty() {
 # result の行から「分・費用・入力/出力トークン」を出す（タブ区切り：分 費用 入力 出力 ターン）
 # result の行は、裏の作業の通知で会話が続くと何回も出る。費用は累計なので最大、ほかは行ごとの分なので足す
 usage_of() {
-  grep '"type":"result"' "$1" | jq -rs '
+  grep '"type":"result"' "$1" 2>/dev/null | jq -rs '
+    if length == 0 then empty else
     [ (map(.duration_ms // 0) | add / 60000 | floor),
       (map(.total_cost_usd // 0) | max | . * 100 | round / 100),
       (map((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)) | add),
       (map(.usage.output_tokens // 0) | add),
-      (map(.num_turns // 0) | add) ] | @tsv' 2>/dev/null
+      (map(.num_turns // 0) | add) ] | @tsv end' 2>/dev/null
 }
 
 # 最後の result のあと、ログが IDLE_KILL 秒動かないのにプロセスが残っていたら止める
@@ -82,9 +125,12 @@ NAME=$1; shift
 DIR=$HOME_DIR/$NAME
 [ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
-MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
+REVIEW_MODEL=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
+LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""
+COUNTERS=""; Q_TAKE=3
 source "$DIR/config"
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
+[ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
 STATE=$DIR/state
 STOPFLAG=$DIR/stop
 mkdir -p "$DIR/log"
@@ -110,15 +156,33 @@ case "${1:-}" in
     touch "$STOPFLAG"; echo "今の区切りが終わったら止める（$STOPFLAG）"; exit 0 ;;
   status)
     echo "state：$(cat "$STATE" 2>/dev/null)"
+    [ -s "$DIR/handover" ] && echo "申し送り：$(tr '\n' ' ' < "$DIR/handover")"
+    if [ -s "$DIR/backoff" ]; then
+      BO=$(cat "$DIR/backoff")
+      NOW=$(date +%s)
+      [ "$BO" -gt "$NOW" ] && echo "backoff：あと $(( (BO - NOW + 59) / 60 )) 分"
+    fi
     awk '/^## 次にやる/{f=1;next} /^## /{f=0} f && /^- /{print "次：" substr($0,1,120); exit}' "$DIR/queue.md"
     exit 0 ;;
   usage)
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"; exit 0 ;;
+  queue-edit)
+    with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "${2:-}"
+    exit $? ;;
+  lock)
+    shift
+    [ "${1:-}" = "--" ] && shift
+    [ $# -gt 0 ] || { echo "コマンドを指定して（例：agent-relay $NAME lock -- <コマンド>）" >&2; exit 2; }
+    with_lock "$DIR/lock" "$@"
+    exit $? ;;
   desk)
     D=$DIR/desk; mkdir -p "$D/log" "$DIR/inbox/done"
     if [ -s "$D/pid" ] && kill -0 "$(cat "$D/pid")" 2>/dev/null; then echo "窓口はもう動いている（pid $(cat "$D/pid")）"; exit 1; fi
     echo $$ > "$D/pid"; trap 'rm -f "$D/pid"; exit 0' INT TERM
     PY=$HOME_DIR/desk.py
+    [ -f "$PY" ] || PY="${SCRIPT_DIR:h}/desk.py"
+    DESK_MD=$HOME_DIR/desk.md
+    [ -f "$DESK_MD" ] || DESK_MD="${SCRIPT_DIR:h}/desk.md"
     FETCH_PROMPT="道具 read_resource を uri 'teams:///chats/48%3Anotes/messages' で1回だけ呼び、結果には触れず「済」とだけ答える。"
     [ -f "$D/usage.tsv" ] || printf "時刻\t段\t費用(USD)\t結果\n" > "$D/usage.tsv"
     echo "窓口を始めた（Teams の自分あてメモ。指示は「r 」で始める）。Ctrl-C で抜ける"
@@ -133,7 +197,7 @@ case "${1:-}" in
       python3 "$PY" messages "$DIR" "$F" || echo "$(date '+%H:%M') Teams を読めなかった（次の回にもう一度）"
       if [ -s "$D/pending.md" ]; then
         mv "$D/pending.md" "$D/sending.md"
-        DP="$(sed -e "s|{DIR}|$DIR|g" -e "s|{REPO}|$REPO|g" "$HOME_DIR/desk.md")
+        DP="$(sed -e "s|{DIR}|$DIR|g" -e "s|{REPO}|$REPO|g" "$DESK_MD")
 
 $(python3 "$PY" snapshot "$DIR")
 
@@ -173,34 +237,28 @@ $(cat "$D/sending.md")"
     done ;;
 esac
 
+# --- ここから取りまとめ本体 ---
+
 MAX=${1:-6}
+POLL_INTERVAL=${POLL_INTERVAL:-20}
+BACKOFF_SEC=${BACKOFF_SEC:-1800}
+MERGE_RETRY_SEC=${MERGE_RETRY_SEC:-60}
+CLAUDE_BIN=${CLAUDE_BIN:-claude}
 FAILS=0
 STOPS=0
+DISPATCHED=0
+DRAINING=0
+STOP_REASON=""
+STOP_EXIT=0
+UNTIL_HIT_MSG=""
+
 # UNTIL=HH:MM … この時刻を過ぎたら新しい区切りを始めない（翌日の時刻も可。始めた区切りは最後まで行う）
 UNTIL_TS=""
 if [ -n "${UNTIL:-}" ]; then
   UNTIL_TS=$(date -j -f "%Y-%m-%d %H:%M" "$(date +%Y-%m-%d) $UNTIL" +%s)
   [ "$UNTIL_TS" -le "$(date +%s)" ] && UNTIL_TS=$((UNTIL_TS + 86400))
 fi
-# SKIP_ON_STOP=1 … 区切りが STOP したら、その項目を「## 止めたもの（人が見る）」に移して次へ進む。3回続けて STOP なら全体を止める
-skip_item() {
-  python3 - "$DIR/queue.md" "$1" "$2" <<'PY'
-import sys,re
-p,item,why=sys.argv[1:4]; s=open(p,encoding='utf-8').read()
-head='## 次にやる\n'
-if head not in s: sys.exit(0)
-a,b=s.split(head,1)
-m=re.search(r'^- '+re.escape(item)+r' .*\n', b, re.M)
-nxt=b.find('\n## ')
-if not m or (nxt!=-1 and m.start()>nxt): sys.exit(0)   # 区切りの会話がもう移した
-line=m.group(0); b=b[:m.start()]+b[m.end():]
-s=a+head+b
-sec='## 止めたもの（人が見る）\n'
-if sec not in s: s=s.replace('## 済んだもの','## 止めたもの（人が見る）\n\n## 済んだもの',1)
-s=s.replace(sec, sec+line.rstrip('\n')+' 【止めた理由：'+why+'】\n',1)
-open(p,'w',encoding='utf-8').write(s)
-PY
-}
+
 # 窓口（desk）が書く until（HH:MM）：書いた時刻のあとで最初に来るその時刻を締めにする（毎回計算し直しても翌日にずれない）
 until_from_file() {
   local f=$DIR/until hm base ts
@@ -211,96 +269,798 @@ until_from_file() {
   [ "$ts" -le "$base" ] && ts=$((ts + 86400))
   echo "$ts"
 }
-if [ -s "$DIR/running.pid" ] && kill -0 "$(cat "$DIR/running.pid")" 2>/dev/null; then echo "リレーはもう動いている（pid $(cat "$DIR/running.pid")）"; exit 1; fi
-echo $$ > "$DIR/running.pid"
-trap 'rm -f "$DIR/running.pid"' EXIT
-PUB=$(sed -n '2,$p' "$STATE" 2>/dev/null)
-cd "$REPO" || exit 1
-[ -f "$DIR/usage.tsv" ] || printf "開始\t項目\tモデル\t分\t費用(USD)\t入力トークン\t出力トークン\tターン\t結果\n" > "$DIR/usage.tsv"
-for i in $(seq 1 "$MAX"); do
-  if [ -e "$STOPFLAG" ]; then rm -f "$STOPFLAG"; notify "$NAME" "止めの印があったので止めた"; exit 4; fi
-  if FTS=$(until_from_file); then
-    if [ "$(date +%s)" -ge "$FTS" ]; then notify "$NAME" "$(head -1 "$DIR/until") を過ぎたので止めた（$((i-1)) 区切り）"; rm -f "$DIR/until"; exit 0; fi
-  elif [ -n "$UNTIL_TS" ] && [ "$(date +%s)" -ge "$UNTIL_TS" ]; then notify "$NAME" "$UNTIL を過ぎたので止めた（$((i-1)) 区切り）"; exit 0; fi
-  PROMPT="$(cat "$HOME_DIR/common.md" "$DIR/prompt.md" | sed "s|{DIR}|$DIR|g")"
-  LINE=$(awk '/^## 次にやる/{f=1;next} /^## /{f=0} f && /^- /{print; exit}' "$DIR/queue.md")
-  ITEM=$(echo "$LINE" | awk '{print $2}')
-  # 窓口からの答え・指示（inbox）があれば、区切りの会話が先に取り込んで一番上に足す項目を行う。名前は inbox にしておく
-  # 配列で数える（ls に何も渡らないと今のフォルダを並べて、空でも inbox と見てしまう。12/9 に [Opus] が効かなかった）
-  INBOX=("$DIR"/inbox/*.md(N)); (( ${#INBOX} )) && ITEM=inbox && LINE="inbox"
-  M=$MODEL; case "$LINE" in *\[Opus\]*) M=opus ;; esac
-  # 窓口（desk）で人が指定したモデル（models の「Q12 opus」）が、queue.md の [Opus] より優先
-  MO=$(awk -v it="$ITEM" '$1==it{m=$2} END{print m}' "$DIR/models" 2>/dev/null)
+
+link_lane_files() {
+  local wt=$1 rel
+  [ -n "$LANE_LINK" ] || return 0
+  for rel in ${=LANE_LINK}; do
+    if [ -e "$REPO/$rel" ] && [ ! -e "$wt/$rel" ] && [ ! -L "$wt/$rel" ]; then
+      mkdir -p "$(dirname "$wt/$rel")"
+      ln -s "$REPO/$rel" "$wt/$rel"
+    fi
+  done
+}
+
+ensure_worktree() {
+  local n=$1 wt="$LANE_ROOT/$1" br="relay/lane$1"
+  mkdir -p "$DIR/lanes/$n"
+  if [ ! -e "$wt/.git" ]; then
+    mkdir -p "$LANE_ROOT"
+    git -C "$REPO" worktree prune >/dev/null 2>&1
+    git -C "$REPO" worktree add -B "$br" "$wt" main >/dev/null || {
+      echo "worktree を作れなかった：$wt" >&2
+      return 1
+    }
+    link_lane_files "$wt"
+    if [ -n "$LANE_SETUP" ]; then
+      ( cd "$wt" && eval "$LANE_SETUP" ) || {
+        echo "LANE_SETUP が失敗した（レーン $n）" >&2
+        return 1
+      }
+    fi
+  else
+    link_lane_files "$wt"
+  fi
+}
+
+abort_rebase_if_any() {
+  local wt=$1 gd
+  gd=$(git -C "$wt" rev-parse --git-dir 2>/dev/null) || return 0
+  [[ "$gd" = /* ]] || gd="$wt/$gd"
+  if [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]; then
+    git -C "$wt" rebase --abort 2>/dev/null
+  fi
+}
+
+# 作業ツリーとコミットを退避ブランチへ保存する。
+# update-ref が失敗したら reset --hard せず 1 を返す（作業を失わない）。
+# 引数：wt prefix item msg ref_file kind_file
+save_to_branch() {
+  local wt=$1 prefix=$2 item=$3 msg=$4 ref_file=$5 kind_file=$6
+  local stamp=$(date +%m%d-%H%M)
+  if git -C "$wt" show-ref --verify --quiet "refs/heads/${prefix}/${item}-${stamp}"; then
+    stamp=$(date +%m%d-%H%M%S)
+  fi
+  git -C "$wt" add -A >/dev/null 2>&1
+  local sha base commits target kind
+  sha=$(git -C "$wt" stash create "$msg" 2>/dev/null)
+  base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+  commits=0
+  [ -n "$base" ] && commits=$(git -C "$wt" rev-list --count "${base}..HEAD" 2>/dev/null || echo 0)
+
+  if [ -n "$sha" ] && [ "$commits" -gt 0 ]; then
+    target="$sha"
+    kind="stash_commits"
+  elif [ -n "$sha" ]; then
+    target="$sha"
+    kind="stash"
+  elif [ "$commits" -gt 0 ]; then
+    target="HEAD"
+    kind="commits"
+  else
+    git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+    return 0
+  fi
+
+  local ref="${prefix}/${item}-${stamp}"
+  if ! git -C "$wt" update-ref "refs/heads/$ref" "$target" >/dev/null 2>&1; then
+    return 1
+  fi
+  git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+  printf "%s\n" "$ref" > "$ref_file"
+  printf "%s\n" "$kind" > "$kind_file"
+  return 0
+}
+
+mark_save_failed() {
+  local lane_dir=$1 item=$2
+  echo 1 > "$lane_dir/save_failed"
+  local orig=$(cat "$lane_dir/state" 2>/dev/null)
+  printf "STOP: %s 退避ブランチを作れなかった（作業ツリーはそのまま残した）\n" "$item" > "$lane_dir/state"
+  [ -n "$orig" ] && printf "%s\n" "$orig" >> "$lane_dir/state"
+}
+
+restore_hint() {
+  local ref=$1 kind=$2 item=$3 mode=${4:-stopped}
+  if [ "$mode" = "leftover" ]; then
+    printf "main で：git stash apply %s" "$ref"
+    return 0
+  fi
+  case "$kind" in
+    stash_commits)
+      printf "stash あり。REPO で：git checkout -b restore/%s main && git cherry-pick main..%s^1 && git stash apply %s" "$item" "$ref" "$ref" ;;
+    stash)
+      printf "stash あり。REPO で：git checkout -b restore/%s main && git stash apply %s" "$item" "$ref" ;;
+    commits)
+      printf "コミットだけ。REPO で：git checkout -b restore/%s main && git cherry-pick main..%s" "$item" "$ref" ;;
+    *)
+      printf "%s" "$ref" ;;
+  esac
+}
+
+allocate_for_lane() {
+  local specs=() cname max_cmd take prefix repo_max
+  for cname in ${=COUNTERS}; do
+    max_cmd=${(P)${:-COUNTER_${cname}_MAX}:-}
+    take=${(P)${:-COUNTER_${cname}_TAKE}:-3}
+    prefix=${(P)${:-COUNTER_${cname}_PREFIX}:-#}
+    repo_max=0
+    if [ -n "$max_cmd" ]; then
+      repo_max=$( ( cd "$REPO" && eval "$max_cmd" ) 2>/dev/null | tr -cd '0-9' )
+      [ -n "$repo_max" ] || repo_max=0
+    fi
+    specs+=("${cname}:${prefix}:${take}:${repo_max}")
+  done
+  "$OPS" allocate-nums "$DIR" "${Q_TAKE:-3}" "${specs[@]}"
+}
+
+clear_lane_files() {
+  local lane_dir=$1 f
+  for f in item line session state done.md new.md handoff phase pid fixes newnums \
+           decisions.md notes.md merged stopped_ref stopped_kind leftover_ref leftover_kind \
+           save_failed waiting_merge extra review_warn warnings upkeep_msg \
+           log logs start model rc commits; do
+    rm -f "$lane_dir/$f"
+  done
+}
+
+reset_lane_worktree() {
+  local n=$1 wt="$LANE_ROOT/$1" br="relay/lane$1"
+  abort_rebase_if_any "$wt"
+  git -C "$wt" checkout -B "$br" main >/dev/null 2>&1
+  git -C "$wt" reset --hard main >/dev/null 2>&1
+  link_lane_files "$wt"
+}
+
+clear_lane() {
+  local n=$1
+  clear_lane_files "$DIR/lanes/$n"
+  reset_lane_worktree "$n"
+}
+
+# 戻り値：0=取り込み成功（phase=merged）、2=rebase 衝突（STOP）、3=stop 印で中断（phase=merging のまま）
+merge_lane() {
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1"
+  local item=$(cat "$lane_dir/item" 2>/dev/null)
+  local fd M cur_br wait_reason notified=0 waited
+  echo merging > "$lane_dir/phase"
+  while true; do
+    if [ -e "$STOPFLAG" ]; then
+      rm -f "$lane_dir/waiting_merge"
+      return 3
+    fi
+    : >> "$DIR/merge.lock"
+    zsystem flock -f fd "$DIR/merge.lock" || return 1
+    cur_br=$(git -C "$REPO" symbolic-ref -q HEAD 2>/dev/null)
+    if [ "$cur_br" = "refs/heads/main" ]; then
+      M=$(git -C "$REPO" rev-parse main)
+      if ! git -C "$wt" merge-base --is-ancestor "$M" HEAD; then
+        if ! git -C "$wt" rebase "$M" >/dev/null 2>&1; then
+          git -C "$wt" rebase --abort 2>/dev/null
+          rm -f "$lane_dir/waiting_merge"
+          zsystem flock -u "$fd" 2>/dev/null
+          printf "STOP: %s main への載せ直しで衝突した\n" "$item" > "$lane_dir/state"
+          return 2
+        fi
+      fi
+      if git -C "$REPO" merge --ff-only "$br" >/dev/null 2>&1; then
+        git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
+        rm -f "$lane_dir/waiting_merge"
+        echo merged > "$lane_dir/phase"
+        zsystem flock -u "$fd" 2>/dev/null
+        return 0
+      fi
+      wait_reason="REPO の直しかけと重なる"
+    else
+      wait_reason="REPO が main でない（現在：${cur_br:-detached}）"
+    fi
+    zsystem flock -u "$fd" 2>/dev/null
+    echo 1 > "$lane_dir/waiting_merge"
+    if [ "$notified" -eq 0 ]; then
+      notify "$NAME" "[レーン$n] main への取り込み待ち（${wait_reason}）。解消まで待つ"
+      notified=1
+    fi
+    waited=0
+    while [ "$waited" -lt "$MERGE_RETRY_SEC" ]; do
+      if [ -e "$STOPFLAG" ]; then
+        rm -f "$lane_dir/waiting_merge"
+        return 3
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+  done
+}
+
+# 子プロセス本体（サブシェルでバックグラウンド実行）
+run_lane_worker() {
+  local n=$1 mode=$2
+  local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n"
+  local CPID="" WPID=""
+  trap - EXIT
+  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; exit 143' INT TERM
+
+  local item=$(cat "$lane_dir/item" 2>/dev/null)
+  local line=$(cat "$lane_dir/line" 2>/dev/null)
+  local newnums=$(cat "$lane_dir/newnums" 2>/dev/null)
+
+  if [ "$mode" = "merge_only" ]; then
+    abort_rebase_if_any "$wt"
+    merge_lane "$n"
+    local mrc=$?
+    if [ "$mrc" -eq 3 ]; then
+      # stop 印で中断：phase=merging のまま抜ける
+      exit 0
+    elif [ "$mrc" -ne 0 ]; then
+      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+        mark_save_failed "$lane_dir" "$item"
+      fi
+      echo finished > "$lane_dir/phase"
+    fi
+    exit 0
+  fi
+
+  if [ "$mode" = "fresh" ]; then
+    reset_lane_worktree "$n"
+  else
+    abort_rebase_if_any "$wt"
+    rm -f "$lane_dir/state" "$lane_dir/extra" "$lane_dir/review_warn" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind" \
+          "$lane_dir/leftover_ref" "$lane_dir/leftover_kind" "$lane_dir/save_failed" "$lane_dir/waiting_merge" "$lane_dir/warnings"
+  fi
+  echo work > "$lane_dir/phase"
+
+  local M=$MODEL
+  case "$line" in *\[Opus\]*) M=opus ;; esac
+  local MO=$(awk -v it="$item" '$1==it{m=$2} END{print m}' "$DIR/models" 2>/dev/null)
   case "$MO" in opus|sonnet|haiku) M=$MO ;; esac
-  echo RUNNING > "$STATE"
-  [ -n "$PUB" ] && echo "$PUB" >> "$STATE"   # 前の区切りの申し送り（公開待ちなど）を残す。済んだら監督が消す
-  START=$(date '+%m/%d %H:%M')
-  LOG="$DIR/log/$(date +%Y%m%d-%H%M%S).jsonl"
-  HEAD_BEFORE=$(git rev-parse HEAD)
-  echo "[$i/$MAX] $ITEM（$M）開始 $START → $LOG（途中は agent-relay $NAME watch）"
-  claude -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
-    --output-format stream-json --verbose > "$LOG" 2>&1 &
+  echo "$M" > "$lane_dir/model"
+
+  local START=$(date '+%m/%d %H:%M')
+  echo "$START" > "$lane_dir/start"
+  local LOG="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}.jsonl"
+  echo "$LOG" > "$lane_dir/log"
+  echo "$LOG" >> "$lane_dir/logs"
+
+  local COMMON="$HOME_DIR/common.md"
+  [ -f "$COMMON" ] || COMMON="${SCRIPT_DIR:h}/common.md"
+  local PROMPT_PARTS=("$COMMON")
+  [ -f "$DIR/prompt.md" ] && PROMPT_PARTS+=("$DIR/prompt.md")
+  local PROMPT
+  PROMPT=$(cat "${PROMPT_PARTS[@]}" | sed -e "s|{DIR}|$DIR|g" -e "s|{LANE}|$lane_dir|g")
+  PROMPT="$PROMPT
+
+## 今回の区切り
+- 項目：$line
+- レーンのフォルダ：$lane_dir（RELAY_LANE=$n）
+- 新しく足す項目に使う番号：${newnums:-なし}（足りなければ Q?1・Q?2 の形で書く）"
+  if [ "$mode" = "resume" ]; then
+    PROMPT="$PROMPT
+- 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
+  fi
+
+  echo "[レーン$n] $item（$M）開始 $START → $LOG（途中は agent-relay $NAME watch）"
+  ( cd "$wt" && RELAY_LANE="$n" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
+      --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
   watchdog "$CPID" "$LOG" &
   WPID=$!
-  wait "$CPID"; RC=$?
-  kill "$WPID" 2>/dev/null
-  ST=$(head -1 "$STATE")
-  PUB=$(sed -n '2,$p' "$STATE" 2>/dev/null)
-  grep '"type":"result"' "$LOG" | tail -1 | jq -r '.result // ""' 2>/dev/null
-  U=$(usage_of "$LOG")
-  USUM=""
-  if [ -n "$U" ]; then
-    IFS=$'\t' read -r UMIN UCOST UIN UOUT UTURN <<< "$U"
-    USUM="（$M・${UMIN}分・\$${UCOST}・入力$(human "$UIN")/出力$(human "$UOUT")）"
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$START" "$ITEM" "$M" "$UMIN" "$UCOST" "$UIN" "$UOUT" "$UTURN" "${ST%% *}" >> "$DIR/usage.tsv"
-  fi
-  COMMITS=$(git log --oneline "$HEAD_BEFORE"..HEAD | wc -l | tr -d ' ')
-  EXTRA=""
-  # コードが変わったのに、レビューのエージェント（Agent の呼び出し）がなければ知らせる
-  if [ -n "$CODE_PATHS" ] && [ "$COMMITS" -gt 0 ] && [ -n "$(git diff --name-only "$HEAD_BEFORE"..HEAD -- ${=CODE_PATHS})" ]; then
-    NREV=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "$LOG" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$NREV" -eq 0 ]; then
+  wait "$CPID"; local RC=$?
+  kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+  CPID=""; WPID=""
+  echo "$RC" > "$lane_dir/rc"
+
+  local SID
+  SID=$(jq -r 'select(.type=="system" and .subtype=="init") | .session_id // empty' "$LOG" 2>/dev/null | head -1)
+  [ -n "$SID" ] || SID=$(jq -r 'select(.session_id) | .session_id' "$LOG" 2>/dev/null | head -1)
+  [ -n "$SID" ] && echo "$SID" > "$lane_dir/session"
+
+  grep '"type":"result"' "$LOG" 2>/dev/null | tail -1 | jq -r '.result // ""' 2>/dev/null
+
+  local ST=$(head -1 "$lane_dir/state" 2>/dev/null)
+  local BASE=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+  local COMMITS=0
+  [ -n "$BASE" ] && COMMITS=$(git -C "$wt" rev-list --count "${BASE}..HEAD" 2>/dev/null || echo 0)
+  echo "$COMMITS" > "$lane_dir/commits"
+
+  # 失敗後の続きも含め、この項目の全部のログからレビュー Agent・FLOW_PATTERN を確認する
+  local log_files=() lf
+  while IFS= read -r lf; do
+    [ -n "$lf" ] && [ -f "$lf" ] && log_files+=("$lf")
+  done < "$lane_dir/logs"
+  (( ${#log_files} )) || log_files=("$LOG")
+
+  local EXTRA=""
+  if [ -n "$CODE_PATHS" ] && [ "$COMMITS" -gt 0 ] && [ -n "$(git -C "$wt" diff --name-only "${BASE}..HEAD" -- ${=CODE_PATHS})" ]; then
+    local NREV=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "${log_files[@]}" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "${NREV:-0}" -eq 0 ]; then
       EXTRA="。⚠ コードを変えたのにレビューのエージェントを呼んでいない"
-      echo "$EXTRA" >> "$DIR/usage.tsv"
-      ST="STOP: $ITEM コードを変えたのにレビューのエージェントを呼んでいない（監督が見る）"
-      echo "$ST" > "$STATE"; [ -n "$PUB" ] && echo "$PUB" >> "$STATE"
+      printf "%s\n" "$EXTRA" > "$lane_dir/review_warn"
+      ST="STOP: $item コードを変えたのにレビューのエージェントを呼んでいない（監督が見る）"
+      local PUB_TAIL=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+      printf "%s\n" "$ST" > "$lane_dir/state"
+      [ -n "$PUB_TAIL" ] && printf "%s\n" "$PUB_TAIL" >> "$lane_dir/state"
     fi
-    # レビューのモデル（REVIEW_MODEL）以外で Agent を呼んでいたら知らせる
     if [ -n "${REVIEW_MODEL:-}" ]; then
-      NOTM=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent") | (.input.model // "既定")' "$LOG" 2>/dev/null | grep -vx "$REVIEW_MODEL" | sort | uniq -c | tr '\n' ' ')
-      [ -n "$NOTM" ] && EXTRA="$EXTRA。⚠ $REVIEW_MODEL 以外でレビュー等を呼んだ：$NOTM"
+      local NOTM=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent") | (.input.model // "既定")' "${log_files[@]}" 2>/dev/null | grep -vx "$REVIEW_MODEL" | sort | uniq -c | tr '\n' ' ')
+      [ -n "$NOTM" ] && EXTRA="${EXTRA}。⚠ $REVIEW_MODEL 以外でレビュー等を呼んだ：$NOTM"
     fi
-    # アプリを起動してふつうの流れを通したか（FLOW_PATTERN に当たるコマンドがあったか）。止めずに知らせる
-    if [ -n "$FLOW_PATTERN" ] && ! jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Bash") | .input.command' "$LOG" 2>/dev/null | grep -Eq "$FLOW_PATTERN"; then
-      EXTRA="$EXTRA。⚠ アプリを起動してふつうの流れを通していない"
+    if [ -n "$FLOW_PATTERN" ] && ! jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Bash") | .input.command' "${log_files[@]}" 2>/dev/null | grep -Eq "$FLOW_PATTERN"; then
+      EXTRA="${EXTRA}。⚠ アプリを起動してふつうの流れを通していない"
     fi
   fi
-  # memory の手入れ：索引の引き継ぎを絞り、決まった区切りの数ごとに棚卸しの項目を足す（区切りの会話に任せず、ここで必ず行う）
-  if [ -n "$MEMORY_INDEX" ]; then
-    MU=$("${0:A:h}/memory-upkeep" "$DIR" "${~MEMORY_INDEX}" "$HANDOFF_KEEP" "$INVENTORY_EVERY" "$HANDOFF_MARK" 2>&1 | grep 棚卸し)
-    [ -n "$MU" ] && EXTRA="$EXTRA。$MU"
-  fi
-  [ -n "$PUB" ] && EXTRA="$EXTRA。申し送り：$(echo "$PUB" | tr '\n' ' ')"
+  [ -n "$EXTRA" ] && printf "%s" "$EXTRA" > "$lane_dir/extra"
+
   case "$ST" in
-    DONE*) notify "$NAME" "全部終わった$USUM$EXTRA"; exit 0 ;;
+    "STOP: 要承認"*|"STOP:要承認"*|CONTINUE*|DONE*)
+      if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+        if ! save_to_branch "$wt" "relay/leftover" "$item" "relay leftover: $item" "$lane_dir/leftover_ref" "$lane_dir/leftover_kind"; then
+          mark_save_failed "$lane_dir" "$item"
+          echo finished > "$lane_dir/phase"
+          exit 0
+        fi
+      fi
+      if [ "$COMMITS" -gt 0 ]; then
+        merge_lane "$n"
+        local mrc=$?
+        if [ "$mrc" -eq 3 ]; then
+          # stop 印で取り込み待ち中断：phase=merging のまま終了
+          exit 0
+        elif [ "$mrc" -ne 0 ]; then
+          if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+            mark_save_failed "$lane_dir" "$item"
+          fi
+          echo finished > "$lane_dir/phase"
+        fi
+      else
+        echo finished > "$lane_dir/phase"
+      fi ;;
     STOP*)
+      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+        mark_save_failed "$lane_dir" "$item"
+      fi
+      echo finished > "$lane_dir/phase" ;;
+    *)
+      # 区切りを終えられなかった（state 未記入）：phase=work のまま作業ツリーと item を残す
+      ;;
+  esac
+  exit 0
+}
+
+append_usage_locked() {
+  local n=$1 start=$2 item=$3 model=$4 log=$5 st=$6 lane_dir=$7
+  local u umin ucost uin uout uturn
+  if [ -n "$log" ] && [ -f "$log" ]; then
+    u=$(usage_of "$log")
+    if [ -n "$u" ]; then
+      IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        "$start" "$item" "$model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "${st%% *}" "$n" >> "$DIR/usage.tsv"
+    fi
+  fi
+  [ -s "$lane_dir/review_warn" ] && cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
+}
+
+finish_and_upkeep_locked() {
+  local n=$1 kind=$2 start=$3 item=$4 model=$5 log=$6 st=$7
+  local lane_dir="$DIR/lanes/$n"
+  # 冪等ガード：すでに後始末済み（または保護中）なら何もしない
+  local cur_ph=$(cat "$lane_dir/phase" 2>/dev/null)
+  [ "$cur_ph" = "reaped" ] || [ "$cur_ph" = "held" ] && return 0
+
+  "$OPS" finish-lane "$DIR" "$lane_dir" "$kind" "${MEMORY_INDEX:-}"
+  append_usage_locked "$n" "$start" "$item" "$model" "$log" "$st" "$lane_dir"
+  if [ -n "$MEMORY_INDEX" ]; then
+    local mu
+    mu=$("${SCRIPT_DIR}/memory-upkeep" "$DIR" "${~MEMORY_INDEX}" "$HANDOFF_KEEP" "$INVENTORY_EVERY" "$HANDOFF_MARK" 2>&1 | grep 棚卸し)
+    [ -n "$mu" ] && printf "%s" "$mu" > "$lane_dir/upkeep_msg"
+  fi
+  if [ -f "$lane_dir/save_failed" ]; then
+    echo held > "$lane_dir/phase"
+  else
+    echo reaped > "$lane_dir/phase"
+  fi
+}
+
+reap_lane() {
+  local n=$1 lane_dir="$DIR/lanes/$1"
+  local ph=$(cat "$lane_dir/phase" 2>/dev/null)
+
+  # 取り込み待ち中に stop 印で抜けた場合：phase=merging と item と作業ツリーを残して止まる
+  if [ "$ph" = "merging" ]; then
+    rm -f "$lane_dir/waiting_merge"
+    DRAINING=1
+    STOP_EXIT=4
+    STOP_REASON="CONTINUE"
+    return 0
+  fi
+
+  # 退避失敗で保護中（held）なら片付けずに人を待つ
+  if [ "$ph" = "held" ]; then
+    STOP_REASON="STOP: レーン$n に退避できなかった作業が残っている（確認して片付けてから再開）"
+    STOP_EXIT=2
+    DRAINING=1
+    return 0
+  fi
+
+  # すでに後始末済み（reaped）なら片付けだけ
+  if [ "$ph" = "reaped" ]; then
+    clear_lane "$n"
+    return 0
+  fi
+
+  local item=$(cat "$lane_dir/item" 2>/dev/null)
+  local st=$(head -1 "$lane_dir/state" 2>/dev/null)
+  local pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+  local log=$(cat "$lane_dir/log" 2>/dev/null)
+  local model=$(cat "$lane_dir/model" 2>/dev/null)
+  local start=$(cat "$lane_dir/start" 2>/dev/null)
+  local rc=$(cat "$lane_dir/rc" 2>/dev/null)
+  local commits=$(cat "$lane_dir/commits" 2>/dev/null)
+  [ -n "$commits" ] || commits=0
+  local extra=$(cat "$lane_dir/extra" 2>/dev/null)
+  local leftover=$(cat "$lane_dir/leftover_ref" 2>/dev/null)
+  local leftover_kind=$(cat "$lane_dir/leftover_kind" 2>/dev/null)
+  if [ -n "$leftover" ]; then
+    extra="${extra}。⚠ 未コミットの残りを ${leftover} に退避した（$(restore_hint "$leftover" "$leftover_kind" "$item" leftover)）"
+  fi
+
+  local u="" usum=""
+  if [ -n "$log" ] && [ -f "$log" ]; then
+    u=$(usage_of "$log")
+    if [ -n "$u" ]; then
+      local umin ucost uin uout uturn
+      IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
+      usum="（$model・${umin}分・\$${ucost}・入力$(human "$uin")/出力$(human "$uout")）"
+    fi
+  fi
+
+  case "$st" in
+    CONTINUE*|DONE*)
+      FAILS=0; STOPS=0
+      local fkind=continue
+      [[ "$st" = DONE* ]] && fkind=done
+      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
+      with_lock "$DIR/lock" finish_and_upkeep_locked "$n" "$fkind" "$start" "$item" "$model" "$log" "$st"
+      if [ -s "$lane_dir/warnings" ]; then
+        extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+      fi
+      if [ -s "$lane_dir/upkeep_msg" ]; then
+        extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+      fi
+      [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
+      local subj=""
+      [ "$commits" -gt 0 ] && subj="：$(git -C "$REPO" log -1 --format=%s | cut -c1-50)"
+      notify "$NAME" "[レーン$n] $item が終わった（コミット $commits 件）$usum$subj$extra"
+      clear_lane "$n" ;;
+    "STOP: 要承認"*|"STOP:要承認"*)
+      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
       if [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
-        skip_item "$ITEM" "${ST#STOP: }"
-        echo CONTINUE > "$STATE"; [ -n "$PUB" ] && echo "$PUB" >> "$STATE"
-        notify "$NAME" "止まったので飛ばして次へ：${ST#STOP: }$USUM$EXTRA"
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_skip "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
+        notify "$NAME" "[レーン$n] 要承認で止まったので次へ：${st#STOP: }$usum$extra"
+        clear_lane "$n"
       else
-        notify "$NAME" "止まった：${ST#STOP: }$USUM$EXTRA"; exit 2
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
+        notify "$NAME" "[レーン$n] 要承認で止まった：${st#STOP: }$usum$extra"
+        STOP_REASON="$st"
+        STOP_EXIT=2
+        DRAINING=1
+        clear_lane "$n"
       fi ;;
-    CONTINUE*)
-      FAILS=0; STOPS=0
-      notify "$NAME" "$ITEM が終わった（コミット $COMMITS 件）$USUM：$(git log -1 --format=%s | cut -c1-50)$EXTRA" ;;
+    STOP*)
+      local sref=$(cat "$lane_dir/stopped_ref" 2>/dev/null)
+      local skind=$(cat "$lane_dir/stopped_kind" 2>/dev/null)
+      [ -n "$sref" ] && extra="${extra}（退避：${sref}・$(restore_hint "$sref" "$skind" "$item" stopped)）"
+      [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
+      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
+      if [ -f "$lane_dir/save_failed" ]; then
+        # 退避に失敗：作業ツリーは絶対に消さずに止める
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        notify "$NAME" "[レーン$n] 止まった（作業ツリーを保護して残した）：${st#STOP: }$usum$extra"
+        STOP_REASON="$st"
+        STOP_EXIT=2
+        DRAINING=1
+        rm -f "$lane_dir/pid"
+      elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
+        STOPS=$((STOPS + 1))
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        notify "$NAME" "[レーン$n] 止まったので飛ばして次へ：${st#STOP: }$usum$extra"
+        clear_lane "$n"
+      else
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        notify "$NAME" "[レーン$n] 止まった：${st#STOP: }$usum$extra"
+        STOP_REASON="$st"
+        STOP_EXIT=2
+        DRAINING=1
+        clear_lane "$n"
+      fi ;;
     *)
       FAILS=$((FAILS + 1))
-      if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then notify "$NAME" "${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード $RC）。ログを見て"; exit 3; fi
-      echo "区切りを終えられなかった（終了コード $RC。使用量の上限かもしれない）。30分待ってやり直す"
-      sleep 1800 ;;
+      [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+      with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
+      rm -f "$lane_dir/pid"
+      if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
+        STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
+        STOP_EXIT=3
+        DRAINING=1
+        notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）。ログを見て"
+      else
+        local bo_until=$(( $(date +%s) + BACKOFF_SEC ))
+        echo "$bo_until" > "$DIR/backoff"
+        echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+      fi ;;
   esac
+}
+
+update_summary_state() {
+  local summary=$1
+  with_lock "$DIR/lock" "$OPS" write-state "$DIR" "$summary"
+}
+
+# --- 二重起動チェック（コマンド名も確かめて PID 使い回しでの誤拒否を防ぐ） ---
+if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
+  echo "リレーはもう動いている（pid $(cat "$DIR/running.pid")）"; exit 1
+fi
+for n in $(seq 1 "$LANES"); do
+  if [ -s "$DIR/lanes/$n/pid" ] && is_relay_pid "$(cat "$DIR/lanes/$n/pid")"; then
+    echo "レーン $n の子がまだ動いている（pid $(cat "$DIR/lanes/$n/pid")）"; exit 1
+  fi
 done
-notify "$NAME" "$MAX 区切り進めた。続けるならもう一度起動"
+
+MAIN_PID=$$
+echo "$MAIN_PID" > "$DIR/running.pid"
+
+typeset -A LANE_PID
+
+cleanup_all() {
+  local n p
+  for n in $(seq 1 "$LANES"); do
+    p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      kill_tree "$p"
+    fi
+    rm -f "$DIR/lanes/$n/pid"
+  done
+  if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then
+    rm -f "$DIR/running.pid"
+  fi
+}
+
+trap 'cleanup_all; exit 130' INT TERM
+trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi' EXIT
+
+# 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
+with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
+
+[ -f "$DIR/usage.tsv" ] || printf "開始\t項目\tモデル\t分\t費用(USD)\t入力トークン\t出力トークン\tターン\t結果\tレーン\n" > "$DIR/usage.tsv"
+
+# レーンの worktree を用意
+for n in $(seq 1 "$LANES"); do
+  ensure_worktree "$n" || exit 1
+done
+
+# 起動時の残り（lanes/N/item または phase=held がある）を phase で分ける
+for n in $(seq 1 "$LANES"); do
+  lane_dir="$DIR/lanes/$n"
+  rm -f "$lane_dir/pid" "$lane_dir/waiting_merge"
+  ph=$(cat "$lane_dir/phase" 2>/dev/null)
+  if [ "$ph" = "held" ]; then
+    h_item=$(cat "$lane_dir/item" 2>/dev/null)
+    h_msg="STOP: レーン$n に退避できなかった作業が残っている（${h_item:-不明}。作業ツリーを確認し、lanes/$n/phase 等を片付けてから再開）"
+    update_summary_state "$h_msg"
+    notify "$NAME" "$h_msg"
+    exit 2
+  fi
+  if [ -s "$lane_dir/item" ]; then
+    case "$ph" in
+      reaped)
+        echo "[レーン$n] 前の回の後始末済み項目を片付ける（$(cat "$lane_dir/item")）"
+        clear_lane "$n" ;;
+      merged|finished)
+        echo "[レーン$n] 前の回の終わった項目を後始末する（$(cat "$lane_dir/item")）"
+        reap_lane "$n" ;;
+      merging)
+        if [ -e "$STOPFLAG" ]; then
+          echo "[レーン$n] stop の印があるので、前の回の取り込み再開は見送る（$(cat "$lane_dir/item")）"
+        else
+          echo "[レーン$n] 前の回の取り込みをやり直す（$(cat "$lane_dir/item")）"
+          run_lane_worker "$n" merge_only &
+          w_pid=$!
+          LANE_PID[$n]=$w_pid
+          echo "$w_pid" > "$lane_dir/pid"
+        fi ;;
+      *)
+        # work / fixing / 空 → ここでは即起こさず、ループ内で stop 印・backoff・MAX を見てから resume する
+        echo "[レーン$n] 前の回の途中項目を引き継ぐ（$(cat "$lane_dir/item")）"
+        if [ ! -s "$lane_dir/newnums" ]; then
+          with_lock "$DIR/lock" allocate_for_lane > "$lane_dir/newnums"
+        fi ;;
+    esac
+  fi
+done
+
+active_count() {
+  local cnt=0 n
+  for n in $(seq 1 "$LANES"); do
+    [ -n "${LANE_PID[$n]:-}" ] && cnt=$((cnt + 1))
+  done
+  echo "$cnt"
+}
+
+dispatch_lane_locked() {
+  local n=$1 lane_dir="$DIR/lanes/$1"
+  local inbox_files=("$DIR"/inbox/*.md(N))
+  local has_inbox=0
+  (( ${#inbox_files} )) && has_inbox=1
+
+  local sel rc st
+  sel=$("$OPS" select-item "$DIR" "$has_inbox")
+  rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$sel" ]; then
+    print -r -- "error"
+    return 0
+  fi
+  st=$(print -r -- "$sel" | jq -r '.status // empty' 2>/dev/null)
+  if [ -z "$st" ]; then
+    print -r -- "error"
+    return 0
+  fi
+  if [ "$st" != "pick" ]; then
+    print -r -- "$st"
+    return 0
+  fi
+
+  local item=$(print -r -- "$sel" | jq -r '.item')
+  local line=$(print -r -- "$sel" | jq -r '.line')
+  clear_lane_files "$lane_dir"
+  printf "%s\n" "$item" > "$lane_dir/item"
+  printf "%s\n" "$line" > "$lane_dir/line"
+  allocate_for_lane > "$lane_dir/newnums"
+  echo work > "$lane_dir/phase"
+  print -r -- "pick"
+}
+
+# --- 取りまとめループ ---
+while true; do
+  # 1. 終わった子を拾う → 後始末
+  for n in $(seq 1 "$LANES"); do
+    p=${LANE_PID[$n]:-}
+    if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then
+      wait "$p" 2>/dev/null
+      unset "LANE_PID[$n]"
+      rm -f "$DIR/lanes/$n/pid"
+      reap_lane "$n"
+    fi
+  done
+
+  # 2. 止める条件の判定（それぞれ独立に確かめる。新しく配らない）
+  if [ "$DRAINING" -eq 0 ] && [ -e "$STOPFLAG" ]; then
+    DRAINING=1; STOP_EXIT=4; STOP_REASON="CONTINUE"
+  fi
+  if [ "$DRAINING" -eq 0 ]; then
+    if FTS=$(until_from_file); then
+      if [ "$(date +%s)" -ge "$FTS" ]; then
+        DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
+        UNTIL_HIT_MSG="$(head -1 "$DIR/until") を過ぎたので止めた（$DISPATCHED 区切り）"
+        rm -f "$DIR/until"
+      fi
+    elif [ -n "$UNTIL_TS" ] && [ "$(date +%s)" -ge "$UNTIL_TS" ]; then
+      DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
+      UNTIL_HIT_MSG="$UNTIL を過ぎたので止めた（$DISPATCHED 区切り）"
+    fi
+  fi
+  if [ "$DRAINING" -eq 0 ] && [ "$DISPATCHED" -ge "$MAX" ]; then
+    DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
+  fi
+
+  # 3. 停止待ちで全レーンが空になったら終わる
+  if [ "$DRAINING" -eq 1 ] && [ "$(active_count)" -eq 0 ]; then
+    if [ "$STOP_EXIT" -eq 4 ]; then
+      rm -f "$STOPFLAG"
+      update_summary_state "CONTINUE"
+      notify "$NAME" "止めの印があったので止めた"
+      exit 4
+    elif [ "$STOP_EXIT" -eq 2 ] || [ "$STOP_EXIT" -eq 3 ]; then
+      update_summary_state "$STOP_REASON"
+      exit "$STOP_EXIT"
+    else
+      update_summary_state "CONTINUE"
+      if [ -n "$UNTIL_HIT_MSG" ]; then
+        notify "$NAME" "$UNTIL_HIT_MSG"
+      else
+        notify "$NAME" "$MAX 区切り進めた。続けるならもう一度起動"
+      fi
+      exit 0
+    fi
+  fi
+
+  # 4. backoff 確認
+  IN_BACKOFF=0
+  if [ -s "$DIR/backoff" ]; then
+    BO_TS=$(cat "$DIR/backoff")
+    if [ "$(date +%s)" -lt "$BO_TS" ]; then
+      IN_BACKOFF=1
+    else
+      rm -f "$DIR/backoff"
+    fi
+  fi
+
+  # 5. 新しく配る（DRAINING=0 かつ backoff でないとき）
+  if [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ]; then
+    for n in $(seq 1 "$LANES"); do
+      [ "$DISPATCHED" -lt "$MAX" ] || break
+      [ -z "${LANE_PID[$n]:-}" ] || continue
+      lane_dir="$DIR/lanes/$n"
+
+      # held（退避失敗で保護中）があれば片付けず、配らずに exit 2 で人を待つ
+      if [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
+        STOP_REASON="STOP: レーン$n に退避できなかった作業が残っている（確認して片付けてから再開）"
+        STOP_EXIT=2
+        DRAINING=1
+        notify "$NAME" "$STOP_REASON"
+        break
+      fi
+
+      # 起動時の引き継ぎ／backoff 待ちだった途中項目があれば、そのまま続きから再開
+      if [ -s "$lane_dir/item" ]; then
+        DISPATCHED=$((DISPATCHED + 1))
+        run_lane_worker "$n" resume &
+        w_pid=$!
+        LANE_PID[$n]=$w_pid
+        echo "$w_pid" > "$lane_dir/pid"
+        continue
+      fi
+
+      res=$(with_lock "$DIR/lock" dispatch_lane_locked "$n")
+      case "$res" in
+        pick)
+          DISPATCHED=$((DISPATCHED + 1))
+          run_lane_worker "$n" fresh &
+          w_pid=$!
+          LANE_PID[$n]=$w_pid
+          echo "$w_pid" > "$lane_dir/pid" ;;
+        done)
+          if [ "$(active_count)" -eq 0 ]; then
+            update_summary_state "DONE"
+            notify "$NAME" "全部終わった"
+            exit 0
+          fi
+          break ;;
+        blocked)
+          if [ "$(active_count)" -eq 0 ]; then
+            update_summary_state "STOP: 配れる項目がない（依存の輪・書き誤り）"
+            notify "$NAME" "止まった：配れる項目がない（依存の輪・書き誤り）"
+            exit 2
+          fi
+          break ;;
+        error)
+          STOP_REASON="STOP: 次の項目の選定（select-item）が失敗した"
+          STOP_EXIT=2
+          DRAINING=1
+          notify "$NAME" "止まった：次の項目の選定（select-item）が失敗した"
+          break ;;
+        wait)
+          break ;;
+      esac
+    done
+  fi
+
+  # 6. $DIR/state の要約を書く
+  if [ "$DRAINING" -eq 1 ] && [ -n "$STOP_REASON" ] && [ "$STOP_REASON" != "CONTINUE" ]; then
+    update_summary_state "$STOP_REASON"
+  else
+    update_summary_state "RUNNING"
+  fi
+
+  # 子がすぐ終わっているかチェックしつつ POLL_INTERVAL 秒待つ
+  sleep "$POLL_INTERVAL"
+done

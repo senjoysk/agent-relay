@@ -155,6 +155,7 @@ def snapshot(d):
     print("## いまの様子（シェルが集めた）")
     print(f"- リレー：{'動いている' if running(d) else '止まっている'}。{cur}")
     print(f"- state：{st.replace(chr(10), ' ／ ')}")
+    print(f"- 申し送り（handover）：{read(p(d, 'handover')).strip().replace(chr(10), ' ／ ') or 'なし'}")
     print(f"- 終わる時刻（until）：{read(p(d, 'until')).strip() or 'なし'}")
     print(f"- モデルの指定（models）：{read(p(d, 'models')).strip().replace(chr(10), '、') or 'なし'}")
     print(f"- 止めの印：{'あり' if os.path.exists(p(d, 'stop')) else 'なし'}")

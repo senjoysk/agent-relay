@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""agent-relay のレーン運用・queue.md 更新・番号払い出し・queue-edit の補助。
+
+すべて取りまとめ（または lock 保持下）から呼ぶ。Python 3.9 互換。
+
+使い方：
+  relay-ops select-item      <DIR> <has_inbox(0|1)>
+  relay-ops allocate-nums    <DIR> <q_take> [name:prefix:take:repo_max ...]
+  relay-ops finish-lane      <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
+  relay-ops write-state      <DIR> <summary_line>
+  relay-ops migrate-handover <DIR>
+  relay-ops queue-edit       <DIR> <begin|end>
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def atomic_write(path, text):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_text(path, default=""):
+    try:
+        return pathlib.Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse_todo_section(text):
+    """queue.md の「## 次にやる」の範囲 (start, end) と項目リスト [(item_id, line)] を返す。"""
+    m = re.search(r"^## 次にやる\n", text, re.M)
+    if not m:
+        return None, None, []
+    start = m.end()
+    nxt = re.search(r"^## ", text[start:], re.M)
+    end = start + nxt.start() if nxt else len(text)
+    body = text[start:end]
+    items = []
+    for line in body.splitlines():
+        if line.startswith("- "):
+            tok = line[2:].strip().split()
+            item_id = tok[0].rstrip("：:") if tok else ""
+            items.append((item_id, line))
+    return start, end, items
+
+
+def is_barrier_line(item_id, line):
+    if item_id == "inbox":
+        return True
+    if "[仕切り]" in line or "[要承認]" in line:
+        return True
+    return False
+
+
+def active_lanes(d):
+    """稼働中（item が非空）のレーン番号と (item, line, waiting_merge) のリストを返す。"""
+    lanes_dir = pathlib.Path(d) / "lanes"
+    if not lanes_dir.is_dir():
+        return []
+    out = []
+    for p in sorted(lanes_dir.iterdir(), key=lambda x: (0, int(x.name)) if x.name.isdigit() else (1, x.name)):
+        if not p.is_dir():
+            continue
+        item = read_text(p / "item").strip()
+        if item:
+            line = read_text(p / "line").strip()
+            waiting = (p / "waiting_merge").exists()
+            out.append((p.name, item, line, waiting))
+    return out
+
+
+def cmd_select_item(argv):
+    if len(argv) < 2:
+        sys.exit(2)
+    d = argv[0]
+    has_inbox = argv[1] == "1"
+
+    running = active_lanes(d)
+    r_items = {item for _, item, _, _ in running}
+    r_has_barrier = any(is_barrier_line(item, line) for _, item, line, _ in running)
+
+    if r_has_barrier:
+        print(json.dumps({"status": "wait", "reason": "barrier_running"}, ensure_ascii=False))
+        return 0
+
+    if has_inbox:
+        if not r_items:
+            print(json.dumps({"status": "pick", "item": "inbox", "line": "inbox", "is_barrier": True}, ensure_ascii=False))
+        else:
+            print(json.dumps({"status": "wait", "reason": "inbox_waiting"}, ensure_ascii=False))
+        return 0
+
+    q_text = read_text(pathlib.Path(d) / "queue.md")
+    _, _, todo = parse_todo_section(q_text)
+
+    if not todo:
+        if not r_items:
+            print(json.dumps({"status": "done"}, ensure_ascii=False))
+        else:
+            print(json.dumps({"status": "wait", "reason": "draining"}, ensure_ascii=False))
+        return 0
+
+    todo_ids = {item_id for item_id, _ in todo if item_id}
+    pending_ids = todo_ids | r_items
+
+    for item_id, line in todo:
+        if item_id in r_items:
+            continue
+        deps = re.findall(r"(Q[0-9]+) ?のあと", line)
+        blocked_by_dep = any(dep in pending_ids for dep in deps)
+
+        if is_barrier_line(item_id, line):
+            # 依存で飛ばした仕切りでも、また他レーン稼働中でも、それより下は見ない
+            if blocked_by_dep or r_items:
+                break
+            print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": True}, ensure_ascii=False))
+            return 0
+
+        if "[最後]" in line:
+            if len(todo) == 1 and not r_items and not blocked_by_dep:
+                print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": False}, ensure_ascii=False))
+                return 0
+            continue
+
+        if blocked_by_dep:
+            continue
+
+        print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": False}, ensure_ascii=False))
+        return 0
+
+    if r_items:
+        print(json.dumps({"status": "wait", "reason": "waiting_for_running"}, ensure_ascii=False))
+    else:
+        print(json.dumps({"status": "blocked", "reason": "no_runnable_item"}, ensure_ascii=False))
+    return 0
+
+
+def next_q_number(text):
+    m = re.search(r"^次の番号：Q(\d+)[ \t]*$", text, re.M)
+    if m:
+        return int(m.group(1)), m
+    nums = [int(x) for x in re.findall(r"\bQ(\d+)\b", text)]
+    return (max(nums) + 1 if nums else 1), None
+
+
+def format_q(n):
+    return f"Q{n:02d}"
+
+
+def bump_next_q(text, new_n, m):
+    if m:
+        return text[:m.start()] + f"次の番号：{format_q(new_n)}" + text[m.end():]
+    return text
+
+
+def cmd_allocate_nums(argv):
+    if len(argv) < 2:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    q_take = int(argv[1]) if argv[1] else 3
+    specs = argv[2:]
+
+    allocated = []
+    if q_take > 0:
+        q_path = d / "queue.md"
+        text = read_text(q_path)
+        n, m = next_q_number(text)
+        for k in range(n, n + q_take):
+            allocated.append(format_q(k))
+        if m:
+            atomic_write(q_path, bump_next_q(text, n + q_take, m))
+
+    counters_dir = d / "counters"
+    for spec in specs:
+        if not spec:
+            continue
+        parts = spec.split(":", 3)
+        if len(parts) < 4:
+            continue
+        name, prefix, take_s, repo_max_s = parts
+        take = int(take_s) if take_s.isdigit() else 3
+        repo_max = int(repo_max_s) if repo_max_s.isdigit() else 0
+        c_path = counters_dir / name
+        cur_s = read_text(c_path).strip()
+        cur = int(cur_s) if cur_s.isdigit() else 0
+        start = max(cur, repo_max + 1, 1)
+        for k in range(start, start + take):
+            allocated.append(f"{prefix}{k}")
+        atomic_write(c_path, f"{start + take}\n")
+
+    print(" ".join(allocated))
+    return 0
+
+
+def append_handover_lines(d, lines):
+    clean = [l.rstrip() for l in lines if l.strip()]
+    if not clean:
+        return
+    ho_path = pathlib.Path(d) / "handover"
+    existing = [l.rstrip() for l in read_text(ho_path).splitlines() if l.strip()]
+    existing_set = set(existing)
+    added = False
+    for line in clean:
+        if line not in existing_set:
+            existing.append(line)
+            existing_set.add(line)
+            added = True
+    if added:
+        atomic_write(ho_path, "\n".join(existing) + "\n")
+
+
+def append_handover(d, state_text):
+    append_handover_lines(d, state_text.splitlines()[1:])
+
+
+def cmd_migrate_handover(argv):
+    if len(argv) < 1:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    st = read_text(d / "state")
+    if not st:
+        return 0
+    lines = [l.rstrip() for l in st.splitlines()[1:] if l.strip() and not l.strip().startswith("レーン")]
+    append_handover_lines(d, lines)
+    return 0
+
+
+def resolve_q_placeholders(q_text, texts):
+    """texts の中にある Q?1, Q?2 ... を queue.md の次の番号から順に割り当てて置換する。"""
+    found = []
+    for t in texts:
+        for m in re.finditer(r"Q\?(\d+)", t):
+            key = m.group(0)
+            if key not in found:
+                found.append(key)
+    if not found:
+        return q_text, texts
+
+    n, m = next_q_number(q_text)
+    mapping = {}
+    for key in found:
+        mapping[key] = format_q(n)
+        n += 1
+    if m:
+        q_text = bump_next_q(q_text, n, m)
+
+    def repl(match):
+        return mapping.get(match.group(0), match.group(0))
+
+    new_texts = [re.sub(r"Q\?\d+", repl, t) for t in texts]
+    return q_text, new_texts
+
+
+def remove_item_from_todo(text, item_id):
+    start, end, _ = parse_todo_section(text)
+    if start is None or not item_id:
+        return text, None
+    body = text[start:end]
+    pat = re.compile(r"^- " + re.escape(item_id) + r"(?:[ ：:].*|$)\n?", re.M)
+    m = pat.search(body)
+    if not m:
+        return text, None
+    removed = m.group(0)
+    new_body = body[:m.start()] + body[m.end():]
+    return text[:start] + new_body + text[end:], removed
+
+
+def insert_done_lines(text, done_lines):
+    if not done_lines:
+        return text
+    block = "".join(l.rstrip("\n") + "\n" for l in done_lines)
+    m = re.search(r"^## 済んだもの\n", text, re.M)
+    if m:
+        return text[:m.end()] + block + text[m.end():]
+    sep = "" if text.endswith("\n") or not text else "\n"
+    return text + sep + "\n## 済んだもの\n" + block
+
+
+def insert_new_items(text, raw_new):
+    """new.md を取り込む。^Q(\\d+|\\?\\d+) の形だけ取り、外れた行は warnings/handover 用に返す。"""
+    lines = [l.strip() for l in raw_new.splitlines() if l.strip()]
+    if not lines:
+        return text, []
+    top_items = []
+    tail_items = []
+    rejected = []
+    for line in lines:
+        s = line
+        if s.startswith("- "):
+            s = s[2:].strip()
+        is_top = False
+        if s.startswith("先頭:") or s.startswith("先頭："):
+            is_top = True
+            s = s[3:].strip()
+            if s.startswith("- "):
+                s = s[2:].strip()
+        if not s:
+            continue
+        if not re.match(r"^Q(?:\d+|\?\d+)(?:\s|[：:]|$)", s):
+            rejected.append(line)
+            continue
+        formatted = f"- {s}"
+        if is_top:
+            top_items.append(formatted)
+        else:
+            tail_items.append(formatted)
+
+    start, end, _ = parse_todo_section(text)
+    if start is None:
+        return text, rejected
+
+    body = text[start:end]
+    if top_items:
+        top_block = "".join(l + "\n" for l in top_items)
+        body = top_block + body
+
+    if tail_items:
+        tail_block = "".join(l + "\n" for l in tail_items)
+        body_lines = body.splitlines(keepends=True)
+        last_idx = None
+        for i, bl in enumerate(body_lines):
+            if bl.startswith("- ") and "[最後]" in bl:
+                last_idx = i
+                break
+        if last_idx is not None:
+            body_lines.insert(last_idx, tail_block)
+            body = "".join(body_lines)
+        else:
+            idx = len(body_lines)
+            while idx > 0 and body_lines[idx - 1].strip() == "":
+                idx -= 1
+            if idx > 0 and not body_lines[idx - 1].endswith("\n"):
+                body_lines[idx - 1] += "\n"
+            body_lines.insert(idx, tail_block)
+            body = "".join(body_lines)
+
+    return text[:start] + body + text[end:], rejected
+
+
+def find_item_in_todo(text, item_id):
+    start, end, _ = parse_todo_section(text)
+    if start is None or not item_id:
+        return None
+    body = text[start:end]
+    pat = re.compile(r"^- " + re.escape(item_id) + r"(?:[ ：:].*|$)", re.M)
+    m = pat.search(body)
+    return m.group(0) if m else None
+
+
+def apply_notes(text, raw_notes, self_item=""):
+    """notes.md を反映する。
+    - `Qnn 取り消し：理由`（または `Qnn 取り消し`）：対象を「次にやる」から「済んだもの」へ移す
+      （自分の項目や [要承認] の項目は取り消さず、handover・警告に回す）
+    - `Qnn <追記文>`：対象行の末尾に追記する
+    届け先がない・拒否・解釈できない行は (kind_label, raw) のリストで返す。
+    """
+    lines = [l.strip() for l in raw_notes.splitlines() if l.strip()]
+    if not lines:
+        return text, []
+    issues = []
+
+    for raw in lines:
+        s = raw[2:].strip() if raw.startswith("- ") else raw
+        mc = re.match(r"^(Q\d+)\s+取り消し(?:[：:]\s*(.*))?$", s)
+        if mc:
+            target_id = mc.group(1)
+            reason = (mc.group(2) or "").strip()
+            if self_item and target_id == self_item:
+                issues.append(("取り消し拒否・自分の項目", raw))
+                continue
+            target_line = find_item_in_todo(text, target_id)
+            if not target_line:
+                issues.append(("届け先なし", raw))
+                continue
+            if "[要承認]" in target_line:
+                issues.append(("取り消し拒否・要承認", raw))
+                continue
+            new_text, removed = remove_item_from_todo(text, target_id)
+            if removed:
+                suffix = f"（取り消し：{reason}）" if reason else "（取り消し）"
+                text = insert_done_lines(new_text, [removed.rstrip("\n") + suffix])
+            else:
+                issues.append(("届け先なし", raw))
+            continue
+
+        m = re.match(r"^(\S+)\s+(.+)$", s)
+        if not m:
+            issues.append(("届け先なし", raw))
+            continue
+        target_id, note = m.group(1).rstrip("：:"), m.group(2).strip()
+        start, end, _ = parse_todo_section(text)
+        if start is None:
+            issues.append(("届け先なし", raw))
+            continue
+        body_lines = text[start:end].splitlines(keepends=True)
+        matched = False
+        for i, bl in enumerate(body_lines):
+            if re.match(r"^- " + re.escape(target_id) + r"(?:[ ：:]|\s*$)", bl):
+                nl = "\n" if bl.endswith("\n") else ""
+                stripped = bl.rstrip("\n")
+                if note not in stripped:
+                    sep = "" if note.startswith("（") else " "
+                    body_lines[i] = stripped + sep + note + nl
+                matched = True
+                break
+        if matched:
+            text = text[:start] + "".join(body_lines) + text[end:]
+        else:
+            issues.append(("届け先なし", raw))
+
+    return text, issues
+
+
+def skip_item_in_queue(text, item_id, reason):
+    new_text, removed = remove_item_from_todo(text, item_id)
+    if not removed:
+        return text
+    sec = "## 止めたもの（人が見る）\n"
+    if sec not in new_text:
+        if "## 済んだもの" in new_text:
+            new_text = new_text.replace("## 済んだもの", f"{sec}\n## 済んだもの", 1)
+        else:
+            sep = "" if new_text.endswith("\n") or not new_text else "\n"
+            new_text = new_text + sep + "\n" + sec
+    entry = removed.rstrip("\n") + f" 【止めた理由：{reason}】\n"
+    return new_text.replace(sec, sec + entry, 1)
+
+
+def append_decisions(d, raw_decisions):
+    lines = [l.rstrip() for l in raw_decisions.splitlines() if l.strip()]
+    if not lines:
+        return
+    dec_path = pathlib.Path(d) / "decisions.md"
+    existing = read_text(dec_path)
+    sep = "" if not existing or existing.endswith("\n") else "\n"
+    body = existing + sep + "\n".join(lines) + "\n"
+    atomic_write(dec_path, body)
+
+
+def append_handoff(memory_index, raw_handoff):
+    if not memory_index:
+        return
+    lines = [l.rstrip() for l in raw_handoff.splitlines() if l.strip()]
+    if not lines:
+        return
+    idx_path = pathlib.Path(memory_index).expanduser()
+    if not idx_path.parent.is_dir():
+        print(f"索引の親フォルダがない：{idx_path.parent}", file=sys.stderr)
+        return
+    existing = read_text(idx_path)
+    existing_lines = {l.rstrip() for l in existing.splitlines()}
+    to_add = [l for l in lines if l not in existing_lines]
+    if not to_add:
+        return
+    sep = "" if not existing or existing.endswith("\n") else "\n"
+    atomic_write(idx_path, existing + sep + "\n".join(to_add) + "\n")
+
+
+def cmd_finish_lane(argv):
+    if len(argv) < 3:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    lane_dir = pathlib.Path(argv[1])
+    kind = argv[2]
+    memory_index = argv[3] if len(argv) > 3 else ""
+
+    # 二重適用防止
+    if read_text(lane_dir / "phase").strip() in ("reaped", "held"):
+        return 0
+
+    item = read_text(lane_dir / "item").strip()
+    state_text = read_text(lane_dir / "state")
+    append_handover(d, state_text)
+
+    q_path = d / "queue.md"
+    q_text = read_text(q_path)
+    warnings = []
+
+    if kind in ("continue", "done", "approve_halt", "approve_skip"):
+        raw_done = read_text(lane_dir / "done.md")
+        raw_new = read_text(lane_dir / "new.md")
+        raw_notes = read_text(lane_dir / "notes.md")
+        raw_dec = read_text(lane_dir / "decisions.md")
+        raw_handoff = read_text(lane_dir / "handoff")
+        merged_hashes = read_text(lane_dir / "merged").strip()
+
+        q_text, [raw_done, raw_new, raw_notes, raw_dec] = resolve_q_placeholders(
+            q_text, [raw_done, raw_new, raw_notes, raw_dec]
+        )
+
+        done_lines = [l.strip() for l in raw_done.splitlines() if l.strip()]
+        if done_lines:
+            if item and item != "inbox":
+                q_text, _ = remove_item_from_todo(q_text, item)
+            formatted_done = []
+            for idx, dl in enumerate(done_lines):
+                line = dl if dl.startswith("- ") else f"- {dl}"
+                if idx == 0 and merged_hashes and merged_hashes not in line:
+                    line = f"{line}（{merged_hashes}）"
+                formatted_done.append(line)
+            q_text = insert_done_lines(q_text, formatted_done)
+
+        if raw_new.strip():
+            q_text, rejected_new = insert_new_items(q_text, raw_new)
+            for rej in rejected_new:
+                append_handover_lines(d, [f"NEW（形式外）：{rej}"])
+                warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
+
+        if raw_notes.strip():
+            q_text, note_issues = apply_notes(q_text, raw_notes, self_item=item)
+            for label, unm in note_issues:
+                append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
+                warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
+
+        # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
+        if kind == "approve_skip" and not done_lines and item and item != "inbox":
+            st_first = (state_text.splitlines() or [""])[0].strip()
+            why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+            q_text = skip_item_in_queue(q_text, item, why)
+
+        if q_path.exists() or q_text:
+            atomic_write(q_path, q_text)
+
+        append_decisions(d, raw_dec)
+        append_handoff(memory_index, raw_handoff)
+
+    elif kind == "stop_skip":
+        st_first = (state_text.splitlines() or [""])[0].strip()
+        why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+        stopped_ref = read_text(lane_dir / "stopped_ref").strip()
+        stopped_kind = read_text(lane_dir / "stopped_kind").strip()
+        if stopped_ref and stopped_ref not in why:
+            klabel = {"stash_commits": "stash あり", "stash": "stash あり", "commits": "コミットだけ"}.get(stopped_kind, "")
+            info = f"退避：{stopped_ref}（{klabel}）" if klabel else f"退避：{stopped_ref}"
+            why = f"{why}（{info}）" if why else info
+        if item and item != "inbox":
+            new_q = skip_item_in_queue(q_text, item, why)
+            if new_q != q_text:
+                atomic_write(q_path, new_q)
+
+    if warnings:
+        existing_w = read_text(lane_dir / "warnings")
+        sep = "" if not existing_w or existing_w.endswith("\n") else "\n"
+        atomic_write(lane_dir / "warnings", existing_w + sep + "\n".join(warnings) + "\n")
+        for w in warnings:
+            print(w, file=sys.stderr)
+
+    return 0
+
+
+def cmd_write_state(argv):
+    if len(argv) < 2:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    summary = argv[1]
+    running = active_lanes(d)
+    lines = [summary]
+    if running:
+        parts = []
+        for lane, item, _, waiting in running:
+            parts.append(f"レーン{lane}:{item}（取り込み待ち）" if waiting else f"レーン{lane}:{item}")
+        lines.append(" ".join(parts))
+    atomic_write(d / "state", "\n".join(lines) + "\n")
+    return 0
+
+
+def cmd_queue_edit(argv):
+    if len(argv) < 2:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    sub = argv[1]
+    q_path = d / "queue.md"
+    edit_path = d / "queue.md.edit"
+    base_path = d / "queue.md.base"
+    sha_path = d / "queue.md.base.sha"
+
+    if sub == "begin":
+        if not q_path.is_file():
+            print(f"queue.md がない：{q_path}", file=sys.stderr)
+            return 1
+        if edit_path.exists():
+            print(f"すでに編集中（{edit_path} がある）。終わるなら queue-edit end、やり直すなら trash してから begin", file=sys.stderr)
+            return 1
+        text = read_text(q_path)
+        atomic_write(base_path, text)
+        atomic_write(edit_path, text)
+        atomic_write(sha_path, sha256_text(text) + "\n")
+        print(str(edit_path))
+        return 0
+
+    if sub == "end":
+        if not edit_path.is_file() or not base_path.is_file():
+            print("queue-edit begin を先に行う必要がある", file=sys.stderr)
+            return 1
+        cur_text = read_text(q_path)
+        base_sha = read_text(sha_path).strip()
+        cur_sha = sha256_text(cur_text)
+        if cur_sha == base_sha:
+            edit_text = read_text(edit_path)
+            atomic_write(q_path, edit_text)
+            for p in (edit_path, base_path, sha_path):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            print("queue.md を更新した")
+            return 0
+
+        res = subprocess.run(
+            ["git", "merge-file", "-p",
+             "-L", "今のqueue.md", "-L", "begin時", "-L", "queue.md.edit",
+             str(q_path), str(base_path), str(edit_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if res.returncode == 0:
+            atomic_write(q_path, res.stdout)
+            for p in (edit_path, base_path, sha_path):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            print("begin からの変更とマージして queue.md を更新した")
+            return 0
+
+        print("begin のあとに queue.md が変わり、差分が衝突したため反映しなかった（queue.md.edit は残した）", file=sys.stderr)
+        diff_res = subprocess.run(
+            ["diff", "-u", str(base_path), str(q_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if diff_res.stdout:
+            print("--- begin から今の queue.md への変化 ---", file=sys.stderr)
+            print(diff_res.stdout, file=sys.stderr)
+        if res.stdout:
+            print("--- 衝突したマージ結果 ---", file=sys.stderr)
+            print(res.stdout, file=sys.stderr)
+        return 1
+
+    print(f"不明な queue-edit の引数：{sub}（begin または end）", file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    cmd, rest = argv[1], argv[2:]
+    handlers = {
+        "select-item": cmd_select_item,
+        "allocate-nums": cmd_allocate_nums,
+        "finish-lane": cmd_finish_lane,
+        "write-state": cmd_write_state,
+        "migrate-handover": cmd_migrate_handover,
+        "queue-edit": cmd_queue_edit,
+    }
+    if cmd not in handlers:
+        print(f"不明なコマンド：{cmd}", file=sys.stderr)
+        return 2
+    return handlers[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
