@@ -13,6 +13,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | 場所 | 中身 | git |
 |---|---|---|
 | `bin/agent-relay` | ループ本体 | 入れる |
+| `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す。区切りの回が引き継ぎを足したあとに流す（案件の prompt.md に書く） | 入れる |
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
 | `dashboard/` | 進み具合と時間・費用のダッシュボード（全案件で共通。`build.py <案件>`） | 入れる |
 | `templates/` | 新しい案件の config・prompt.md・queue.md の見本 | 入れる |
