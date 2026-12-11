@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""memory の索引（MEMORY.md）から、区切りごとの引き継ぎの行を新しい N 件だけ残して外す。
+
+索引は会話の最初から最後まで読み込まれるので、区切りのたびに1行ずつ伸びると、全部の回が高くなる。
+引き継ぎのファイルそのものは消さない（古いものは grep で探す）。何度流しても同じ結果になる。
+
+使い方： trim-memory-index <MEMORY.md> [残す件数=5] [引き継ぎの行の目印=(project_handoff_]
+"""
+import os
+import sys
+import tempfile
+
+
+def trim(lines, keep, mark):
+    hits = [i for i, line in enumerate(lines) if mark in line]
+    drop = set(hits[:-keep]) if keep > 0 else set(hits)
+    return [line for i, line in enumerate(lines) if i not in drop], len(drop)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    path = argv[1]
+    keep = int(argv[2]) if len(argv) > 2 else 5
+    mark = argv[3] if len(argv) > 3 else "(project_handoff_"
+    with open(path, encoding="utf-8") as f:
+        lines = f.readlines()
+    kept, dropped = trim(lines, keep, mark)
+    if dropped:
+        # 書いている途中で読まれても壊れた索引にならないよう、別のファイルに書いてから置き換える
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".MEMORY.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        os.replace(tmp, path)
+    print(f"索引から引き継ぎの行を {dropped} 件外した（残り {len(kept)} 行）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
