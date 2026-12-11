@@ -5,3 +5,5 @@ PERMISSION_MODE=auto
 CODE_PATHS="src tests"  # ここが変わったのにレビューのエージェントを呼んでいなければ STOP
 FLOW_PATTERN="curl |npm run dev"  # コードが変わったのに、これに当たるコマンド（アプリを起こして通す）がなければ知らせる
 REVIEW_MODEL=opus       # レビューのエージェントがこれ以外のモデルなら知らせる
+MEMORY_INDEX=""        # 毎回読み込まれる memory の索引（例 ~/.claude/projects/<repo の名前>/memory/MEMORY.md）。区切りのたびに引き継ぎの行を新しい5件だけ残す
+INVENTORY_EVERY=40     # この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す（0 で足さない）

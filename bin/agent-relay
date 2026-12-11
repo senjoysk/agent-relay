@@ -14,7 +14,10 @@
 #   common.md             … 共通の指示（{DIR} を案件のフォルダに置き換える）
 #   <案件>/config         … REPO=・MODEL=（既定のモデル。項目に [Opus] があれば opus）・PERMISSION_MODE=・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
-#                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）
+#                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
+#                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
+#                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
+#                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
 #   <案件>/prompt.md      … 案件の指示（共通の指示の「この案件の約束」に続ける）
 #   <案件>/queue.md       … 順番。<案件>/state … 状態。<案件>/log/ … stream-json。<案件>/usage.tsv
 # 試すときは AGENT_RELAY_HOME=別のフォルダ で全部を分ける。
@@ -79,6 +82,7 @@ NAME=$1; shift
 DIR=$HOME_DIR/$NAME
 [ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
+MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 source "$DIR/config"
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 STATE=$DIR/state
@@ -271,6 +275,11 @@ for i in $(seq 1 "$MAX"); do
     if [ -n "$FLOW_PATTERN" ] && ! jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Bash") | .input.command' "$LOG" 2>/dev/null | grep -Eq "$FLOW_PATTERN"; then
       EXTRA="$EXTRA。⚠ アプリを起動してふつうの流れを通していない"
     fi
+  fi
+  # memory の手入れ：索引の引き継ぎを絞り、決まった区切りの数ごとに棚卸しの項目を足す（区切りの会話に任せず、ここで必ず行う）
+  if [ -n "$MEMORY_INDEX" ]; then
+    MU=$("${0:A:h}/memory-upkeep" "$DIR" "${~MEMORY_INDEX}" "$HANDOFF_KEEP" "$INVENTORY_EVERY" "$HANDOFF_MARK" 2>&1 | grep 棚卸し)
+    [ -n "$MU" ] && EXTRA="$EXTRA。$MU"
   fi
   [ -n "$PUB" ] && EXTRA="$EXTRA。申し送り：$(echo "$PUB" | tr '\n' ' ')"
   case "$ST" in

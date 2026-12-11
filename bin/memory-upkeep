@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""区切りが終わるたびに agent-relay が呼ぶ、memory の手入れ。
+
+1. 索引（MEMORY.md など、毎回読み込まれるもの）から、区切りごとの引き継ぎの行を新しい KEEP 件だけ残して外す
+   （trim-memory-index。ファイルは消さない）
+2. EVERY 区切りごとに、queue.md の「## 次にやる」の一番上に「memory の棚卸し」の項目を足す。
+   区切りの会話は一覧を作って「要承認」で止まり、消す・直すのは人の了承のあと監督が行う。
+   すでに棚卸しの項目が queue にあれば（済んだもの以外）足さない。
+
+使い方：memory-upkeep <案件のフォルダ> <索引> [残す件数=5] [棚卸しの間隔=0（足さない）] [引き継ぎの行の目印]
+数えるのは usage.tsv の行（区切りの数）。前の棚卸しを足したときの行数を <案件のフォルダ>/memory-inventory.at に持つ。
+"""
+import datetime
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+MARK = "memory の棚卸し"
+
+
+def active_part(text):
+    """「## 済んだもの」より前（次にやる・触らないもの・止めたもの）。"""
+    i = text.find("## 済んだもの")
+    return text if i < 0 else text[:i]
+
+
+def add_item(queue, item_for):
+    text = queue.read_text(encoding="utf-8")
+    if MARK in active_part(text):
+        return None
+    m = re.search(r"^次の番号：Q(\d+)$", text, re.M)
+    head = re.search(r"^## 次にやる\n", text, re.M)
+    if not m or not head:
+        print("queue.md に「次の番号：Q…」か「## 次にやる」がないので、棚卸しの項目を足さなかった", file=sys.stderr)
+        return None
+    n = int(m.group(1))
+    q = f"Q{n:02d}"
+    text = text[:head.end()] + item_for(q) + "\n" + text[head.end():]
+    text = re.sub(r"^次の番号：Q\d+$", f"次の番号：Q{n + 1:02d}", text, count=1, flags=re.M)
+    tmp = queue.with_name(".queue.md.new")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, queue)
+    return q
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[1])
+    index = pathlib.Path(argv[2]).expanduser()
+    keep = int(argv[3]) if len(argv) > 3 and argv[3] else 5
+    every = int(argv[4]) if len(argv) > 4 and argv[4] else 0
+    mark = argv[5] if len(argv) > 5 and argv[5] else "(project_handoff_"
+
+    if index.is_file():
+        trim = pathlib.Path(__file__).with_name("trim-memory-index")
+        subprocess.run([str(trim), str(index), str(keep), mark], check=False)
+    else:
+        print(f"索引 {index} がない", file=sys.stderr)
+
+    if every <= 0:
+        return 0
+    usage = d / "usage.tsv"
+    rows = max(0, len(usage.read_text(encoding="utf-8").splitlines()) - 1) if usage.is_file() else 0
+    at = d / "memory-inventory.at"
+    if not at.is_file():  # 初めては数え始めるだけ
+        at.write_text(f"{rows}\n")
+        return 0
+    if rows - int(at.read_text().strip() or 0) < every:
+        return 0
+    out = d / f"memory-inventory-{datetime.date.today():%Y%m%d}.md"
+    # 引き継ぎは数が多いので、前の棚卸しを足したあとに書かれたものだけを見せる（それより前のものは前の棚卸しで見た）
+    since = datetime.datetime.fromtimestamp(at.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+
+    def item_for(q):
+        return (f"- {q} [Opus] [要承認] {MARK}（agent-relay が {every} 区切りごとに足す。やり方は共通の指示の「{MARK}」）："
+                f"索引 `{index}` と同じフォルダのメモを見て（区切りごとの引き継ぎは {since} より後に書かれたものだけ）、"
+                f"一覧を `{out}` に書く。消す・直すのは人の了承のあと監督が行う")
+
+    q = add_item(d / "queue.md", item_for)
+    at.write_text(f"{rows}\n")
+    if q:
+        print(f"{MARK}の項目 {q} を「次にやる」の一番上に足した")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -13,7 +13,8 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | 場所 | 中身 | git |
 |---|---|---|
 | `bin/agent-relay` | ループ本体 | 入れる |
-| `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す。区切りの回が引き継ぎを足したあとに流す（案件の prompt.md に書く） | 入れる |
+| `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
+| `bin/memory-upkeep` | 区切りが終わるたびに本体が呼ぶ memory の手入れ（上の絞り込みと、決まった区切りの数ごとの棚卸しの項目） | 入れる |
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
 | `dashboard/` | 進み具合と時間・費用のダッシュボード（全案件で共通。`build.py <案件>`） | 入れる |
 | `templates/` | 新しい案件の config・prompt.md・queue.md の見本 | 入れる |
@@ -79,6 +80,14 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 - `CODE_PATHS` が変わったのに、レビューのエージェントを呼んでいなければ STOP
 - レビューのモデルが `REVIEW_MODEL` でない・`FLOW_PATTERN` のコマンド（アプリを起こして通す）がないときは通知に ⚠
 - 区切りが終わるたびに macOS の通知と `usage.tsv` に1行
+
+### memory の手入れ（config の `MEMORY_INDEX` があるとき）
+
+区切りの会話の memory は、索引（MEMORY.md）が毎回読み込まれ、区切りごとの引き継ぎで伸び続ける。本体が区切りのたびに `bin/memory-upkeep` を呼ぶ。
+
+- 索引から引き継ぎの行（目印 `HANDOFF_MARK`）を新しい `HANDOFF_KEEP` 件（既定5）だけ残す。ファイルは消さない（古いものは grep で探す）
+- `INVENTORY_EVERY` 区切りごとに、`queue.md` の一番上に「[Opus] [要承認] memory の棚卸し」の項目を足す。区切りの会話は共通の指示の「memory の棚卸し」に従って一覧（`<案件>/memory-inventory-日付.md`）を作り、要承認で止まる（`SKIP_ON_STOP=1` なら「止めたもの」に移って次へ）
+- 監督は一覧を人に見せ、了承を得たものだけを消す（`trash`）・直す・リポジトリへ移す。済んだら項目を「済んだもの」へ。人の了承なしには消さない
 
 ## ダッシュボード（案件の進み具合と、時間・費用）
 
