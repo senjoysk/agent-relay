@@ -4,12 +4,13 @@
 すべて取りまとめ（または lock 保持下）から呼ぶ。Python 3.9 互換。
 
 使い方：
-  relay-ops select-item      <DIR> <has_inbox(0|1)>
-  relay-ops allocate-nums    <DIR> <q_take> [name:prefix:take:repo_max ...]
-  relay-ops finish-lane      <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
-  relay-ops write-state      <DIR> <summary_line>
-  relay-ops migrate-handover <DIR>
-  relay-ops queue-edit       <DIR> <begin|end>
+  relay-ops select-item       <DIR> <has_inbox(0|1)>
+  relay-ops allocate-nums     <DIR> <q_take> [name:prefix:take:repo_max ...]
+  relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
+  relay-ops write-state       <DIR> <summary_line>
+  relay-ops migrate-handover  <DIR>
+  relay-ops queue-edit        <DIR> <begin|end>
+  relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
 """
 import hashlib
 import json
@@ -75,7 +76,7 @@ def is_barrier_line(item_id, line):
 
 
 def active_lanes(d):
-    """稼働中（item が非空）のレーン番号と (item, line, waiting_merge) のリストを返す。"""
+    """稼働中（item が非空）のレーン番号と (item, line, tag) のリストを返す。"""
     lanes_dir = pathlib.Path(d) / "lanes"
     if not lanes_dir.is_dir():
         return []
@@ -86,8 +87,16 @@ def active_lanes(d):
         item = read_text(p / "item").strip()
         if item:
             line = read_text(p / "line").strip()
-            waiting = (p / "waiting_merge").exists()
-            out.append((p.name, item, line, waiting))
+            ph = read_text(p / "phase").strip()
+            if (p / "HOLD").exists() or ph == "held":
+                tag = "HOLD"
+            elif (p / "waiting_merge").exists():
+                tag = "取り込み待ち"
+            elif ph == "fixing":
+                tag = "起こし直し"
+            else:
+                tag = ""
+            out.append((p.name, item, line, tag))
     return out
 
 
@@ -579,11 +588,63 @@ def cmd_write_state(argv):
     lines = [summary]
     if running:
         parts = []
-        for lane, item, _, waiting in running:
-            parts.append(f"レーン{lane}:{item}（取り込み待ち）" if waiting else f"レーン{lane}:{item}")
+        for lane, item, _, tag in running:
+            parts.append(f"レーン{lane}:{item}（{tag}）" if tag else f"レーン{lane}:{item}")
         lines.append(" ".join(parts))
     atomic_write(d / "state", "\n".join(lines) + "\n")
     return 0
+
+
+def _normalized_code_diff(wt, base, head, code_paths):
+    cmd = ["git", "-C", str(wt), "diff", "--no-color", "-U0", f"{base}..{head}", "--"] + list(code_paths)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        return None
+    lines = []
+    for line in res.stdout.splitlines():
+        if line.startswith("index ") or line.startswith("@@ "):
+            continue
+        lines.append(line)
+    return lines
+
+
+def cmd_code_patch_changed(argv):
+    """起こし直しの前後で CODE_PATHS の差分の中身が変わったか判定する。
+    標準出力に "unchanged"（変わっていない）または "changed"（変わった・判定不能）を出す。
+    呼び出し側は出力が "unchanged" かつ終了コード 0 のときだけレビュー不要とみなす（例外時は安全側＝変わった扱い）。
+    """
+    if len(argv) < 6:
+        print("changed")
+        return 2
+    wt, pre_base, pre_head, post_base, post_head = argv[:5]
+    code_paths = [p for p in argv[5:] if p]
+    if not code_paths:
+        print("unchanged")
+        return 0
+
+    try:
+        rd = subprocess.run(
+            ["git", "-C", str(wt), "range-diff", "--no-color",
+             f"{pre_base}..{pre_head}", f"{post_base}..{post_head}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+        )
+        if rd.returncode == 0 and rd.stdout.strip():
+            rd_lines = [l for l in rd.stdout.splitlines() if l.strip()]
+            if rd_lines and all(re.match(r"^\s*\d+:\s+\S+\s+=\s+\d+:", l) for l in rd_lines):
+                print("unchanged")
+                return 0
+
+        before = _normalized_code_diff(wt, pre_base, pre_head, code_paths)
+        after = _normalized_code_diff(wt, post_base, post_head, code_paths)
+        if before is None or after is None:
+            print("changed")
+            return 0
+        print("unchanged" if before == after else "changed")
+        return 0
+    except Exception as ex:
+        print(f"code-patch-changed で例外：{ex}", file=sys.stderr)
+        print("changed")
+        return 1
 
 
 def cmd_queue_edit(argv):
@@ -673,6 +734,7 @@ def main(argv):
         "write-state": cmd_write_state,
         "migrate-handover": cmd_migrate_handover,
         "queue-edit": cmd_queue_edit,
+        "code-patch-changed": cmd_code_patch_changed,
     }
     if cmd not in handlers:
         print(f"不明なコマンド：{cmd}", file=sys.stderr)

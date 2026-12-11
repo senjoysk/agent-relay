@@ -20,9 +20,10 @@
 # 置き場所：$AGENT_RELAY_HOME（既定 ~/.agent-relay）
 #   common.md             … 共通の指示（{DIR} を案件のフォルダ、{LANE} をレーンのフォルダに置き換える）
 #   <案件>/config         … REPO=・MODEL=（既定のモデル。項目に [Opus] があれば opus）・PERMISSION_MODE=・
-#                           LANES=（既定 1。1 でも lanes/1 の worktree で回す）・LANE_ROOT=（既定 ${REPO}-lanes）・
+#                           LANES=（既定 1。1 でも lanes/1 の worktree で回す。2 以上で並列）・LANE_ROOT=（既定 ${REPO}-lanes）・
 #                           LANE_LINK=（REPO から worktree に symlink する相対パスの並び）・
 #                           LANE_SETUP=（worktree を作ったとき1回流すコマンド）・
+#                           VERIFY_CMD=（rebase 後にレーンで流す検証コマンド。CHANGED を環境変数で渡す）・
 #                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
@@ -352,12 +353,117 @@ save_to_branch() {
   return 0
 }
 
-mark_save_failed() {
-  local lane_dir=$1 item=$2
+# 既に stash create で作った sha を relay/leftover/<item>-<stamp> に結びつける（取り込み成功後に呼ぶ）
+save_sha_as_leftover() {
+  local wt=$1 item=$2 sha=$3 ref_file=$4 kind_file=$5
+  local stamp=$(date +%m%d-%H%M)
+  if git -C "$wt" show-ref --verify --quiet "refs/heads/relay/leftover/${item}-${stamp}"; then
+    stamp=$(date +%m%d-%H%M%S)
+  fi
+  local ref="relay/leftover/${item}-${stamp}"
+  if ! git -C "$wt" update-ref "refs/heads/$ref" "$sha" >/dev/null 2>&1; then
+    return 1
+  fi
+  printf "%s\n" "$ref" > "$ref_file"
+  printf "stash\n" > "$kind_file"
+  return 0
+}
+
+# めったに起きない異常（退避失敗など）：自動で直さず HOLD に状態・場所・手順を書いて止める
+write_hold() {
+  local n=$1 item=$2 reason=$3
+  local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n"
   echo 1 > "$lane_dir/save_failed"
   local orig=$(cat "$lane_dir/state" 2>/dev/null)
-  printf "STOP: %s 退避ブランチを作れなかった（作業ツリーはそのまま残した）\n" "$item" > "$lane_dir/state"
+  printf "STOP: %s %s\n" "$item" "$reason" > "$lane_dir/state"
   [ -n "$orig" ] && printf "%s\n" "$orig" >> "$lane_dir/state"
+  cat <<EOF > "$lane_dir/HOLD"
+状態：$reason
+項目：$item
+作業ツリー：$wt
+元の state：
+${orig:-（なし）}
+
+人がすること：
+1. 作業ツリー（$wt）の git status / git diff / git log main..HEAD を確認し、必要な変更を回収する
+2. 片付けて再開するとき：
+   git -C "$wt" checkout -B "relay/lane$n" main && git -C "$wt" reset --hard main
+   trash "$lane_dir"/*
+EOF
+}
+
+# lanes/N/temp_stash（取り込みの前に一時退避した未コミット残り）を作業ツリーに戻す。
+# STOP・コミット0件で退避するときに使う（戻さないと残りがどの枝にも入らずに消える）。戻せなければ HOLD を書いて 1
+restore_temp_stash() {
+  local n=$1 item=$2 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" ts
+  ts=$(cat "$lane_dir/temp_stash" 2>/dev/null)
+  [ -n "$ts" ] || return 0
+  if ! git -C "$wt" stash apply "$ts" >/dev/null 2>&1; then
+    write_hold "$n" "$item" "未コミット残りを作業ツリーに戻せなかった（temp_stash: $ts。git -C \"$wt\" stash apply $ts で戻すか、git -C \"$wt\" branch relay/leftover/${item}-manual $ts で残す）"
+    return 1
+  fi
+  rm -f "$lane_dir/temp_stash"
+  TEMP_STASH=""
+  return 0
+}
+
+# 取り込み成功後に leftover ブランチ作成に失敗した場合の HOLD（コミットは main 済みなので state 1行目は壊さない）
+write_leftover_hold() {
+  local n=$1 item=$2 sha=$3
+  local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n"
+  cat <<EOF > "$lane_dir/HOLD"
+状態：取り込み後の未コミット残り（leftover）の退避ブランチを作れなかった
+項目：$item
+作業ツリー：$wt
+未コミット残りの sha：$sha（どのブランチにも結ばれていないため gc 前に回収する）
+
+人がすること：
+1. 未コミット残りを回収する（例：git -C "$REPO" stash apply "$sha" または git -C "$REPO" branch "relay/leftover/${item}-manual" "$sha"）
+2. 回収を確認したら片付けて再開する：
+   git -C "$wt" checkout -B "relay/lane$n" main && git -C "$wt" reset --hard main
+   trash "$lane_dir"/*
+EOF
+}
+
+save_state_meta() {
+  local lane_dir=$1 st1 pub sl
+  st1=$(head -1 "$lane_dir/state" 2>/dev/null)
+  case "$st1" in
+    "STOP: 要承認"*|"STOP:要承認"*)
+      [ -s "$lane_dir/orig_approval" ] || printf "%s\n" "$st1" > "$lane_dir/orig_approval" ;;
+  esac
+  pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+  if [ -n "$pub" ]; then
+    while IFS= read -r sl; do
+      [ -n "$sl" ] || continue
+      if ! grep -Fqx -- "$sl" "$lane_dir/saved_pub" 2>/dev/null; then
+        printf "%s\n" "$sl" >> "$lane_dir/saved_pub"
+      fi
+    done <<< "$pub"
+  fi
+}
+
+restore_saved_pub() {
+  local lane_dir=$1 cur_pub sl
+  [ -s "$lane_dir/saved_pub" ] || return 0
+  [ -s "$lane_dir/state" ] || return 0
+  cur_pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+  while IFS= read -r sl; do
+    [ -n "$sl" ] || continue
+    if ! print -r -- "$cur_pub" | grep -Fqx -- "$sl"; then
+      printf "%s\n" "$sl" >> "$lane_dir/state"
+    fi
+  done < "$lane_dir/saved_pub"
+}
+
+restore_orig_approval() {
+  local lane_dir=$1 orig rest
+  [ -s "$lane_dir/orig_approval" ] || return 0
+  orig=$(head -1 "$lane_dir/orig_approval")
+  rest=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+  printf "%s\n" "$orig" > "$lane_dir/state"
+  [ -n "$rest" ] && printf "%s\n" "$rest" >> "$lane_dir/state"
+  restore_saved_pub "$lane_dir"
 }
 
 restore_hint() {
@@ -398,7 +504,9 @@ clear_lane_files() {
   local lane_dir=$1 f
   for f in item line session state done.md new.md handoff phase pid fixes newnums \
            decisions.md notes.md merged stopped_ref stopped_kind leftover_ref leftover_kind \
-           save_failed waiting_merge extra review_warn warnings upkeep_msg \
+           save_failed HOLD waiting_merge fix_priority need_verify temp_stash orig_approval \
+           saved_pub usage_recorded extra review_warn warnings upkeep_msg \
+           merge_fail_reason merge_fail_m merge_fail_tail verify.out fix_logs \
            log logs start model rc commits; do
     rm -f "$lane_dir/$f"
   done
@@ -418,34 +526,94 @@ clear_lane() {
   reset_lane_worktree "$n"
 }
 
-# 戻り値：0=取り込み成功（phase=merged）、2=rebase 衝突（STOP）、3=stop 印で中断（phase=merging のまま）
-merge_lane() {
+# ほかに起こし直し完了で優先待ち（fix_priority）している稼働レーンがあるか
+other_lane_has_fix_priority() {
+  local self=$1 k kp
+  for k in $(seq 1 "$LANES"); do
+    [ "$k" -eq "$self" ] && continue
+    if [ -f "$DIR/lanes/$k/fix_priority" ]; then
+      kp=$(cat "$DIR/lanes/$k/pid" 2>/dev/null)
+      if [ -n "$kp" ] && kill -0 "$kp" 2>/dev/null; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+# 取り込み1回分の試行。
+# 戻り値：
+#   0 = 取り込み成功（phase=merged）
+#   3 = stop 印で待ちを中断（phase=merging のまま）
+#  10 = rebase 衝突（merge_fail_* を書いてロック解放済み）
+#  11 = VERIFY_CMD が2回落ちた（merge_fail_* を書いてロック解放済み）
+merge_lane_once() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1"
-  local item=$(cat "$lane_dir/item" 2>/dev/null)
-  local fd M cur_br wait_reason notified=0 waited
+  local fd M cur_br wait_reason notified=0 waited yield_cnt=0 rebase_out changed vrc
   echo merging > "$lane_dir/phase"
   while true; do
     if [ -e "$STOPFLAG" ]; then
       rm -f "$lane_dir/waiting_merge"
       return 3
     fi
+
+    # 起こし直しが終わったレーンを先に通す
+    if [ ! -f "$lane_dir/fix_priority" ]; then
+      yield_cnt=0
+      while [ "$yield_cnt" -lt 30 ] && other_lane_has_fix_priority "$n"; do
+        [ -e "$STOPFLAG" ] && { rm -f "$lane_dir/waiting_merge"; return 3; }
+        sleep 1
+        yield_cnt=$((yield_cnt + 1))
+      done
+    fi
+
     : >> "$DIR/merge.lock"
     zsystem flock -f fd "$DIR/merge.lock" || return 1
     cur_br=$(git -C "$REPO" symbolic-ref -q HEAD 2>/dev/null)
     if [ "$cur_br" = "refs/heads/main" ]; then
       M=$(git -C "$REPO" rev-parse main)
+      local need_verify=0
       if ! git -C "$wt" merge-base --is-ancestor "$M" HEAD; then
-        if ! git -C "$wt" rebase "$M" >/dev/null 2>&1; then
-          git -C "$wt" rebase --abort 2>/dev/null
-          rm -f "$lane_dir/waiting_merge"
+        rebase_out=$(git -C "$wt" rebase "$M" 2>&1)
+        if [ $? -ne 0 ]; then
+          git -C "$wt" rebase --abort >/dev/null 2>&1
+          echo 1 > "$lane_dir/need_verify"
+          rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority"
+          printf "conflict\n" > "$lane_dir/merge_fail_reason"
+          printf "%s\n" "$M" > "$lane_dir/merge_fail_m"
+          print -r -- "$rebase_out" | tail -n 40 > "$lane_dir/merge_fail_tail"
           zsystem flock -u "$fd" 2>/dev/null
-          printf "STOP: %s main への載せ直しで衝突した\n" "$item" > "$lane_dir/state"
-          return 2
+          return 10
+        fi
+        echo 1 > "$lane_dir/need_verify"
+        need_verify=1
+      elif [ -f "$lane_dir/need_verify" ] || [ -f "$lane_dir/fix_priority" ]; then
+        need_verify=1
+      fi
+      # rebase した、または VERIFY 待ち（need_verify / fix_priority）のときは VERIFY_CMD をロックの中で流す（落ちたら1回だけ流し直す）
+      if [ "$need_verify" -eq 1 ] && [ -n "$VERIFY_CMD" ]; then
+        changed=$(git -C "$wt" diff --name-only "${M}..HEAD" 2>/dev/null)
+        ( cd "$wt" && export RELAY_LANE="$n" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
+        vrc=$?
+        if [ "$vrc" -ne 0 ]; then
+          echo "[レーン$n] VERIFY_CMD が落ちたため1回だけ流し直す" >&2
+          ( cd "$wt" && export RELAY_LANE="$n" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
+          vrc=$?
+        fi
+        if [ "$vrc" -ne 0 ]; then
+          echo 1 > "$lane_dir/need_verify"
+          rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority"
+          printf "verify\n" > "$lane_dir/merge_fail_reason"
+          printf "%s\n" "$M" > "$lane_dir/merge_fail_m"
+          tail -n 40 "$lane_dir/verify.out" > "$lane_dir/merge_fail_tail"
+          zsystem flock -u "$fd" 2>/dev/null
+          return 11
         fi
       fi
       if git -C "$REPO" merge --ff-only "$br" >/dev/null 2>&1; then
         git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
-        rm -f "$lane_dir/waiting_merge"
+        wc -w < "$lane_dir/merged" | tr -d ' ' > "$lane_dir/commits"
+        rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority" "$lane_dir/need_verify"
         echo merged > "$lane_dir/phase"
         zsystem flock -u "$fd" 2>/dev/null
         return 0
@@ -472,11 +640,255 @@ merge_lane() {
   done
 }
 
+# 取り込み＋衝突・VERIFY 失敗時の起こし直し（--resume）ループ。
+# 戻り値：
+#   0 = 取り込み成功（phase=merged）
+#   2 = STOP（state 更新済み。呼び出し元で relay/stopped に退避する）
+#   3 = stop 印で中断（phase=merging のまま）
+#   4 = 起こし直しが途中で落ちた（state 未記入。phase=fixing のまま backoff へ）
+# 引数：n [temp_stash_var_name]
+merge_and_fix_lane() {
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1"
+  local item=$(cat "$lane_dir/item" 2>/dev/null)
+  local model=$(cat "$lane_dir/model" 2>/dev/null)
+  [ -n "$model" ] || model="$MODEL"
+  local fixes=$(cat "$lane_dir/fixes" 2>/dev/null)
+  [ -n "$fixes" ] || fixes=0
+  local has_fixed=0 total_fixes=0 prev_M="" prev_reason=""
+  local mrc fail_reason fail_M fail_tail sid pre_base pre_head post_base post_head
+  local saved_pub fix_start fix_log fix_prompt fix_rc fix_st fix_pub fix_rev gd new_ts
+
+  save_state_meta "$lane_dir"
+  while true; do
+    merge_lane_once "$n"
+    mrc=$?
+    case "$mrc" in
+      0)
+        restore_orig_approval "$lane_dir"
+        return 0 ;;
+      3) return 3 ;;
+      10|11)
+        fail_reason=$(cat "$lane_dir/merge_fail_reason" 2>/dev/null)
+        fail_M=$(cat "$lane_dir/merge_fail_m" 2>/dev/null)
+        fail_tail=$(cat "$lane_dir/merge_fail_tail" 2>/dev/null)
+
+        # fixes は「会話が直したのに、同じ理由でまた取り込めなかった」回だけ数える
+        # （main が先に進んだだけの衝突は数えない）
+        if [ "$has_fixed" -eq 1 ]; then
+          if [ "$fail_reason" = "conflict" ] && [ -n "$prev_M" ] && [ "$fail_M" != "$prev_M" ]; then
+            :
+          else
+            fixes=$((fixes + 1))
+            echo "$fixes" > "$lane_dir/fixes"
+            if [ "$fixes" -ge 2 ]; then
+              printf "STOP: %s 起こし直しで2回直しても取り込めなかった（%s）\n" "$item" "$fail_reason" > "$lane_dir/state"
+              restore_saved_pub "$lane_dir"
+              return 2
+            fi
+          fi
+        fi
+
+        total_fixes=$((total_fixes + 1))
+        if [ "$total_fixes" -gt 6 ]; then
+          printf "STOP: %s 起こし直しの回数が上限を超えた（%s）\n" "$item" "$fail_reason" > "$lane_dir/state"
+          restore_saved_pub "$lane_dir"
+          return 2
+        fi
+        prev_M="$fail_M"
+        prev_reason="$fail_reason"
+
+        # 未コミット残り（TEMP_STASH）は起こし直し前に作業ツリーへ戻さない（git rebase を邪魔しない・残りを誤コミットさせない）
+
+        sid=$(cat "$lane_dir/session" 2>/dev/null)
+        if [ -z "$sid" ]; then
+          printf "STOP: %s session_id がなく起こし直しできない（%s）\n" "$item" "$fail_reason" > "$lane_dir/state"
+          restore_saved_pub "$lane_dir"
+          return 2
+        fi
+
+        pre_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+        pre_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+
+        save_state_meta "$lane_dir"
+        echo fixing > "$lane_dir/phase"
+        rm -f "$lane_dir/state"
+
+        fix_start=$(date '+%m/%d %H:%M')
+        fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix${total_fixes}.jsonl"
+
+        local reason_desc
+        if [ "$fail_reason" = "conflict" ]; then
+          reason_desc="衝突した：
+$fail_tail"
+        else
+          reason_desc="VERIFY_CMD が落ちた：
+$fail_tail"
+        fi
+
+        fix_prompt="main が進み、あなたのコミットを main に載せ直すと ${reason_desc}
+
+git rebase main で載せ直し、衝突を解き、テストを流し直す。衝突を解いてコードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）。
+連番の #番号が重なったら、あとから足した側（あなたの側）の番号を振り直し、参照も直す。
+終わったら、レーンのフォルダ（${lane_dir}）の state の1行目を CONTINUE にして終わる（直せなければ STOP: ${item} <理由> にする）。"
+
+        echo "[レーン$n] $item 起こし直し（$fail_reason・${total_fixes}回目・--resume $sid）→ $fix_log"
+        ( cd "$wt" && RELAY_LANE="$n" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
+            --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
+        CPID=$!
+        watchdog "$CPID" "$fix_log" &
+        WPID=$!
+        wait "$CPID"; fix_rc=$?
+        kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+        CPID=""; WPID=""
+        echo "$fix_rc" > "$lane_dir/rc"
+        echo "$fix_log" >> "$lane_dir/logs"
+
+        grep '"type":"result"' "$fix_log" 2>/dev/null | tail -1 | jq -r '.result // ""' 2>/dev/null
+
+        fix_st=$(head -1 "$lane_dir/state" 2>/dev/null)
+        if [ -n "$fix_st" ]; then
+          save_state_meta "$lane_dir"
+          restore_saved_pub "$lane_dir"
+        fi
+
+        printf "%s\t%s\t%s\t%s\n" "$fix_start" "$model" "$fix_log" "FIX:${fix_st%% *}" >> "$lane_dir/fix_logs"
+        has_fixed=1
+
+        case "$fix_st" in
+          STOP*)
+            return 2 ;;
+          CONTINUE*|DONE*)
+            # rebase 途中のまま終わっていないか確認
+            gd=$(git -C "$wt" rev-parse --git-dir 2>/dev/null)
+            [[ "$gd" = /* ]] || gd="$wt/$gd"
+            if [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]; then
+              git -C "$wt" rebase --abort >/dev/null 2>&1
+              printf "STOP: %s 起こし直しが rebase 途中のまま終わった\n" "$item" > "$lane_dir/state"
+              restore_saved_pub "$lane_dir"
+              return 2
+            fi
+
+            # 起こし直しの前後で CODE_PATHS の差分の中身が変わったのに REVIEW_MODEL の Agent がなければ STOP
+            # （code-patch-changed が例外や非0で落ちた場合も安全側＝変わった扱い）
+            post_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+            post_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+            if [ -n "$CODE_PATHS" ]; then
+              local cpc_out cpc_rc
+              cpc_out=$("$OPS" code-patch-changed "$wt" "$pre_base" "$pre_head" "$post_base" "$post_head" ${=CODE_PATHS})
+              cpc_rc=$?
+              if [ "$cpc_rc" -ne 0 ] || [ "$cpc_out" != "unchanged" ]; then
+                if [ -n "${REVIEW_MODEL:-}" ]; then
+                  fix_rev=$(jq -r --arg rm "$REVIEW_MODEL" 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent" and (.input.model // "") == $rm) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
+                else
+                  fix_rev=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
+                fi
+                if [ "${fix_rev:-0}" -eq 0 ]; then
+                  local warn="。⚠ 起こし直しでコードが変わったのに ${REVIEW_MODEL:-レビュー} のエージェントを呼んでいない"
+                  printf "%s\n" "$warn" >> "$lane_dir/review_warn"
+                  printf "%s" "$(cat "$lane_dir/extra" 2>/dev/null)$warn" > "$lane_dir/extra"
+                  printf "STOP: %s 起こし直しでコードが変わったのに %s のエージェントを呼んでいない（監督が見る）\n" "$item" "${REVIEW_MODEL:-レビュー}" > "$lane_dir/state"
+                  restore_saved_pub "$lane_dir"
+                  return 2
+                fi
+              fi
+            fi
+
+            # 起こし直し後に未コミット残りがあれば一時退避して再取り込みへ
+            if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+              if [ -n "${TEMP_STASH:-}" ]; then
+                write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で起こし直しにも未コミット残りが発生した"
+                return 2
+              fi
+              git -C "$wt" add -A >/dev/null 2>&1
+              new_ts=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
+              if [ -z "$new_ts" ]; then
+                write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
+                return 2
+              fi
+              TEMP_STASH="$new_ts"
+              printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
+              git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+            fi
+
+            # 起こし直しが CONTINUE で終わったので優先権を立てて取り込みへ
+            echo 1 > "$lane_dir/fix_priority" ;;
+          *)
+            # 起こし直しが途中で落ちた（state 未記入）→ phase=fixing のまま残す
+            return 4 ;;
+        esac ;;
+      *)
+        return 2 ;;
+    esac
+  done
+}
+
+# コミットがあるときの取り込み＋後処理（leftover は取り込み成功後にのみ作る）
+commit_and_merge_phase() {
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" item=$2
+  save_state_meta "$lane_dir"
+  TEMP_STASH=$(cat "$lane_dir/temp_stash" 2>/dev/null)
+  if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$TEMP_STASH" ]; then
+      write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で作業ツリーにも未コミット残りがある"
+      echo finished > "$lane_dir/phase"
+      return 0
+    fi
+    git -C "$wt" add -A >/dev/null 2>&1
+    TEMP_STASH=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
+    if [ -z "$TEMP_STASH" ]; then
+      write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
+      echo finished > "$lane_dir/phase"
+      return 0
+    fi
+    printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
+    git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+  fi
+
+  merge_and_fix_lane "$n"
+  local mrc=$?
+  if [ "$mrc" -eq 0 ]; then
+    # 取り込み成功：一時退避していた未コミット残りがあれば、ここで初めて relay/leftover を作る
+    if [ -n "$TEMP_STASH" ]; then
+      if save_sha_as_leftover "$wt" "$item" "$TEMP_STASH" "$lane_dir/leftover_ref" "$lane_dir/leftover_kind"; then
+        rm -f "$lane_dir/temp_stash"
+      else
+        write_leftover_hold "$n" "$item" "$TEMP_STASH"
+      fi
+    fi
+    return 0
+  elif [ "$mrc" -eq 3 ]; then
+    # stop 印で取り込み待ち中断：temp_stash はファイルに保持したまま phase=merging で抜ける
+    return 0
+  elif [ "$mrc" -eq 4 ]; then
+    # 起こし直しが途中で落ちた：temp_stash・need_verify・saved_pub を残して phase=fixing のまま抜ける
+    return 0
+  else
+    # 取り込み失敗・STOP：未適用コミットを失わないよう先に rebase --abort し、未コミット残りもまとめて stopped の1本にする
+    rm -f "$lane_dir/fix_priority"
+    if [ ! -f "$lane_dir/HOLD" ]; then
+      abort_rebase_if_any "$wt"
+      if [ -n "$TEMP_STASH" ]; then
+        if ! git -C "$wt" stash apply "$TEMP_STASH" >/dev/null 2>&1; then
+          write_hold "$n" "$item" "取り込み失敗後に未コミット残りを戻せなかった（temp_stash: $TEMP_STASH）"
+          echo finished > "$lane_dir/phase"
+          return 0
+        fi
+        rm -f "$lane_dir/temp_stash"
+      fi
+      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+        write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
+      fi
+    fi
+    echo finished > "$lane_dir/phase"
+    return 0
+  fi
+}
+
 # 子プロセス本体（サブシェルでバックグラウンド実行）
 run_lane_worker() {
   local n=$1 mode=$2
   local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n"
-  local CPID="" WPID=""
+  local CPID="" WPID="" TEMP_STASH=""
   trap - EXIT
   trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; exit 143' INT TERM
 
@@ -486,17 +898,7 @@ run_lane_worker() {
 
   if [ "$mode" = "merge_only" ]; then
     abort_rebase_if_any "$wt"
-    merge_lane "$n"
-    local mrc=$?
-    if [ "$mrc" -eq 3 ]; then
-      # stop 印で中断：phase=merging のまま抜ける
-      exit 0
-    elif [ "$mrc" -ne 0 ]; then
-      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
-        mark_save_failed "$lane_dir" "$item"
-      fi
-      echo finished > "$lane_dir/phase"
-    fi
+    commit_and_merge_phase "$n" "$item"
     exit 0
   fi
 
@@ -504,8 +906,10 @@ run_lane_worker() {
     reset_lane_worktree "$n"
   else
     abort_rebase_if_any "$wt"
+    save_state_meta "$lane_dir"
     rm -f "$lane_dir/state" "$lane_dir/extra" "$lane_dir/review_warn" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind" \
-          "$lane_dir/leftover_ref" "$lane_dir/leftover_kind" "$lane_dir/save_failed" "$lane_dir/waiting_merge" "$lane_dir/warnings"
+          "$lane_dir/leftover_ref" "$lane_dir/leftover_kind" "$lane_dir/save_failed" "$lane_dir/waiting_merge" \
+          "$lane_dir/warnings" "$lane_dir/fix_priority"
   fi
   echo work > "$lane_dir/phase"
 
@@ -536,6 +940,10 @@ run_lane_worker() {
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
+    if [ -s "$lane_dir/temp_stash" ]; then
+      PROMPT="$PROMPT
+- コミットしなかった変更は agent-relay が退避していて、作業ツリーには出ていない（取り込みのあとで relay/leftover の枝に残す）。作り直さない。"
+    fi
   fi
 
   echo "[レーン$n] $item（$M）開始 $START → $LOG（途中は agent-relay $NAME watch）"
@@ -557,6 +965,17 @@ run_lane_worker() {
   grep '"type":"result"' "$LOG" 2>/dev/null | tail -1 | jq -r '.result // ""' 2>/dev/null
 
   local ST=$(head -1 "$lane_dir/state" 2>/dev/null)
+  if [ -n "$ST" ]; then
+    save_state_meta "$lane_dir"
+    restore_saved_pub "$lane_dir"
+    case "$ST" in
+      CONTINUE*|DONE*)
+        if [ -s "$lane_dir/orig_approval" ]; then
+          restore_orig_approval "$lane_dir"
+          ST=$(head -1 "$lane_dir/state" 2>/dev/null)
+        fi ;;
+    esac
+  fi
   local BASE=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
   local COMMITS=0
   [ -n "$BASE" ] && COMMITS=$(git -C "$wt" rev-list --count "${BASE}..HEAD" 2>/dev/null || echo 0)
@@ -592,31 +1011,24 @@ run_lane_worker() {
 
   case "$ST" in
     "STOP: 要承認"*|"STOP:要承認"*|CONTINUE*|DONE*)
-      if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
-        if ! save_to_branch "$wt" "relay/leftover" "$item" "relay leftover: $item" "$lane_dir/leftover_ref" "$lane_dir/leftover_kind"; then
-          mark_save_failed "$lane_dir" "$item"
-          echo finished > "$lane_dir/phase"
-          exit 0
-        fi
-      fi
       if [ "$COMMITS" -gt 0 ]; then
-        merge_lane "$n"
-        local mrc=$?
-        if [ "$mrc" -eq 3 ]; then
-          # stop 印で取り込み待ち中断：phase=merging のまま終了
-          exit 0
-        elif [ "$mrc" -ne 0 ]; then
-          if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
-            mark_save_failed "$lane_dir" "$item"
-          fi
-          echo finished > "$lane_dir/phase"
-        fi
+        commit_and_merge_phase "$n" "$item"
       else
+        if ! restore_temp_stash "$n" "$item"; then
+          :
+        elif [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+          if ! save_to_branch "$wt" "relay/leftover" "$item" "relay leftover: $item" "$lane_dir/leftover_ref" "$lane_dir/leftover_kind"; then
+            write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
+          fi
+        fi
         echo finished > "$lane_dir/phase"
       fi ;;
     STOP*)
-      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
-        mark_save_failed "$lane_dir" "$item"
+      abort_rebase_if_any "$wt"
+      if ! restore_temp_stash "$n" "$item"; then
+        :
+      elif ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+        write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
       fi
       echo finished > "$lane_dir/phase" ;;
     *)
@@ -629,15 +1041,35 @@ run_lane_worker() {
 append_usage_locked() {
   local n=$1 start=$2 item=$3 model=$4 log=$5 st=$6 lane_dir=$7
   local u umin ucost uin uout uturn
-  if [ -n "$log" ] && [ -f "$log" ]; then
+  if [ -n "$log" ] && [ -f "$log" ] && ! grep -Fqx -- "$log" "$lane_dir/usage_recorded" 2>/dev/null; then
     u=$(usage_of "$log")
     if [ -n "$u" ]; then
       IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
       printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
         "$start" "$item" "$model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "${st%% *}" "$n" >> "$DIR/usage.tsv"
+      printf "%s\n" "$log" >> "$lane_dir/usage_recorded"
     fi
   fi
-  [ -s "$lane_dir/review_warn" ] && cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
+  # 起こし直し（--resume）のログがあれば、それぞれ usage.tsv に1行足し、二重記録を防ぐため fix_logs を空にする
+  if [ -s "$lane_dir/fix_logs" ]; then
+    local f_start f_model f_log f_res
+    while IFS=$'\t' read -r f_start f_model f_log f_res; do
+      [ -n "$f_log" ] && [ -f "$f_log" ] || continue
+      grep -Fqx -- "$f_log" "$lane_dir/usage_recorded" 2>/dev/null && continue
+      u=$(usage_of "$f_log")
+      if [ -n "$u" ]; then
+        IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+          "$f_start" "$item" "$f_model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "$f_res" "$n" >> "$DIR/usage.tsv"
+        printf "%s\n" "$f_log" >> "$lane_dir/usage_recorded"
+      fi
+    done < "$lane_dir/fix_logs"
+    rm -f "$lane_dir/fix_logs"
+  fi
+  if [ -s "$lane_dir/review_warn" ]; then
+    cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
+    rm -f "$lane_dir/review_warn"
+  fi
 }
 
 finish_and_upkeep_locked() {
@@ -654,7 +1086,7 @@ finish_and_upkeep_locked() {
     mu=$("${SCRIPT_DIR}/memory-upkeep" "$DIR" "${~MEMORY_INDEX}" "$HANDOFF_KEEP" "$INVENTORY_EVERY" "$HANDOFF_MARK" 2>&1 | grep 棚卸し)
     [ -n "$mu" ] && printf "%s" "$mu" > "$lane_dir/upkeep_msg"
   fi
-  if [ -f "$lane_dir/save_failed" ]; then
+  if [ -f "$lane_dir/HOLD" ] || [ -f "$lane_dir/save_failed" ]; then
     echo held > "$lane_dir/phase"
   else
     echo reaped > "$lane_dir/phase"
@@ -674,9 +1106,9 @@ reap_lane() {
     return 0
   fi
 
-  # 退避失敗で保護中（held）なら片付けずに人を待つ
+  # すでに HOLD（held）で処理済みなら片付けずに人を待つ
   if [ "$ph" = "held" ]; then
-    STOP_REASON="STOP: レーン$n に退避できなかった作業が残っている（確認して片付けてから再開）"
+    STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
     STOP_EXIT=2
     DRAINING=1
     return 0
@@ -689,6 +1121,7 @@ reap_lane() {
   fi
 
   local item=$(cat "$lane_dir/item" 2>/dev/null)
+  restore_saved_pub "$lane_dir"
   local st=$(head -1 "$lane_dir/state" 2>/dev/null)
   local pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
   local log=$(cat "$lane_dir/log" 2>/dev/null)
@@ -731,10 +1164,28 @@ reap_lane() {
       local subj=""
       [ "$commits" -gt 0 ] && subj="：$(git -C "$REPO" log -1 --format=%s | cut -c1-50)"
       notify "$NAME" "[レーン$n] $item が終わった（コミット $commits 件）$usum$subj$extra"
-      clear_lane "$n" ;;
+      if [ -f "$lane_dir/HOLD" ]; then
+        STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+        STOP_EXIT=2
+        DRAINING=1
+        notify "$NAME" "$STOP_REASON"
+        rm -f "$lane_dir/pid"
+      else
+        clear_lane "$n"
+      fi ;;
     "STOP: 要承認"*|"STOP:要承認"*)
       rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
-      if [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
+      if [ -f "$lane_dir/HOLD" ]; then
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
+        notify "$NAME" "[レーン$n] 要承認で止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
+        STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+        STOP_EXIT=2
+        DRAINING=1
+        rm -f "$lane_dir/pid"
+      elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_skip "$start" "$item" "$model" "$log" "$st"
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
@@ -759,11 +1210,11 @@ reap_lane() {
       [ -n "$sref" ] && extra="${extra}（退避：${sref}・$(restore_hint "$sref" "$skind" "$item" stopped)）"
       [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
       rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
-      if [ -f "$lane_dir/save_failed" ]; then
-        # 退避に失敗：作業ツリーは絶対に消さずに止める
+      if [ -f "$lane_dir/HOLD" ] || [ -f "$lane_dir/save_failed" ]; then
+        # 異常（HOLD）：作業ツリーを絶対に消さず、HOLD のまま止める
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
-        notify "$NAME" "[レーン$n] 止まった（作業ツリーを保護して残した）：${st#STOP: }$usum$extra"
+        notify "$NAME" "[レーン$n] 止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
         STOP_EXIT=2
         DRAINING=1
@@ -787,7 +1238,7 @@ reap_lane() {
       FAILS=$((FAILS + 1))
       [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
       with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
-      rm -f "$lane_dir/pid"
+      rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
       if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
         STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
         STOP_EXIT=3
@@ -810,9 +1261,29 @@ update_summary_state() {
 if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
   echo "リレーはもう動いている（pid $(cat "$DIR/running.pid")）"; exit 1
 fi
-for n in $(seq 1 "$LANES"); do
-  if [ -s "$DIR/lanes/$n/pid" ] && is_relay_pid "$(cat "$DIR/lanes/$n/pid")"; then
-    echo "レーン $n の子がまだ動いている（pid $(cat "$DIR/lanes/$n/pid")）"; exit 1
+for ld in "$DIR"/lanes/*(N/); do
+  ln=${ld:t}
+  if [ -s "$ld/pid" ] && is_relay_pid "$(cat "$ld/pid")"; then
+    echo "レーン $ln の子がまだ動いている（pid $(cat "$ld/pid")）"; exit 1
+  fi
+done
+
+# --- 起動時の最優先チェック：ほかのことの前に全レーンの HOLD と LANES 範囲外の残りを見る ---
+for ld in "$DIR"/lanes/*(N/); do
+  ln=${ld:t}
+  if [ -f "$ld/HOLD" ] || [ "$(cat "$ld/phase" 2>/dev/null)" = "held" ]; then
+    h_item=$(cat "$ld/item" 2>/dev/null)
+    h_msg="STOP: レーン$ln に HOLD がある（${h_item:-不明}。$ld/HOLD を確認して片付けてから再開）"
+    update_summary_state "$h_msg"
+    notify "$NAME" "$h_msg"
+    exit 2
+  fi
+  if [[ "$ln" == <-> ]] && [ "$ln" -gt "$LANES" ] && [ -s "$ld/item" ]; then
+    o_item=$(cat "$ld/item" 2>/dev/null)
+    o_msg="STOP: LANES=$LANES の範囲外のレーン$ln に残りの項目がある（$o_item。片付けるか LANES を戻してから起動）"
+    update_summary_state "$o_msg"
+    notify "$NAME" "$o_msg"
+    exit 2
   fi
 done
 
@@ -848,19 +1319,12 @@ for n in $(seq 1 "$LANES"); do
   ensure_worktree "$n" || exit 1
 done
 
-# 起動時の残り（lanes/N/item または phase=held がある）を phase で分ける
+# 起動時の残り（lanes/N/item がある）を phase で分ける
 for n in $(seq 1 "$LANES"); do
   lane_dir="$DIR/lanes/$n"
-  rm -f "$lane_dir/pid" "$lane_dir/waiting_merge"
-  ph=$(cat "$lane_dir/phase" 2>/dev/null)
-  if [ "$ph" = "held" ]; then
-    h_item=$(cat "$lane_dir/item" 2>/dev/null)
-    h_msg="STOP: レーン$n に退避できなかった作業が残っている（${h_item:-不明}。作業ツリーを確認し、lanes/$n/phase 等を片付けてから再開）"
-    update_summary_state "$h_msg"
-    notify "$NAME" "$h_msg"
-    exit 2
-  fi
+  rm -f "$lane_dir/pid" "$lane_dir/waiting_merge" "$lane_dir/fix_priority"
   if [ -s "$lane_dir/item" ]; then
+    ph=$(cat "$lane_dir/phase" 2>/dev/null)
     case "$ph" in
       reaped)
         echo "[レーン$n] 前の回の後始末済み項目を片付ける（$(cat "$lane_dir/item")）"
@@ -1001,9 +1465,9 @@ while true; do
       [ -z "${LANE_PID[$n]:-}" ] || continue
       lane_dir="$DIR/lanes/$n"
 
-      # held（退避失敗で保護中）があれば片付けず、配らずに exit 2 で人を待つ
-      if [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
-        STOP_REASON="STOP: レーン$n に退避できなかった作業が残っている（確認して片付けてから再開）"
+      # HOLD（保護中）があれば片付けず、新しく配らずに止める
+      if [ -f "$lane_dir/HOLD" ] || [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
+        STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
         STOP_EXIT=2
         DRAINING=1
         notify "$NAME" "$STOP_REASON"

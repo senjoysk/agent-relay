@@ -4,8 +4,11 @@ MODEL=sonnet            # 書き手の既定。項目に [Opus] があれば opu
 PERMISSION_MODE=auto
 LANES=1                 # 1 でも lanes/1 の worktree で回す（2 以上で並列）
 LANE_ROOT="${REPO}-lanes" # worktree の親フォルダ
-LANE_LINK=""            # REPO から worktree に symlink する相対パス（空白区切り。例：".env.local CLAUDE.local.md"）
+# LANE_LINK：REPO から worktree に symlink する相対パス（空白区切り。例：".env.local CLAUDE.local.md"）
+# 注意：フォルダを symlink するときは git がファイル扱いするため、.git/info/exclude に末尾の / なしで足す（例：foo/ ではなく foo）
+LANE_LINK=""
 LANE_SETUP=""           # worktree を作ったとき1回だけ流すコマンド
+VERIFY_CMD=""           # rebase 後にレーンで流す検証コマンド（CHANGED に変わったファイル一覧を渡す。0 で通る）
 COUNTERS=""             # 配るときに番号を払い出すカウンタ名（空白区切り。例："hear"）
 # COUNTER_hear_MAX=""   # repo の今の最大の番号を出すコマンド
 # COUNTER_hear_TAKE=3   # 1区切りに払い出す数
