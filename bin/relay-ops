@@ -137,7 +137,7 @@ def cmd_select_item(argv):
     for item_id, line in todo:
         if item_id in r_items:
             continue
-        deps = re.findall(r"(Q[0-9]+) ?のあと", line)
+        deps = deps_of(line)
         blocked_by_dep = any(dep in pending_ids for dep in deps)
 
         if is_barrier_line(item_id, line):
@@ -164,6 +164,18 @@ def cmd_select_item(argv):
     else:
         print(json.dumps({"status": "blocked", "reason": "no_runnable_item"}, ensure_ascii=False))
     return 0
+
+
+# 「Qnn のあと」の依存を全部拾う。「Q01・Q02 のあと」「Q01、Q02 のあと」「Q01 と Q02 のあと」のように
+# 「のあと」の前に並べた番号も全部（12/13 に「Q252・Q261 のあと」の Q252 を落としていた）
+DEPS_RUN = re.compile(r"((?:Q[0-9]+\s*(?:・|、|,|，|と|及び|および)\s*)*Q[0-9]+)\s*のあと")
+
+
+def deps_of(line):
+    deps = []
+    for run in DEPS_RUN.findall(line):
+        deps += re.findall(r"Q[0-9]+", run)
+    return deps
 
 
 def next_q_number(text):

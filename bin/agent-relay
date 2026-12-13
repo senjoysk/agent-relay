@@ -84,11 +84,17 @@ pretty() {
 }
 
 # result の行から「分・費用・入力/出力トークン」を出す（タブ区切り：分 費用 入力 出力 ターン）
-# result の行は、裏の作業の通知で会話が続くと何回も出る。費用は累計なので最大、ほかは行ごとの分なので足す
+# result の行は、裏の作業の通知で会話が続くと何回も出る。費用は累計なので最大、トークン・ターンは行ごとの分なので足す
+# 分は、ログの名前の時刻（会話を始めた時刻）からログを最後に書いた時刻まで。result の duration_ms の合計は、
+# 裏で動かしたエージェント（レビュー）を待つ間が入らず短く出る（12/13 Q263：合計2分、実際は約8分）。名前から読めないときだけ合計を使う
 usage_of() {
-  grep '"type":"result"' "$1" 2>/dev/null | jq -rs '
+  local b=${1:t} t0 t1 wall=""
+  if t0=$(date -j -f %Y%m%d-%H%M%S "${b[1,15]}" +%s 2>/dev/null) && t1=$(stat -f %m "$1" 2>/dev/null) && [ "$t1" -ge "$t0" ]; then
+    wall=$(( (t1 - t0) / 60 ))
+  fi
+  grep '"type":"result"' "$1" 2>/dev/null | jq -rs --arg wall "$wall" '
     if length == 0 then empty else
-    [ (map(.duration_ms // 0) | add / 60000 | floor),
+    [ (if $wall != "" then ($wall | tonumber) else (map(.duration_ms // 0) | add / 60000 | floor) end),
       (map(.total_cost_usd // 0) | max | . * 100 | round / 100),
       (map((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)) | add),
       (map(.usage.output_tokens // 0) | add),
