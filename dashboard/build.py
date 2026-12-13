@@ -39,11 +39,49 @@ def queue_sections(relay_dir):
 
 def relay_usage(relay_dir):
     p = f'{relay_dir}/usage.tsv'
-    rows = [l.split('\t') for l in open(p).read().splitlines()[1:] if l.strip()] if os.path.exists(p) else []
+    # 区切りの行だけ（レビューを呼ばなかった印「。⚠ …」はタブのない行で足される）
+    rows = [r for r in (l.split('\t') for l in open(p).read().splitlines()[1:]) if len(r) >= 9] if os.path.exists(p) else []
     by_item = {}
     for r in rows:
         by_item[r[1]] = by_item.get(r[1], 0) + float(r[4])
-    return len(rows), sum(float(r[4]) for r in rows), sum(int(r[3]) for r in rows), by_item
+    return len(rows), sum(float(r[4]) for r in rows), busy_minutes(rows), by_item
+
+
+def busy_minutes(rows, today=None):
+    """区切りの [開始, 開始+分] を並べ、重なりを1回だけ数えた長さ（分）。2本で回すと区切りの分の和は長く出る。
+    開始は「12/13 21:45」で年がない。行は終えた順に足されるので、月が大きく戻ったら年が変わったと見て、
+    最後の行を今日から見た直近のその月日の年に置き、さかのぼって年を当てる（2/29 があるので本当の年にする）"""
+    parsed, k, prev_month = [], 0, None
+    for r in rows:
+        m = re.match(r'(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{2})$', r[0].strip())
+        if not m or not r[3].strip().isdigit():
+            continue
+        mo, d, h, mi = map(int, m.groups())
+        if prev_month is not None and mo < prev_month - 6:
+            k += 1
+        prev_month = mo
+        parsed.append((k, mo, d, h, mi, int(r[3])))
+    if not parsed:
+        return 0
+    today = today or datetime.date.today()
+    last = parsed[-1]
+    last_year = today.year if (last[1], last[2]) <= (today.month, today.day) else today.year - 1
+    spans = []
+    for k, mo, d, h, mi, mins in parsed:
+        try:
+            t = datetime.datetime(last_year - (parsed[-1][0] - k), mo, d, h, mi)
+        except ValueError:
+            continue
+        spans.append((t, t + datetime.timedelta(minutes=mins)))
+    total, end = 0, None
+    for a, b in sorted(spans):
+        if end is None or a > end:
+            total += (b - a).total_seconds()
+            end = b
+        elif b > end:
+            total += (b - end).total_seconds()
+            end = b
+    return int(total // 60)
 
 
 def requirement_coverage(repo, spec, code_paths):
@@ -115,7 +153,7 @@ def main(name):
     unpriced = '、'.join(f'{m} {v:,}' for m, v in talk['unpriced_tokens'].items() if m != '<synthetic>')
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
 
-    page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><title>{e(cfg.get("title", name))}</title><style>
+    page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta http-equiv="refresh" content="300"><title>{e(cfg.get("title", name))}</title><style>
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1100px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:22px}} h2{{font-size:17px;margin-top:32px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .k{{display:flex;gap:12px;flex-wrap:wrap}} .c{{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:150px}}
@@ -125,7 +163,7 @@ table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom
 .b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
 li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 </style></head><body>
-<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}）</small>
+<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す）</small>
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
@@ -146,7 +184,7 @@ li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 人とモデルが会話でやり取りしていた時間の目安で、人の稼働時間そのものでも、モデルの計算時間そのものでもない。
 入るもの：モデルが考える・ツールを動かす時間、人が返答を読んで次を打つまでの時間（5分以内）。会話を並べて開いていても重ねて数えない。
 入らないもの：5分を超えた間（席を外した時間、5分以上かかった1回のビルドや待ち）、Claude Code の外での作業（ブラウザでの確認・打ち合わせ・資料を読む）。<br>
-<b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューを待つ間が入らず短い）。2本で回すと重なった時間も足す。ループが動いていた時間で、人の稼働ではない。</small></p>
+<b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューを待つ間が入らず短い）。2本で回したときは、区切りの始まりと分から時刻を並べ、重なった時間を1回だけ数える。ループが動いていた時間で、人の稼働ではない。</small></p>
 <h2>費用（USD）</h2><div class="k">
 <div class="c"><b>${relay_usd:.0f}</b><span>放置ループ（実額）</span></div>
 <div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話の会話（推定 ±15%）</span></div>
@@ -160,7 +198,10 @@ li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 <h2>止めたもの（人が見る）</h2><ul>{items(stopped)}</ul>
 </body></html>'''
     out = f'{relay_dir}/dashboard.html'
-    open(out, 'w').write(page)
+    # ループが区切りごとに作り直すので、開いているページが書きかけを読まないよう、別名に書いて置き換える
+    with open(out + '.tmp', 'w') as f:
+        f.write(page)
+    os.replace(out + '.tmp', out)
     print(out)
 
 

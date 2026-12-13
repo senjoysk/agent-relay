@@ -30,8 +30,8 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 |---|---|
 | `agent-relay` | 案件の一覧と状態 |
 | `agent-relay <案件> [数]` | 回す。`queue.md` の「## 次にやる」の一番上から、1項目＝1会話（`claude -p`）で順に進める。数は区切りの上限（既定 6） |
-| `agent-relay <案件> watch` | 今の区切りのログを読みやすく追う（別の端末で） |
-| `agent-relay <案件> status` / `usage` | state と次の項目 ／ 区切りごとの時間・費用・トークン |
+| `agent-relay <案件> watch [N]` | レーンごとの今の区切りのログを、頭に `[N]` を付けて読みやすく追う（別の端末で。N でそのレーンだけ） |
+| `agent-relay <案件> status` / `usage` | 取りまとめが動いているか・レーンごとの項目と状態（取り込み待ち・起こし直し・HOLD）・state と次の項目 ／ 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> stop` | 今の区切りが終わったら止める |
 | `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける） |
 

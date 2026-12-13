@@ -3,9 +3,9 @@
 # 使い方：
 #   agent-relay                         … 案件の一覧と状態
 #   agent-relay <案件> [区切りの数]     … 回す（既定 6）
-#   agent-relay <案件> watch            … 今の区切りのログを読みやすく追い、次の区切りにも移る（Ctrl-C で抜ける）
+#   agent-relay <案件> watch [N]        … レーンごとの今の区切りのログを頭に [N] を付けて読みやすく追い、次の区切りにも移る（N でそのレーンだけ。Ctrl-C で抜ける）
 #   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
-#   agent-relay <案件> status           … state と「次にやる」の一番上
+#   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
 #   agent-relay <案件> queue-edit begin|end … ロックと差分で安全に queue.md を直す
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
@@ -53,6 +53,20 @@ with_lock() {
   rc=$?
   zsystem flock -u "$fd" 2>/dev/null
   return $rc
+}
+
+# status・watch が見るレーンの数：設定の LANES と、lanes/ に残っているフォルダの番号の大きい方（LANES を減らしたあとの残りも見る）
+lane_count() {
+  local m=$LANES d
+  for d in "$DIR"/lanes/<->(N/); do [ "${d:t}" -gt "$m" ] && m=${d:t}; done
+  echo "$m"
+}
+
+# レーン N のいちばん新しいログ（起こし直しのログも）。なければ空
+newest_lane_log() {
+  local a=( "$DIR"/log/*-L$1.jsonl(N) "$DIR"/log/*-L$1-fix*.jsonl(N) )
+  (( $#a )) && ls -t $a | head -1
+  return 0
 }
 
 is_relay_pid() {
@@ -144,25 +158,50 @@ mkdir -p "$DIR/log"
 
 case "${1:-}" in
   watch)
-    # 次の区切りが新しいログを書き始めたら、そちらに移って追い続ける（Ctrl-C で抜ける）
-    L=""; TP=""
-    # $! は tail でなく後ろの pretty を指すので、tail は名前で止める（止めないとログを移るたびに tail が残る）
-    stop_tail() { [ -n "$L" ] && pkill -f "tail -n \+1 -f $L" 2>/dev/null; [ -n "$TP" ] && kill $TP 2>/dev/null; }
-    trap 'stop_tail; exit 0' INT TERM
+    # レーンごとに、いちばん新しいログ（起こし直しのログも）を追い、頭に [N] を付けて混ぜる。N を渡せばそのレーンだけ
+    # 次の区切りが新しいログを書き始めたら、そちらに移る（Ctrl-C で抜ける）
+    typeset -A WL WP
+    if [ -n "${2:-}" ]; then WN=(${2}); else WN=($(seq 1 "$(lane_count)")); fi
+    # $! は tail でなく後ろの sed を指すので、tail は名前で止める（止めないとログを移るたびに tail が残る）
+    stop_tail() { local n=$1; [ -n "${WL[$n]:-}" ] && pkill -f "tail -n \+1 -f ${WL[$n]:-}" 2>/dev/null; [ -n "${WP[$n]:-}" ] && kill ${WP[$n]:-} 2>/dev/null; }
+    trap 'for n in $WN; do stop_tail $n; done; exit 0' INT TERM
     while true; do
-      NL=$(ls -t "$DIR"/log/*.jsonl 2>/dev/null | head -1)
-      if [ -n "$NL" ] && [ "$NL" != "$L" ]; then
-        stop_tail
-        L=$NL; echo; echo "→ $L（$(head -1 "$STATE" 2>/dev/null)）"
-        { tail -n +1 -f "$L" | pretty; } &
-        TP=$!
-      fi
+      for n in $WN; do
+        NL=$(newest_lane_log $n)
+        if [ -n "$NL" ] && [ "$NL" != "${WL[$n]:-}" ]; then
+          stop_tail $n
+          WL[$n]=$NL; echo; echo "[$n] → $NL（$(cat "$DIR/lanes/$n/item" 2>/dev/null)）"
+          { tail -n +1 -f "$NL" | pretty | sed -l "s/^/[$n] /"; } &
+          WP[$n]=$!
+        fi
+      done
       sleep 5
     done ;;
   stop)
     touch "$STOPFLAG"; echo "今の区切りが終わったら止める（$STOPFLAG）"; exit 0 ;;
   status)
-    echo "state：$(cat "$STATE" 2>/dev/null)"
+    if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
+      echo "取りまとめ：動いている（pid $(cat "$DIR/running.pid")）"
+    else
+      echo "取りまとめ：止まっている"
+    fi
+    echo "state：$(head -1 "$STATE" 2>/dev/null)"
+    for n in $(seq 1 "$(lane_count)"); do
+      ld=$DIR/lanes/$n; it=$(cat "$ld/item" 2>/dev/null)
+      if [ -f "$ld/HOLD" ]; then
+        echo "レーン$n：HOLD ${it}（$ld/HOLD を読む）"; continue
+      fi
+      [ -n "$it" ] || { echo "レーン$n：空き"; continue; }
+      ph=$(cat "$ld/phase" 2>/dev/null); tag=""
+      if [ -f "$ld/waiting_merge" ]; then tag="取り込み待ち"
+      elif [ "$ph" = fixing ]; then tag="起こし直し"
+      elif [ "$ph" = merged ]; then tag="取り込み済み・後始末"
+      fi
+      lg=$(newest_lane_log $n); age=""
+      [ -n "$lg" ] && age="・最後の動き $(( ($(date +%s) - $(stat -f %m "$lg")) / 60 ))分前"
+      md=$(cat "$ld/model" 2>/dev/null); st0=$(cat "$ld/start" 2>/dev/null)
+      echo "レーン$n：${it}${tag:+（$tag）}${md:+・$md}${st0:+・開始 $st0}${age}"
+    done
     [ -s "$DIR/handover" ] && echo "申し送り：$(tr '\n' ' ' < "$DIR/handover")"
     if [ -s "$DIR/backoff" ]; then
       BO=$(cat "$DIR/backoff")
@@ -1076,6 +1115,15 @@ append_usage_locked() {
     cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
     rm -f "$lane_dir/review_warn"
   fi
+  refresh_dashboard
+}
+
+# usage.tsv に足したら、ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
+# ロックの外で走らせ、終わりを待たない。失敗はループを止めず、dashboard.err に残す
+refresh_dashboard() {
+  [ -f "$DIR/dashboard.json" ] || return 0
+  ( python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
+  return 0
 }
 
 finish_and_upkeep_locked() {
