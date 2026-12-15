@@ -1118,6 +1118,13 @@ append_usage_locked() {
   refresh_dashboard
 }
 
+# ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるときに呼ぶ。軽い（会話の記録は読まない）
+refresh_now() {
+  [ -f "$DIR/dashboard.json" ] || return 0
+  ( python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
+  return 0
+}
+
 # usage.tsv に足したら、ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
 # ロックの外で走らせ、終わりを待たない。失敗はループを止めず、dashboard.err に残す
 refresh_dashboard() {
@@ -1361,7 +1368,7 @@ cleanup_all() {
 }
 
 trap 'cleanup_all; exit 130' INT TERM
-trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi' EXIT
+trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; refresh_now' EXIT
 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
 with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
@@ -1579,6 +1586,7 @@ while true; do
     update_summary_state "RUNNING"
   fi
 
+  refresh_now
   # 子がすぐ終わっているかチェックしつつ POLL_INTERVAL 秒待つ
   sleep "$POLL_INTERVAL"
 done

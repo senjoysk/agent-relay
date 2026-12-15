@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from cost import estimate
+import now as relay_now
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -162,8 +163,45 @@ table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom
 .t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
 .b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
 li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
+.lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 </style></head><body>
-<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す）</small>
+<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」は30秒ごと）</small>
+<h2>いま</h2><div class="now"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
+<script>
+// ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
+function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
+function renderNow(){{
+  const d=window.RELAY_NOW; if(!d) return;
+  const age=Math.floor(Date.now()/1000-d.at_epoch);
+  let h='<p><small>'+esc(d.at)+' 時点（'+(age<90?age+'秒前':Math.floor(age/60)+'分前')+'）';
+  if(age>180&&d.running_pid) h+=' ⚠ 更新が止まっている。ループが落ちたかもしれない（agent-relay {e(name)} status で確かめる）';
+  h+='</small></p><p>ループ：'+(d.running_pid?'<span class="t ok">動いている</span>':'<span class="t ng">止まっている</span>');
+  if(d.state&&d.state[0]&&d.state[0]!=='RUNNING') h+=' '+esc(d.state[0]);
+  if(d.stop_requested) h+=' <span class="t mid">止める指示あり（区切りの切れ目で止まる）</span>';
+  if(d.backoff_min) h+=' <span class="t mid">使用量の上限の待ち：あと'+d.backoff_min+'分</span>';
+  h+='</p>';
+  for(const l of d.lanes){{
+    h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+esc(l.item||'空き')+'</b> ';
+    if(l.item){{
+      h+='<span class="t '+(/HOLD/.test(l.tag)?'ng':/起こし直し/.test(l.tag)?'mid':'ok')+'">'+esc(l.tag)+'</span> <small>'+esc(l.model);
+      if(l.elapsed_min!=null) h+='・始めて'+l.elapsed_min+'分';
+      if(l.idle_min!=null) h+='・最後の動き'+l.idle_min+'分前';
+      h+='</small><div class="ln">'+esc(l.line)+'</div>';
+      if(l.said) h+='<div class="said">💬 '+esc(l.said)+'</div>';
+      if(l.events&&l.events.length) h+='<ul class="ev">'+l.events.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>';
+    }} else if(/HOLD/.test(l.tag)) h+='<span class="t ng">'+esc(l.tag)+'</span>';
+    h+='</div>';
+  }}
+  if(d.next&&d.next.length) h+='<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>';
+  // 一番上と「queue：次にやる」の上の2か所に同じものを出す（queue を見ているときにも分かるように）
+  document.querySelectorAll('.now').forEach(el=>el.innerHTML=h);
+}}
+function loadNow(){{
+  const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
+  s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>s.remove(); document.body.appendChild(s);
+}}
+loadNow(); setInterval(loadNow,30000);
+</script>
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
@@ -194,14 +232,17 @@ li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 <h3 style="font-size:14px">日ごと（対話の会話の稼働・推定費用）</h3>
 <table><tr><th>日</th><th>稼働</th><th>費用</th></tr>{"".join(f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>' for d in sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"])))}</table>
 <h3 style="font-size:14px">ループの区切りごと</h3>{bars(sorted(by_item.items(), key=lambda x: (not x[0][1:].isdigit(), int(x[0][1:]) if x[0][1:].isdigit() else 0, x[0])))}
+<h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol>{items(nxt)}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{items(stopped)}</ul>
 </body></html>'''
     out = f'{relay_dir}/dashboard.html'
     # ループが区切りごとに作り直すので、開いているページが書きかけを読まないよう、別名に書いて置き換える
-    with open(out + '.tmp', 'w') as f:
+    tmp = f'{out}.{os.getpid()}.tmp'  # 2レーンがほぼ同時に終えると2本の作り直しが重なる
+    with open(tmp, 'w') as f:
         f.write(page)
-    os.replace(out + '.tmp', out)
+    os.replace(tmp, out)
+    relay_now.write(relay_dir)
     print(out)
 
 

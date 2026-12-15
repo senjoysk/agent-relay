@@ -94,7 +94,9 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
     python3 /path/to/agent-relay/dashboard/build.py <案件>   # 作り直す（数秒）
     open ~/.agent-relay/<案件>/dashboard.html                       # 見る
 
-- 開くたびには変わらない。見る前に build.py を流す
+- ループが区切りを終えるたびに作り直す（dashboard.json がある案件だけ）。開いたページは5分ごとに読み直す
+- 一番上の「いま」は、ループが待つたび（20秒ごと）に書く `dashboard-now.js`（`dashboard/now.py`）を30秒ごとに読み直して描く。レーンごとの項目・状態・最後に話したこと・直近の動き
+- すぐ最新にしたいときは build.py を流す
 - 材料：`usage.tsv`（ループの実額）・`queue.md`・案件の要件一覧・`~/.claude/projects/` の会話の記録（対話の会話の時間と、推定の費用）
 - 案件ごとの設定は `~/.agent-relay/<案件>/dashboard.json`：題・目的・会話の記録の場所（`~/.claude/projects/` の下のフォルダ名）・要件の番号の数え方（なくてもよい）・画面ごとの「できた／一部／未着手」（scope。これだけは手で直す）。repo の場所は `~/.agent-relay/<案件>/config` の REPO から読む
 - 節目の数字は `~/.agent-relay/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
