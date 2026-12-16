@@ -34,7 +34,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `agent-relay <案件> status` / `usage` | 取りまとめが動いているか・レーンごとの項目と状態（取り込み待ち・起こし直し・HOLD）・state と次の項目 ／ 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> stop` | 今の区切りが終わったら止める |
 | `agent-relay <案件> queue-edit begin\|end` | ロックと差分で安全に `queue.md` を直す（`begin` で `queue.md.edit` を作り、`end` で反映・マージ） |
-| `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`--exclusive <名前\|Qnn>`（複数可）・`--barrier` で印を付けられる。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` で自動採番） |
+| `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`--exclusive <名前\|Qnn\|All>`（複数可）・`--barrier`（`--exclusive All` と同じ）で印を付けられる。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` で自動採番） |
 | `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける） |
 
 長く回すときの形（Claude Code の監督の会話から run_in_background で流すことが多い）：
@@ -51,17 +51,17 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
     - Q12 S11 の残り（稼働上限・主な所属）を作る            … 既定のモデル（config の MODEL）
     - Q37 [Opus] 機能の権限の作り。大きければ分ける          … Opus で回る
-    - Q45 [Opus] [要承認] 権限設計の計画を plans/Q45.md に  … 書いたら STOP して人を待つ
+    - Q45 [Opus] [要承認] [排他:All] 権限設計の計画を plans/Q45.md に  … 書いたら STOP して人を待つ
     - Q52 [排他:マイグレーション] 受注テーブルに列を足す     … 同じ名前どうしは並べず順を守る（config の EXCLUSIVE_GROUPS に一覧）
     - Q53 [排他:Q50] 共通画面の枠を大きく直す                … Q50 と同時に回さない（順不同・片側に書けば両方に効く）
-    - Q54 [仕切り] ヒアリング回答の反映                      … ほかと一切並べず順番も越えさせない
+    - Q54 [排他:All] ヒアリング回答の反映                    … ほかと一切並べず順番も越えさせない
 
 - 番号は「次の番号」から振り、振り直さない。並べ替えは行を動かすだけ
 - 終わった項目は区切りの会話が「## 済んだもの」に移し、コミット・仮で決めたこと・人に聞くことの番号を書く（問いそのものは案件の置き場所と decisions.md）
 - 「## 触らないもの」：人の答えが要るので手を付けないもの。区切りの会話は暫定案で避けて進める
 - モデルを後から変える：`<案件>/models` に `Q12 opus` と1行（[Opus] より優先。Teams から `r Q12 opus` でも書ける）
-- 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[仕切り]`。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
-- 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
+- 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[排他:All]`（`All` は予約名で `EXCLUSIVE_GROUPS` 不要。旧 `[仕切り]` も移行互換として同じ意味で読む）。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
+- 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn|All>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
 
 ### state（`<案件>/state`）
 
@@ -92,7 +92,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 区切りの会話の memory は、索引（MEMORY.md）が毎回読み込まれ、区切りごとの引き継ぎで伸び続ける。本体が区切りのたびに `bin/memory-upkeep` を呼ぶ。
 
 - 索引から引き継ぎの行（目印 `HANDOFF_MARK`）を新しい `HANDOFF_KEEP` 件（既定5）だけ残す。ファイルは消さない（古いものは grep で探す）
-- `INVENTORY_EVERY` 区切りごとに、`queue.md` の一番上に「[Opus] [要承認] memory の棚卸し」の項目を足す。区切りの会話は共通の指示の「memory の棚卸し」に従って一覧（`<案件>/memory-inventory-日付.md`）を作り、要承認で止まる（`SKIP_ON_STOP=1` なら「止めたもの」に移って次へ）
+- `INVENTORY_EVERY` 区切りごとに、`queue.md` の一番上に「`[Opus] [要承認] [排他:All]` memory の棚卸し」の項目を足す。区切りの会話は共通の指示の「memory の棚卸し」に従って一覧（`<案件>/memory-inventory-日付.md`）を作り、要承認で止まる（`SKIP_ON_STOP=1` なら「止めたもの」に移って次へ）
 - 監督は一覧を人に見せ、了承を得たものだけを消す（`trash`）・直す・リポジトリへ移す。済んだら項目を「済んだもの」へ。人の了承なしには消さない
 
 ## ダッシュボード（案件の進み具合と、時間・費用）

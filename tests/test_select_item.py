@@ -330,6 +330,13 @@ class SelectItemExclusive(unittest.TestCase):
         self.assertTrue(r.get("is_barrier"), r)
         self.assertIn("[排他:All]", r.get("line", ""), r)
 
+    def test_common_md_uses_exclusive_all_for_answers_and_guidance(self):
+        common = (RELAY_OPS.parent.parent / "common.md").read_text(encoding="utf-8")
+        self.assertIn("`先頭:` と `[排他:All]`", common)
+        self.assertIn("先頭: - Q40 [排他:All]", common)
+        self.assertIn("迷ったら `[排他:All]`", common)
+        self.assertNotIn("[仕切り]", common)
+
     def test_fixing_and_waiting_merge_lanes_count_as_running_for_exclusive(self):
         # 起こし直し中（phase=fixing）
         self.write_case(
