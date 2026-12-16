@@ -186,9 +186,19 @@ def snapshot(relay_dir, now=None):
     bo_min = None
     if backoff.isdigit() and int(backoff) > now.timestamp():
         bo_min = int((int(backoff) - now.timestamp() + 59) // 60)
+    running_items = {l['item'] for l in lanes if l['item']}
     q = read(f'{relay_dir}/queue.md')
     m = re.search(r'^## 次にやる\n(.*?)(?=^## |\Z)', q, re.S | re.M)
-    nxt = [short(l[2:], 200) for l in (m.group(1) if m else '').splitlines() if l.startswith('- ')][:3]
+    nxt = []
+    for l in (m.group(1) if m else '').splitlines():
+        if not l.startswith('- '):
+            continue
+        im = re.match(r'- ([A-Z]+\d+)\b', l)
+        if im and im.group(1) in running_items:
+            continue
+        nxt.append(short(l[2:], 200))
+        if len(nxt) >= 3:
+            break
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
         'at_epoch': int(now.timestamp()),

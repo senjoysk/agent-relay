@@ -176,6 +176,60 @@ class QueueEditDashboardTest(unittest.TestCase):
             self.assertEqual(html_text.count('<span class="t mid">[排他:All]</span>'), 2, html_text)
             self.assertNotIn('<span class="t mid">[仕切り]</span>', html_text)
 
+    def test_dashboard_excludes_running_lane_items_from_next_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "queue.md").write_text(
+                "次の番号：Q20\n\n"
+                "## 次にやる\n"
+                "- Q10 レーン1で実行中の項目\n"
+                "- Q11 レーン2で実行中の項目\n"
+                "- Q12 まだ待っている項目A\n"
+                "- Q13 まだ待っている項目B\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+            for n, item in ((1, "Q10"), (2, "Q11")):
+                ld = proj / "lanes" / str(n)
+                ld.mkdir(parents=True)
+                (ld / "item").write_text(f"{item}\n", encoding="utf-8")
+                (ld / "phase").write_text("work\n", encoding="utf-8")
+                (ld / "line").write_text(f"- {item} 実行中\n", encoding="utf-8")
+
+            res = subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            # queue：次にやる の一覧に実行中の Q10・Q11 が含まれず、未着手の Q12・Q13 だけが出ること
+            self.assertIn('<ol id="queue-next">', html_text)
+            next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertNotIn("Q10", next_section)
+            self.assertNotIn("Q11", next_section)
+            self.assertIn('data-item="Q12"', next_section)
+            self.assertIn('data-item="Q13"', next_section)
+            # KPI「queue の残り」も実行中を除いた件数（2）であること
+            self.assertIn("<b>2</b><span>queue の残り</span>", html_text)
+            # 30秒更新（renderNow）でも実行中タスクを動的に隠すコードがあること
+            self.assertIn("queue-next", html_text)
+
+            # dashboard-now.js の next（いまセクションの「次にやる」）にも実行中の Q10・Q11 が入らないこと
+            now_js = (proj / "dashboard-now.js").read_text(encoding="utf-8")
+            prefix = "window.RELAY_NOW = "
+            self.assertTrue(now_js.startswith(prefix))
+            now_data = json.loads(now_js[len(prefix):].rstrip(";\n"))
+            joined_next = "\n".join(now_data["next"])
+            self.assertNotIn("Q10", joined_next)
+            self.assertNotIn("Q11", joined_next)
+            self.assertIn("Q12", joined_next)
+            self.assertIn("Q13", joined_next)
+
 
 if __name__ == "__main__":
     unittest.main()
