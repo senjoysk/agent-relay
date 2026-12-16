@@ -326,6 +326,76 @@ class QueueEditInsertTest(unittest.TestCase):
                     self.assertFalse((proj / "queue.md.edit").exists())
                     self.assertFalse((proj / "queue.md.base").exists())
 
+    def test_insert_explicit_q_bumps_next_number_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q10\n\n## 次にやる\n- Q01 既存\n\n## 止めたもの（人が見る）\n- Q02 止めた\n\n## 済んだもの\n- Q00 済み\n",
+            )
+            # 稼働中レーンに予約済みの newnums がある状態も用意
+            lane1 = proj / "lanes" / "1"
+            lane1.mkdir(parents=True)
+            (lane1 / "item").write_text("Q01\n", encoding="utf-8")
+            (lane1 / "newnums").write_text("Q15 Q16 #100\n", encoding="utf-8")
+
+            # 既存番号（todo / stopped / done / 予約済み newnums）は明示挿入を拒否
+            for dup in ("Q01", "Q02", "Q00", "Q15"):
+                with self.subTest(dup=dup):
+                    before = (proj / "queue.md").read_text(encoding="utf-8")
+                    res = subprocess.run(
+                        [str(RELAY), "proj", "queue-edit", "insert", "--top", f"- {dup} 重複テスト"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"should reject duplicate {dup}")
+                    self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), before)
+
+            # 明示 Q10 を挿入すると「次の番号」が Q11 に進み、直後の Q? は Q11 になる
+            res1 = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q10 明示挿入"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("次の番号：Q11", (proj / "queue.md").read_text(encoding="utf-8"))
+
+            res2 = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q? 次の自動採番"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            text = (proj / "queue.md").read_text(encoding="utf-8")
+            secs = parse_sections(text)
+            self.assertEqual(secs["次にやる"][0], "- Q11 次の自動採番")
+            self.assertIn("次の番号：Q12", text)
+
+    def test_insert_q_placeholder_skips_used_and_reserved_numbers_when_next_is_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q01\n\n## 次にやる\n- Q01 既存1\n- Q02 既存2\n\n## 済んだもの\n- Q03 済み\n",
+            )
+            lane1 = proj / "lanes" / "1"
+            lane1.mkdir(parents=True)
+            (lane1 / "item").write_text("Q01\n", encoding="utf-8")
+            (lane1 / "newnums").write_text("Q04\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q? 空き番号へ"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            text = (proj / "queue.md").read_text(encoding="utf-8")
+            secs = parse_sections(text)
+            self.assertEqual(secs["次にやる"][0], "- Q05 空き番号へ")
+            self.assertIn("次の番号：Q06", text)
+
 
 if __name__ == "__main__":
     unittest.main()

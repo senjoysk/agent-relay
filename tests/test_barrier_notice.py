@@ -457,6 +457,90 @@ class BarrierNoticeIntegrationTest(unittest.TestCase):
             self.assertIn("Q10", out)
             self.assertIn("[排他:未知の名前]", out)
 
+    def test_notify_passes_message_as_osascript_argv_not_interpolated_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            home = base / "relay-home"
+            repo = base / "repo"
+            sync_dir = base / "sync"
+            sync_dir.mkdir()
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            init_repo(repo)
+
+            # stub osascript that logs raw argv JSON without executing AppleScript
+            osa_log = base / "osascript.jsonl"
+            fake_osa = fake_bin / "osascript"
+            fake_osa.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"with open({str(osa_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n",
+                encoding="utf-8",
+            )
+            fake_osa.chmod(0o755)
+
+            proj = home / "proj"
+            proj.mkdir(parents=True)
+            (proj / "config").write_text(
+                f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\nEXCLUSIVE_GROUPS="マイグレーション"\n',
+                encoding="utf-8",
+            )
+            payload = '[排他:x" & (do shell script "touch /tmp/should_not_run") & "]'
+            (proj / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                f"- Q10 {payload} インジェクション試験\n"
+                "- Q11 正常な項目\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+
+            stub = base / "fake-claude"
+            stub.write_text(STUB_CLAUDE, encoding="utf-8")
+            stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                AGENT_RELAY_HOME=str(home),
+                CLAUDE_BIN=str(stub),
+                POLL_INTERVAL="1",
+                BACKOFF_SEC="1",
+                MAX_FAILS="1",
+                TEST_SYNC_DIR=str(sync_dir),
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+
+            out_path = base / "relay.out"
+            with out_path.open("w+", encoding="utf-8") as fo:
+                p = subprocess.Popen(
+                    [str(RELAY), "proj", "1"], env=env, stdout=fo, stderr=subprocess.STDOUT
+                )
+                try:
+                    rc = p.wait(timeout=20)
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+
+            out = out_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(rc, 0, out)
+            calls = [json.loads(l) for l in osa_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertTrue(calls, "osascript should have been called")
+            matched_payload = False
+            for argv in calls:
+                self.assertIn("--", argv, f"notify must pass data after --: {argv}")
+                sep = argv.index("--")
+                script_args = argv[:sep]
+                data_args = argv[sep + 1:]
+                # AppleScript ソース部分にペイロード文字列が埋め込まれていないこと
+                for sa in script_args:
+                    self.assertNotIn("do shell script", sa, f"payload leaked into AppleScript source: {argv}")
+                if any(payload in da for da in data_args):
+                    matched_payload = True
+            self.assertTrue(matched_payload, f"expected payload as argv data in calls: {calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

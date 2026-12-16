@@ -44,7 +44,10 @@ HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
 SCRIPT_DIR=${0:A:h}
 OPS="$SCRIPT_DIR/relay-ops"
 
-notify() { osascript -e "display notification \"$2\" with title \"agent-relay $1\"" 2>/dev/null; echo "$2"; }
+notify() {
+  osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))' -e 'end run' -- "$1" "$2" 2>/dev/null
+  print -r -- "$2"
+}
 
 with_lock() {
   local lf=$1; shift

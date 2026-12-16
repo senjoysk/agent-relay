@@ -239,6 +239,23 @@ class SelectItemExclusive(unittest.TestCase):
         self.assertEqual(len(inv), 1, r)
         self.assertEqual(inv[0]["item"], "Q01")
 
+    def test_malformed_unclosed_mixed_or_spaced_exclusive_tags_are_not_picked(self):
+        self.write_case(
+            todo=[
+                "Q01 [排他:マイグレーション 閉じ忘れ",
+                "Q02 [排他:マイグレーション］ 混在括弧1",
+                "Q03 ［排他:マイグレーション] 混在括弧2",
+                "Q04 [ 排他:マイグレーション] 先頭空白",
+                "Q05 排他制御の説明だけでタグなし",
+            ],
+            groups=["マイグレーション"],
+        )
+        r = select(self.d)
+        self.assertEqual(r.get("status"), "pick", r)
+        self.assertEqual(r.get("item"), "Q05", r)
+        inv = r.get("invalid_exclusive") or []
+        self.assertEqual({x["item"] for x in inv}, {"Q01", "Q02", "Q03", "Q04"}, r)
+
     def test_barrier_behavior_unchanged(self):
         self.write_case(
             todo=[

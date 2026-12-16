@@ -79,6 +79,24 @@ class CountReviewRoundsUnitTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "3")
 
+    def test_counts_task_tool_use_as_well_as_agent(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "task.jsonl"
+            lines = [
+                make_assistant_event("msg_t1", [("Task", {"model": "opus", "description": "req review"})]),
+                make_assistant_event("msg_t1", [("Task", {"model": "opus", "description": "sec review"})]),
+                make_assistant_event("msg_t2", [("Agent", {"model": "opus", "description": "fix review"})]),
+                make_assistant_event("msg_t3", [("Task", {"model": "sonnet", "description": "non-review"})]),
+            ]
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = subprocess.run(
+                ["python3", str(RELAY_OPS), "count-review-rounds", "opus", str(log)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "2")
+
 
 STUB_CLAUDE = """#!/usr/bin/env python3
 import json
