@@ -156,6 +156,14 @@ STATE=$DIR/state
 STOPFLAG=$DIR/stop
 mkdir -p "$DIR/log"
 
+# ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
+# ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す
+refresh_dashboard() {
+  [ -f "$DIR/dashboard.json" ] || return 0
+  ( python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
+  return 0
+}
+
 case "${1:-}" in
   watch)
     # レーンごとに、いちばん新しいログ（起こし直しのログも）を追い、頭に [N] を付けて混ぜる。N を渡せばそのレーンだけ
@@ -215,7 +223,11 @@ case "${1:-}" in
   queue-edit)
     shift
     with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "$@"
-    exit $? ;;
+    rc=$?
+    if [ "$rc" -eq 0 ] && { [ "${1:-}" = "end" ] || [ "${1:-}" = "insert" ]; }; then
+      refresh_dashboard
+    fi
+    exit "$rc" ;;
   lock)
     shift
     [ "${1:-}" = "--" ] && shift
@@ -1167,14 +1179,6 @@ append_usage_locked() {
 refresh_now() {
   [ -f "$DIR/dashboard.json" ] || return 0
   ( python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
-  return 0
-}
-
-# usage.tsv に足したら、ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
-# ロックの外で走らせ、終わりを待たない。失敗はループを止めず、dashboard.err に残す
-refresh_dashboard() {
-  [ -f "$DIR/dashboard.json" ] || return 0
-  ( python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
   return 0
 }
 
