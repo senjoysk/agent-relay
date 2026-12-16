@@ -27,6 +27,7 @@
 #                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
+#                           REVIEW_MODEL=（レビューのモデル）・REVIEW_MAX_ROUNDS=（レビュー回数の上限。超えたら警告。空なら数えない）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
 #                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
@@ -146,7 +147,7 @@ NAME=$1; shift
 DIR=$HOME_DIR/$NAME
 [ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
-REVIEW_MODEL=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
+REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""
 COUNTERS=""; Q_TAKE=3
 source "$DIR/config"
@@ -1107,6 +1108,12 @@ run_lane_worker() {
     fi
     if [ -n "$FLOW_PATTERN" ] && ! jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Bash") | .input.command' "${log_files[@]}" 2>/dev/null | grep -Eq "$FLOW_PATTERN"; then
       EXTRA="${EXTRA}。⚠ アプリを起動してふつうの流れを通していない"
+    fi
+  fi
+  if [ -n "${REVIEW_MODEL:-}" ] && [[ "${REVIEW_MAX_ROUNDS:-}" == <-> ]] && [ "$REVIEW_MAX_ROUNDS" -gt 0 ]; then
+    local REV_ROUNDS=$("$OPS" count-review-rounds "$REVIEW_MODEL" "${log_files[@]}" 2>/dev/null)
+    if [[ "${REV_ROUNDS:-}" == <-> ]] && [ "$REV_ROUNDS" -gt "$REVIEW_MAX_ROUNDS" ]; then
+      EXTRA="${EXTRA}。⚠ レビューを ${REV_ROUNDS} 回行った（${REVIEW_MAX_ROUNDS}回目で止まらなかった。監督が見る）"
     fi
   fi
   [ -n "$EXTRA" ] && printf "%s" "$EXTRA" > "$lane_dir/extra"

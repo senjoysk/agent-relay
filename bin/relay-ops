@@ -11,6 +11,7 @@
   relay-ops migrate-handover  <DIR>
   relay-ops queue-edit        <DIR> <begin|end|insert --top <line>|insert --after <Qnn> <line>>
   relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
+  relay-ops count-review-rounds <review_model> <log_file...>
 """
 import hashlib
 import json
@@ -902,6 +903,59 @@ def cmd_queue_edit(argv):
     return 2
 
 
+def cmd_count_review_rounds(argv):
+    """stream-json ログから REVIEW_MODEL の Agent 呼び出し回数を数える。
+    同じ assistant メッセージ（同じ message.id または同じ行の content 配列）内の複数呼び出しは 1 回と数える。
+    """
+    if len(argv) < 1:
+        sys.exit(2)
+    review_model = argv[0]
+    log_files = argv[1:]
+    if not review_model:
+        print(0)
+        return 0
+    seen = set()
+    for log_idx, lf in enumerate(log_files):
+        p = pathlib.Path(lf)
+        if not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for line_no, raw in enumerate(f, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                if d.get("type") != "assistant" or d.get("parent_tool_use_id") is not None:
+                    continue
+                msg = d.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                hit = any(
+                    isinstance(c, dict)
+                    and c.get("type") == "tool_use"
+                    and c.get("name") == "Agent"
+                    and isinstance(c.get("input"), dict)
+                    and c["input"].get("model") == review_model
+                    for c in content
+                )
+                if hit:
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        seen.add(("id", log_idx, mid))
+                    else:
+                        seen.add(("line", log_idx, line_no))
+    print(len(seen))
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
@@ -915,6 +969,7 @@ def main(argv):
         "migrate-handover": cmd_migrate_handover,
         "queue-edit": cmd_queue_edit,
         "code-patch-changed": cmd_code_patch_changed,
+        "count-review-rounds": cmd_count_review_rounds,
     }
     if cmd not in handlers:
         print(f"不明なコマンド：{cmd}", file=sys.stderr)
