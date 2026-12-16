@@ -154,7 +154,8 @@ class QueueEditDashboardTest(unittest.TestCase):
                 "## 次にやる\n"
                 "- Q10 [排他:マイグレーション] [排他:Q01] マイグレ作業\n"
                 f"- Q11 {long_desc} [排他:画面の枠]\n"
-                "- Q12 [仕切り] 仕切り作業\n\n"
+                "- Q12 [仕切り] 仕切り作業\n"
+                "- Q13 [排他:All] 全体排他作業\n\n"
                 "## 済んだもの\n"
                 "- Q01 済み\n",
                 encoding="utf-8",
@@ -171,7 +172,9 @@ class QueueEditDashboardTest(unittest.TestCase):
             self.assertIn('<span class="t excl">[排他:Q01]</span>', html_text)
             # 160文字より後ろにある [排他:画面の枠] も切り捨てられずバッジで出る
             self.assertIn('<span class="t excl">[排他:画面の枠]</span>', html_text)
-            self.assertIn('<span class="t mid">[仕切り]</span>', html_text)
+            # [排他:All] と旧 [仕切り] の行は同じ [排他:All] バッジで出る
+            self.assertEqual(html_text.count('<span class="t mid">[排他:All]</span>'), 2, html_text)
+            self.assertNotIn('<span class="t mid">[仕切り]</span>', html_text)
 
 
 if __name__ == "__main__":

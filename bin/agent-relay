@@ -1056,7 +1056,7 @@ run_lane_worker() {
   [ -f "$DIR/prompt.md" ] && PROMPT_PARTS+=("$DIR/prompt.md")
   local PROMPT
   PROMPT=$(cat "${PROMPT_PARTS[@]}" | sed -e "s|{DIR}|$DIR|g" -e "s|{LANE}|$lane_dir|g")
-  local excl_desc="なし（[排他:Qnn] か [仕切り] を使う）"
+  local excl_desc="なし（[排他:Qnn] か [排他:All] を使う）"
   [ -n "${EXCLUSIVE_GROUPS:-}" ] && excl_desc="$EXCLUSIVE_GROUPS"
   PROMPT="$PROMPT
 
@@ -1694,7 +1694,7 @@ while true; do
             if [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; then
               b_key="barrier:${b_item}:${idle_str}"
               if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
-                notify "$NAME" "[仕切り] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[仕切り] を下げるか、監督が見る"
+                notify "$NAME" "[排他:All] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[排他:All] を下げるか、監督が見る"
                 LAST_BARRIER_KEY="$b_key"
               fi
             else

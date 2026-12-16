@@ -173,14 +173,20 @@ def main(name):
             rest = m.group(2)
             tags = tag_re.findall(rest)
             badges = []
+            seen_badges = set()
             for t in tags:
-                if t.startswith('[排他:'):
-                    cls = 'excl'
-                elif t in ('[仕切り]', '[要承認]'):
-                    cls = 'mid'
+                if t in ('[排他:All]', '[仕切り]'):
+                    label, cls = '[排他:All]', 'mid'
+                elif t.startswith('[排他:'):
+                    label, cls = t, 'excl'
+                elif t == '[要承認]':
+                    label, cls = t, 'mid'
                 else:
-                    cls = 'out'
-                badges.append(f'<span class="t {cls}">{e(t)}</span>')
+                    label, cls = t, 'out'
+                key = (cls, label)
+                if key not in seen_badges:
+                    seen_badges.add(key)
+                    badges.append(f'<span class="t {cls}">{e(label)}</span>')
             body = re.sub(r'\s+', ' ', tag_re.sub('', rest)).strip()
             badge_html = (' ' + ' '.join(badges)) if badges else ''
             return (f'<li><a href="#" class="qid" data-full="{e(x)}">{e(m.group(1))}</a>{badge_html} '

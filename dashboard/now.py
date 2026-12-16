@@ -141,7 +141,7 @@ def barrier_notice_of(relay_dir, lanes):
         b_cnt = sel.get('blocked_runnable') or 0
         ew = sel.get('exclusive_wait')
         if b_item and b_cnt > 0:
-            notices.append(f'[仕切り] {b_item} の下に配れる区切りが {b_cnt} 件ある。レーン{idle_str}が空いている。[仕切り] を下げるか、監督が見る')
+            notices.append(f'[排他:All] {b_item} の下に配れる区切りが {b_cnt} 件ある。レーン{idle_str}が空いている。[排他:All] を下げるか、監督が見る')
         elif isinstance(ew, dict) and ew.get('item') and ew.get('tag') and ew.get('blocker'):
             if ew.get('kind') == 'item_peer':
                 notices.append(f"{ew['item']} は {ew['blocker']} の {ew['tag']} で待っている。レーン{idle_str}が空いている")
