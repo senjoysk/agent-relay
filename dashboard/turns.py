@@ -2,7 +2,7 @@
 """区切りの会話ログ（stream-json）から、時間の内訳と道具の呼び出し回数を種類別に出す。
 
 使い方：
-  python3 dashboard/turns.py [--json] <log.jsonl ...>
+  python3 dashboard/turns.py [--json | --read-count] <log.jsonl ...>
 """
 import collections
 import datetime
@@ -397,10 +397,13 @@ def format_report(r):
 
 def main(argv):
     as_json = False
+    read_count_only = False
     paths = []
     for a in argv[1:]:
         if a == "--json":
             as_json = True
+        elif a == "--read-count":
+            read_count_only = True
         else:
             paths.append(a)
     if not paths:
@@ -408,6 +411,10 @@ def main(argv):
         return 2
 
     rows = [analyze_log(path) for path in paths]
+    if read_count_only:
+        for r in rows:
+            print(r["categories"]["読む"])
+        return 0
     if as_json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 0

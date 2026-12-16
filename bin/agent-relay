@@ -105,22 +105,26 @@ pretty() {
       else empty end'
 }
 
-# result の行から「分・費用・入力/出力トークン」を出す（タブ区切り：分 費用 入力 出力 ターン）
+# result の行から「分・費用・入力/出力トークン・ターン・読む回数」を出す（タブ区切り：分 費用 入力 出力 ターン 読む）
 # result の行は、裏の作業の通知で会話が続くと何回も出る。費用は累計なので最大、トークン・ターンは行ごとの分なので足す
 # 分は、ログの名前の時刻（会話を始めた時刻）からログを最後に書いた時刻まで。result の duration_ms の合計は、
 # 裏で動かしたエージェント（レビュー）を待つ間が入らず短く出る（12/13 Q263：合計2分、実際は約8分）。名前から読めないときだけ合計を使う
 usage_of() {
-  local b=${1:t} t0 t1 wall=""
+  local b=${1:t} t0 t1 wall="" base uread
   if t0=$(date -j -f %Y%m%d-%H%M%S "${b[1,15]}" +%s 2>/dev/null) && t1=$(stat -f %m "$1" 2>/dev/null) && [ "$t1" -ge "$t0" ]; then
     wall=$(( (t1 - t0) / 60 ))
   fi
-  grep '"type":"result"' "$1" 2>/dev/null | jq -rs --arg wall "$wall" '
+  base=$(grep '"type":"result"' "$1" 2>/dev/null | jq -rs --arg wall "$wall" '
     if length == 0 then empty else
     [ (if $wall != "" then ($wall | tonumber) else (map(.duration_ms // 0) | add / 60000 | floor) end),
       (map(.total_cost_usd // 0) | max | . * 100 | round / 100),
       (map((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)) | add),
       (map(.usage.output_tokens // 0) | add),
-      (map(.num_turns // 0) | add) ] | @tsv end' 2>/dev/null
+      (map(.num_turns // 0) | add) ] | @tsv end' 2>/dev/null)
+  [ -n "$base" ] || return 0
+  uread=$(python3 "$SCRIPT_DIR/../dashboard/turns.py" --read-count "$1" 2>/dev/null)
+  [[ "$uread" == <-> ]] || uread=0
+  printf "%s\t%s\n" "$base" "$uread"
 }
 
 # 最後の result のあと、ログが IDLE_KILL 秒動かないのにプロセスが残っていたら止める
@@ -1175,13 +1179,13 @@ run_lane_worker() {
 
 append_usage_locked() {
   local n=$1 start=$2 item=$3 model=$4 log=$5 st=$6 lane_dir=$7
-  local u umin ucost uin uout uturn
+  local u umin ucost uin uout uturn uread
   if [ -n "$log" ] && [ -f "$log" ] && ! grep -Fqx -- "$log" "$lane_dir/usage_recorded" 2>/dev/null; then
     u=$(usage_of "$log")
     if [ -n "$u" ]; then
-      IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
-      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-        "$start" "$item" "$model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "${st%% *}" "$n" >> "$DIR/usage.tsv"
+      IFS=$'\t' read -r umin ucost uin uout uturn uread <<< "$u"
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        "$start" "$item" "$model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "${st%% *}" "$n" "${uread:-0}" >> "$DIR/usage.tsv"
       printf "%s\n" "$log" >> "$lane_dir/usage_recorded"
     fi
   fi
@@ -1193,9 +1197,9 @@ append_usage_locked() {
       grep -Fqx -- "$f_log" "$lane_dir/usage_recorded" 2>/dev/null && continue
       u=$(usage_of "$f_log")
       if [ -n "$u" ]; then
-        IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-          "$f_start" "$item" "$f_model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "$f_res" "$n" >> "$DIR/usage.tsv"
+        IFS=$'\t' read -r umin ucost uin uout uturn uread <<< "$u"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+          "$f_start" "$item" "$f_model" "$umin" "$ucost" "$uin" "$uout" "$uturn" "$f_res" "$n" "${uread:-0}" >> "$DIR/usage.tsv"
         printf "%s\n" "$f_log" >> "$lane_dir/usage_recorded"
       fi
     done < "$lane_dir/fix_logs"
@@ -1284,9 +1288,9 @@ reap_lane() {
   if [ -n "$log" ] && [ -f "$log" ]; then
     u=$(usage_of "$log")
     if [ -n "$u" ]; then
-      local umin ucost uin uout uturn
-      IFS=$'\t' read -r umin ucost uin uout uturn <<< "$u"
-      usum="（$model・${umin}分・\$${ucost}・入力$(human "$uin")/出力$(human "$uout")）"
+      local umin ucost uin uout uturn uread
+      IFS=$'\t' read -r umin ucost uin uout uturn uread <<< "$u"
+      usum="（$model・${umin}分・\$${ucost}・入力$(human "$uin")/出力$(human "$uout")・${uturn}手番/読む${uread:-0}）"
     fi
   fi
 
@@ -1455,7 +1459,7 @@ trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
 with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
 
-[ -f "$DIR/usage.tsv" ] || printf "開始\t項目\tモデル\t分\t費用(USD)\t入力トークン\t出力トークン\tターン\t結果\tレーン\n" > "$DIR/usage.tsv"
+[ -f "$DIR/usage.tsv" ] || printf "開始\t項目\tモデル\t分\t費用(USD)\t入力トークン\t出力トークン\tターン\t結果\tレーン\t読む\n" > "$DIR/usage.tsv"
 
 # レーンの worktree を用意
 for n in $(seq 1 "$LANES"); do
