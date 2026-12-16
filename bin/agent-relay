@@ -298,6 +298,7 @@ DRAINING=0
 STOP_REASON=""
 STOP_EXIT=0
 UNTIL_HIT_MSG=""
+LAST_BARRIER_KEY=""
 
 # UNTIL=HH:MM … この時刻を過ぎたら新しい区切りを始めない（翌日の時刻も可。始めた区切りは最後まで行う）
 UNTIL_TS=""
@@ -1484,6 +1485,15 @@ dispatch_lane_locked() {
     return 0
   fi
   if [ "$st" != "pick" ]; then
+    if [ "$st" = "wait" ]; then
+      local b_item b_cnt
+      b_item=$(print -r -- "$sel" | jq -r '.barrier_item // empty' 2>/dev/null)
+      b_cnt=$(print -r -- "$sel" | jq -r '.blocked_runnable // 0' 2>/dev/null)
+      if [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; then
+        print -r -- "wait_barrier|${b_item}|${b_cnt}"
+        return 0
+      fi
+    fi
     print -r -- "$st"
     return 0
   fi
@@ -1565,9 +1575,11 @@ while true; do
 
   # 5. 新しく配る（DRAINING=0 かつ backoff でないとき）
   if [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ]; then
+    saw_idle_lane=0
     for n in $(seq 1 "$LANES"); do
       [ "$DISPATCHED" -lt "$MAX" ] || break
       [ -z "${LANE_PID[$n]:-}" ] || continue
+      saw_idle_lane=1
       lane_dir="$DIR/lanes/$n"
 
       # HOLD（保護中）があれば片付けず、新しく配らずに止める
@@ -1581,6 +1593,7 @@ while true; do
 
       # 起動時の引き継ぎ／backoff 待ちだった途中項目があれば、そのまま続きから再開
       if [ -s "$lane_dir/item" ]; then
+        LAST_BARRIER_KEY=""
         DISPATCHED=$((DISPATCHED + 1))
         run_lane_worker "$n" resume &
         w_pid=$!
@@ -1592,12 +1605,14 @@ while true; do
       res=$(with_lock "$DIR/lock" dispatch_lane_locked "$n")
       case "$res" in
         pick)
+          LAST_BARRIER_KEY=""
           DISPATCHED=$((DISPATCHED + 1))
           run_lane_worker "$n" fresh &
           w_pid=$!
           LANE_PID[$n]=$w_pid
           echo "$w_pid" > "$lane_dir/pid" ;;
         done)
+          LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
             update_summary_state "DONE"
             notify "$NAME" "全部終わった"
@@ -1605,6 +1620,7 @@ while true; do
           fi
           break ;;
         blocked)
+          LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
             update_summary_state "STOP: 配れる項目がない（依存の輪・書き誤り）"
             notify "$NAME" "止まった：配れる項目がない（依存の輪・書き誤り）"
@@ -1612,15 +1628,35 @@ while true; do
           fi
           break ;;
         error)
+          LAST_BARRIER_KEY=""
           STOP_REASON="STOP: 次の項目の選定（select-item）が失敗した"
           STOP_EXIT=2
           DRAINING=1
           notify "$NAME" "止まった：次の項目の選定（select-item）が失敗した"
           break ;;
+        wait_barrier\|*)
+          b_rest=${res#wait_barrier|}
+          b_item=${b_rest%%|*}
+          b_cnt=${b_rest#*|}
+          idle_str=""
+          for k in $(seq 1 "$LANES"); do
+            if [ -z "${LANE_PID[$k]:-}" ] && [ ! -s "$DIR/lanes/$k/item" ] && [ ! -f "$DIR/lanes/$k/HOLD" ]; then
+              idle_str="${idle_str:+${idle_str}・}${k}"
+            fi
+          done
+          [ -n "$idle_str" ] || idle_str="$n"
+          b_key="${b_item}:${idle_str}"
+          if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
+            notify "$NAME" "[仕切り] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[仕切り] を下げるか、監督が見る"
+            LAST_BARRIER_KEY="$b_key"
+          fi
+          break ;;
         wait)
+          LAST_BARRIER_KEY=""
           break ;;
       esac
     done
+    [ "$saw_idle_lane" -eq 0 ] && LAST_BARRIER_KEY=""
   fi
 
   # 6. $DIR/state の要約を書く

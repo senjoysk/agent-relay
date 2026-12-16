@@ -153,7 +153,9 @@ def cmd_select_item(argv):
     # 「止めたもの」にある項目も済んでいない。依存に入っていたら配らない（12/16：Q601 が止めたものにあるのに Q643 などを配った）
     pending_ids = todo_ids | r_items | stopped_ids(q_text)
 
-    for item_id, line in todo:
+    barrier_hit = None
+    barrier_idx = None
+    for idx, (item_id, line) in enumerate(todo):
         if item_id in r_items:
             continue
         deps = deps_of(line)
@@ -162,6 +164,8 @@ def cmd_select_item(argv):
         if is_barrier_line(item_id, line):
             # 依存で飛ばした仕切りでも、また他レーン稼働中でも、それより下は見ない
             if blocked_by_dep or r_items:
+                barrier_hit = item_id
+                barrier_idx = idx
                 break
             print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": True}, ensure_ascii=False))
             return 0
@@ -179,7 +183,19 @@ def cmd_select_item(argv):
         return 0
 
     if r_items:
-        print(json.dumps({"status": "wait", "reason": "waiting_for_running"}, ensure_ascii=False))
+        res = {"status": "wait", "reason": "waiting_for_running"}
+        if barrier_hit is not None:
+            blocked_runnable = 0
+            for sub_id, sub_line in todo[barrier_idx + 1:]:
+                if sub_id in r_items or is_barrier_line(sub_id, sub_line) or "[最後]" in sub_line:
+                    continue
+                if any(dep in pending_ids for dep in deps_of(sub_line)):
+                    continue
+                blocked_runnable += 1
+            if blocked_runnable > 0:
+                res["barrier_item"] = barrier_hit
+                res["blocked_runnable"] = blocked_runnable
+        print(json.dumps(res, ensure_ascii=False))
     else:
         print(json.dumps({"status": "blocked", "reason": "no_runnable_item"}, ensure_ascii=False))
     return 0

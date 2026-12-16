@@ -10,8 +10,11 @@ import glob
 import json
 import os
 import re
+import subprocess
 import sys
 
+HERE = os.path.dirname(os.path.realpath(__file__))
+OPS = os.path.join(os.path.dirname(HERE), 'bin', 'relay-ops')
 HOME_DIR = os.environ.get('AGENT_RELAY_HOME', os.path.expanduser('~/.agent-relay'))
 TAIL_BYTES = 16 << 20
 EVENTS = 8
@@ -113,6 +116,28 @@ def lane_count(relay_dir):
     return n
 
 
+def barrier_notice_of(relay_dir, lanes):
+    idle = [l['n'] for l in lanes if not l['item'] and 'HOLD' not in l['tag']]
+    active = [l for l in lanes if l['item']]
+    if not idle or not active:
+        return None
+    has_inbox = '1' if glob.glob(f'{relay_dir}/inbox/*.md') else '0'
+    try:
+        out = subprocess.run(
+            [sys.executable, OPS, 'select-item', relay_dir, has_inbox],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+        ).stdout
+        sel = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    b_item = sel.get('barrier_item')
+    b_cnt = sel.get('blocked_runnable') or 0
+    if sel.get('status') == 'wait' and b_item and b_cnt > 0:
+        idle_str = '・'.join(str(x) for x in idle)
+        return f'[仕切り] {b_item} の下に配れる区切りが {b_cnt} 件ある。レーン{idle_str}が空いている。[仕切り] を下げるか、監督が見る'
+    return None
+
+
 def snapshot(relay_dir, now=None):
     now = now or datetime.datetime.now()
     lanes = []
@@ -159,6 +184,7 @@ def snapshot(relay_dir, now=None):
         'state': read(f'{relay_dir}/state').splitlines()[:1],
         'stop_requested': os.path.exists(f'{relay_dir}/stop'),
         'backoff_min': bo_min,
+        'barrier_notice': barrier_notice_of(relay_dir, lanes),
         'lanes': lanes,
         'next': nxt,
     }

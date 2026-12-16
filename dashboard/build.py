@@ -207,6 +207,7 @@ function renderNow(){{
   if(d.stop_requested) h+=' <span class="t mid">止める指示あり（区切りの切れ目で止まる）</span>';
   if(d.backoff_min) h+=' <span class="t mid">使用量の上限の待ち：あと'+d.backoff_min+'分</span>';
   h+='</p>';
+  if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
   for(const l of d.lanes){{
     h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+esc(l.item||'空き')+'</b> ';
     if(l.item){{
