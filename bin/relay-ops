@@ -157,6 +157,8 @@ def validate_exclusive_tags(line, allowed_groups, known_ids):
     valid_items = []
     invalids = list(malformed)
     for g, raw in groups:
+        if g == "All":
+            continue
         if g in allowed_groups:
             valid_groups.append((g, raw))
         else:
@@ -172,7 +174,7 @@ def validate_exclusive_tags(line, allowed_groups, known_ids):
 def is_barrier_line(item_id, line):
     if item_id == "inbox":
         return True
-    if "[仕切り]" in line or "[要承認]" in line:
+    if "[排他:All]" in line or "[仕切り]" in line or "[要承認]" in line:
         return True
     return False
 
@@ -233,7 +235,7 @@ def cmd_select_item(argv):
 
     if has_inbox:
         if not r_items:
-            print(json.dumps({"status": "pick", "item": "inbox", "line": "inbox", "is_barrier": True}, ensure_ascii=False))
+            print(json.dumps({"status": "pick", "item": "inbox", "line": "inbox [排他:All]", "is_barrier": True}, ensure_ascii=False))
         else:
             print(json.dumps({"status": "wait", "reason": "inbox_waiting"}, ensure_ascii=False))
         return 0
@@ -543,13 +545,15 @@ def insert_done_lines(text, done_lines):
 
 
 def insert_new_items(text, raw_new):
-    """new.md を取り込む。^Q(\\d+|\\?\\d+) の形だけ取り、外れた行は warnings/handover 用に返す。"""
+    """new.md を取り込む。^Q(\\d+|\\?\\d+) の形だけ取り、外れた行は warnings/handover 用に返す。
+    [要承認] には [排他:All] を自動付与し、新しく [仕切り] が書かれた項目の ID リストも返す。"""
     lines = [l.strip() for l in raw_new.splitlines() if l.strip()]
     if not lines:
-        return text, []
+        return text, [], []
     top_items = []
     tail_items = []
     rejected = []
+    legacy_barrier_ids = []
     for line in lines:
         s = line
         if s.startswith("- "):
@@ -562,10 +566,15 @@ def insert_new_items(text, raw_new):
                 s = s[2:].strip()
         if not s:
             continue
-        if not re.match(r"^Q(?:\d+|\?\d+)(?:\s|[：:]|$)", s):
+        m_id = re.match(r"^(Q(?:\d+|\?\d+))(?:\s|[：:]|$)", s)
+        if not m_id:
             rejected.append(line)
             continue
         formatted = f"- {s}"
+        if "[要承認]" in formatted and "[排他:All]" not in formatted and "[仕切り]" not in formatted:
+            formatted = _inject_tags_into_line(formatted, ["[排他:All]"])
+        if "[仕切り]" in formatted:
+            legacy_barrier_ids.append(m_id.group(1))
         if is_top:
             top_items.append(formatted)
         else:
@@ -573,7 +582,7 @@ def insert_new_items(text, raw_new):
 
     start, end, _ = parse_todo_section(text)
     if start is None:
-        return text, rejected
+        return text, rejected, legacy_barrier_ids
 
     body = text[start:end]
     if top_items:
@@ -600,7 +609,7 @@ def insert_new_items(text, raw_new):
             body_lines.insert(idx, tail_block)
             body = "".join(body_lines)
 
-    return text[:start] + body + text[end:], rejected
+    return text[:start] + body + text[end:], rejected, legacy_barrier_ids
 
 
 def find_item_in_todo(text, item_id):
@@ -767,10 +776,12 @@ def cmd_finish_lane(argv):
             q_text = insert_done_lines(q_text, formatted_done)
 
         if raw_new.strip():
-            q_text, rejected_new = insert_new_items(q_text, raw_new)
+            q_text, rejected_new, legacy_barrier_ids = insert_new_items(q_text, raw_new)
             for rej in rejected_new:
                 append_handover_lines(d, [f"NEW（形式外）：{rej}"])
                 warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
+            for bid in legacy_barrier_ids:
+                warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
 
         if raw_notes.strip():
             q_text, note_issues = apply_notes(q_text, raw_notes, self_item=item)

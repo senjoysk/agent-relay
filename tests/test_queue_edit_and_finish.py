@@ -471,5 +471,73 @@ class QueueEditWithRunningLaneTest(unittest.TestCase):
             self.assertTrue(secs["済んだもの"][0].startswith("- Q01 資料だけ：Q01 の要約（"))
 
 
+class FinishLaneExclusiveAllTest(unittest.TestCase):
+    def test_new_md_legacy_barrier_warns_once_and_approval_gets_exclusive_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                "- Q01 実行中の項目\n"
+                "- Q02 [仕切り] 既存の仕切り項目\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+            lane = d / "lanes" / "1"
+            lane.mkdir(parents=True)
+            (lane / "item").write_text("Q01\n", encoding="utf-8")
+            (lane / "phase").write_text("merged\n", encoding="utf-8")
+            (lane / "state").write_text("CONTINUE\n", encoding="utf-8")
+            (lane / "done.md").write_text("- Q01 完了\n", encoding="utf-8")
+            (lane / "new.md").write_text(
+                "- Q?1 [仕切り] 古い書き方の新項目\n"
+                "- Q?2 [Opus] [要承認] 承認が必要な新項目\n",
+                encoding="utf-8",
+            )
+
+            res = subprocess.run(
+                ["python3", str(RELAY_OPS), "finish-lane", str(d), str(lane), "continue"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            expected_warn = "Q900 に [仕切り] がある。今は [排他:All] と書く"
+            warnings_text = (lane / "warnings").read_text(encoding="utf-8")
+            self.assertEqual(warnings_text.count(expected_warn), 1, warnings_text)
+            self.assertEqual(res.stderr.count(expected_warn), 1, res.stderr)
+            # 既存 queue.md にあった Q02 については通知しない
+            self.assertNotIn("Q02", warnings_text)
+
+            secs = parse_sections((d / "queue.md").read_text(encoding="utf-8"))
+            self.assertIn("- Q900 [仕切り] 古い書き方の新項目", secs["次にやる"])
+            self.assertIn("- Q901 [Opus] [要承認] [排他:All] 承認が必要な新項目", secs["次にやる"])
+
+    def test_memory_upkeep_inventory_item_has_exclusive_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            idx = d / "MEMORY.md"
+            idx.write_text("# memory\n", encoding="utf-8")
+            (d / "queue.md").write_text(
+                "次の番号：Q50\n\n## 次にやる\n- Q01 既存\n\n## 済んだもの\n",
+                encoding="utf-8",
+            )
+            (d / "usage.tsv").write_text("header\nrow1\nrow2\n", encoding="utf-8")
+            (d / "memory-inventory.at").write_text("0\n", encoding="utf-8")
+
+            upkeep = ROOT / "bin" / "memory-upkeep"
+            res = subprocess.run(
+                ["python3", str(upkeep), str(d), str(idx), "5", "2"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Q50", res.stdout)
+            secs = parse_sections((d / "queue.md").read_text(encoding="utf-8"))
+            top = secs["次にやる"][0]
+            self.assertTrue(top.startswith("- Q50 "))
+            self.assertIn("[要承認]", top)
+            self.assertIn("[排他:All]", top)
+
+
 if __name__ == "__main__":
     unittest.main()

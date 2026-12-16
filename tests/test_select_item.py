@@ -257,27 +257,78 @@ class SelectItemExclusive(unittest.TestCase):
         self.assertEqual({x["item"] for x in inv}, {"Q01", "Q02", "Q03", "Q04"}, r)
 
     def test_barrier_behavior_unchanged(self):
-        self.write_case(
-            todo=[
-                "Q01 稼働中",
-                "Q02 [仕切り] 仕切り",
-                "Q03 下の項目",
-            ],
-            running=[{"item": "Q01", "line": "- Q01 稼働中"}],
-        )
-        r = select(self.d)
-        self.assertEqual(r.get("status"), "wait", r)
-        self.assertEqual(r.get("barrier_item"), "Q02", r)
-        self.assertEqual(r.get("blocked_runnable"), 1, r)
+        # [仕切り] と [排他:All] の両方が同じ仕切りとして動く（EXCLUSIVE_GROUPS なしでも All は使える）
+        for tag in ("[仕切り]", "[排他:All]"):
+            with self.subTest(tag=tag):
+                self.tearDown()
+                self.setUp()
+                self.write_case(
+                    todo=[
+                        "Q01 稼働中",
+                        f"Q02 {tag} 仕切り",
+                        "Q03 下の項目",
+                    ],
+                    running=[{"item": "Q01", "line": "- Q01 稼働中"}],
+                )
+                r = select(self.d)
+                self.assertEqual(r.get("status"), "wait", r)
+                self.assertEqual(r.get("barrier_item"), "Q02", r)
+                self.assertEqual(r.get("blocked_runnable"), 1, r)
 
-        # 稼働中がなければ仕切りを配る
-        self.tearDown()
-        self.setUp()
-        self.write_case(todo=["Q02 [仕切り] 仕切り", "Q03 下の項目"])
-        r2 = select(self.d)
-        self.assertEqual(r2.get("status"), "pick", r2)
-        self.assertEqual(r2.get("item"), "Q02", r2)
-        self.assertTrue(r2.get("is_barrier"), r2)
+                # 稼働中がなければ配る
+                self.tearDown()
+                self.setUp()
+                self.write_case(todo=[f"Q02 {tag} 仕切り", "Q03 下の項目"])
+                r2 = select(self.d)
+                self.assertEqual(r2.get("status"), "pick", r2)
+                self.assertEqual(r2.get("item"), "Q02", r2)
+                self.assertTrue(r2.get("is_barrier"), r2)
+
+                # 稼働中が [排他:All] / [仕切り] のときは下を一切配らない
+                self.tearDown()
+                self.setUp()
+                self.write_case(
+                    todo=[f"Q02 {tag} 仕切り", "Q03 下の項目"],
+                    running=[{"item": "Q02", "line": f"- Q02 {tag} 仕切り"}],
+                )
+                r3 = select(self.d)
+                self.assertEqual(r3.get("status"), "wait", r3)
+                self.assertEqual(r3.get("reason"), "barrier_running", r3)
+
+    def test_exclusive_all_with_group_is_treated_as_all_and_works_with_or_without_config(self):
+        # EXCLUSIVE_GROUPS に All があってもなくてもエラーにならず、[排他:All] + [排他:マイグレーション] は All 扱い
+        for groups in (["マイグレーション"], ["All", "マイグレーション"]):
+            with self.subTest(groups=groups):
+                self.tearDown()
+                self.setUp()
+                self.write_case(
+                    todo=[
+                        "Q01 無印の稼働中",
+                        "Q02 [排他:All] [排他:マイグレーション] 両方付き",
+                        "Q03 無印の待機",
+                    ],
+                    groups=groups,
+                    running=[{"item": "Q01", "line": "- Q01 無印の稼働中"}],
+                )
+                r = select(self.d)
+                self.assertEqual(r.get("status"), "wait", r)
+                self.assertEqual(r.get("barrier_item"), "Q02", r)
+                self.assertEqual(r.get("blocked_runnable"), 1, r)
+                self.assertFalse(r.get("invalid_exclusive"), r)
+
+    def test_inbox_item_has_exclusive_all_tag(self):
+        self.write_case(todo=["Q01 通常項目"])
+        out = subprocess.run(
+            ["python3", str(RELAY_OPS), "select-item", str(self.d), "1"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        r = json.loads(out)
+        self.assertEqual(r.get("status"), "pick", r)
+        self.assertEqual(r.get("item"), "inbox", r)
+        self.assertTrue(r.get("is_barrier"), r)
+        self.assertIn("[排他:All]", r.get("line", ""), r)
 
     def test_fixing_and_waiting_merge_lanes_count_as_running_for_exclusive(self):
         # 起こし直し中（phase=fixing）

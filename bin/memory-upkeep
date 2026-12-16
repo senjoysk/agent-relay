@@ -76,7 +76,7 @@ def main(argv):
     since = datetime.datetime.fromtimestamp(at.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
 
     def item_for(q):
-        return (f"- {q} [Opus] [要承認] {MARK}（agent-relay が {every} 区切りごとに足す。やり方は共通の指示の「{MARK}」）："
+        return (f"- {q} [Opus] [要承認] [排他:All] {MARK}（agent-relay が {every} 区切りごとに足す。やり方は共通の指示の「{MARK}」）："
                 f"索引 `{index}` と同じフォルダのメモを見て（区切りごとの引き継ぎは {since} より後に書かれたものだけ）、"
                 f"一覧を `{out}` に書く。消す・直すのは人の了承のあと監督が行う")
 
