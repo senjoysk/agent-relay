@@ -45,6 +45,9 @@ def relay_usage(relay_dir):
     by_item = {}
     for r in rows:
         by_item[r[1]] = by_item.get(r[1], 0) + float(r[4])
+    # 最後に回した順（usage.tsv は足した順なので、行の位置で新しさが分かる。開始の列は年がない）
+    last = {r[1]: i for i, r in enumerate(rows)}
+    by_item = dict(sorted(by_item.items(), key=lambda x: -last[x[0]]))
     return len(rows), sum(float(r[4]) for r in rows), busy_minutes(rows), by_item
 
 
@@ -112,8 +115,18 @@ def bars(items, w=560):
     if not items:
         return ''
     mx = max(v for _, v in items) or 1
-    return ''.join(f'<div class="b"><span class="l">{e(k)}</span><span class="r" style="width:{v / mx * w:.0f}px"></span>'
-                   f'<span class="v">${v:.2f}</span></div>' for k, v in items)
+    return fold([f'<div class="b"><span class="l">{e(k)}</span><span class="r" style="width:{v / mx * w:.0f}px"></span>'
+                 f'<span class="v">${v:.2f}</span></div>' for k, v in items], 15, '件')
+
+
+def fold(parts, n, unit):
+    """先頭の n 個だけ出し、残りは隠して「残りを出す」の押しボタンで全部出す。"""
+    rest = len(parts) - n
+    if rest <= 0:
+        return ''.join(parts)
+    hide = [re.sub(r'^<(\w+)', r'<\1 hidden', x, count=1) for x in parts[n:]]
+    return (''.join(parts[:n]) + ''.join(hide)
+            + f'<!--fold--><button class="more" onclick="unfold(this)">前の{rest}{unit}も出す</button>')
 
 
 def hm(m):
@@ -150,7 +163,18 @@ def main(name):
                     + '<br>例のテストは API・計算の確かめが多く、画面ができたかは上の表で見る。</small></p>')
 
     def items(xs):
-        return ''.join(f'<li>{e(x[:160])}</li>' for x in xs) or '<li>なし</li>'
+        # 長い行は切って出し、番号を押すと全文をモーダルで出す
+        def li(x):
+            m = re.match(r'([A-Z]+\d+)\s*(.*)', x, re.S)
+            if not m:
+                return f'<li>{e(x[:160])}</li>'
+            rest = m.group(2)
+            return (f'<li><a href="#" class="qid" data-full="{e(x)}">{e(m.group(1))}</a> '
+                    f'{e(rest[:160])}{"…" if len(rest) > 160 else ""}</li>')
+        return ''.join(li(x) for x in xs) or '<li>なし</li>'
+    days = sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"]), reverse=True)
+    day_rows = fold([f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>'
+                     for d in days], 7, '日')
     unpriced = '、'.join(f'{m} {v:,}' for m, v in talk['unpriced_tokens'].items() if m != '<synthetic>')
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
 
@@ -163,10 +187,13 @@ table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom
 .t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
 .b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
 li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
+dialog{{max-width:760px;width:90%;border:1px solid #d0d7de;border-radius:8px;padding:16px 20px}} dialog::backdrop{{background:rgba(0,0,0,.35)}}
+dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:12px}} .qid{{font-weight:600}} button.more{{margin:6px 0;font-size:12px}}
+[hidden]{{display:none!important}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 </style></head><body>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」は30秒ごと）</small>
-<h2>いま</h2><div class="now"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
+<h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
 function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
@@ -192,16 +219,24 @@ function renderNow(){{
     }} else if(/HOLD/.test(l.tag)) h+='<span class="t ng">'+esc(l.tag)+'</span>';
     h+='</div>';
   }}
-  if(d.next&&d.next.length) h+='<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>';
-  // 一番上と「queue：次にやる」の上の2か所に同じものを出す（queue を見ているときにも分かるように）
-  document.querySelectorAll('.now').forEach(el=>el.innerHTML=h);
+  const nx=d.next&&d.next.length?'<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>':'';
+  // 一番上と「queue：次にやる」の上の2か所に出す（queue を見ているときにも分かるように）。次にやるは一番上だけ（下はすぐ下が queue）
+  document.querySelectorAll('.now').forEach(el=>el.innerHTML=el.dataset.next?h+nx:h);
 }}
 function loadNow(){{
   const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
   s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>s.remove(); document.body.appendChild(s);
 }}
 loadNow(); setInterval(loadNow,30000);
+// 隠した前の行を全部出す
+function unfold(b){{b.closest('.fold').querySelectorAll('[hidden]').forEach(x=>x.hidden=false); b.remove()}}
+// queue の番号を押すと全文をモーダルで出す
+document.addEventListener('click',ev=>{{
+  const a=ev.target.closest('.qid'); if(!a) return; ev.preventDefault();
+  const dlg=document.getElementById('full'); dlg.querySelector('.body').textContent=a.dataset.full; dlg.showModal();
+}});
 </script>
+<dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
@@ -230,8 +265,8 @@ loadNow(); setInterval(loadNow,30000);
 </div>
 <p><small>対話の会話は、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
 <h3 style="font-size:14px">日ごと（対話の会話の稼働・推定費用）</h3>
-<table><tr><th>日</th><th>稼働</th><th>費用</th></tr>{"".join(f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>' for d in sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"])))}</table>
-<h3 style="font-size:14px">ループの区切りごと</h3>{bars(sorted(by_item.items(), key=lambda x: (not x[0][1:].isdigit(), int(x[0][1:]) if x[0][1:].isdigit() else 0, x[0])))}
+<div class="fold"><table><tr><th>日（新しい順）</th><th>稼働</th><th>費用</th></tr>{day_rows.split('<!--fold-->')[0]}</table>{"".join(day_rows.split('<!--fold-->')[1:])}</div>
+<h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items())).replace('<!--fold-->', '')}</div>
 <h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol>{items(nxt)}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{items(stopped)}</ul>
