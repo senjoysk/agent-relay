@@ -69,14 +69,17 @@ sync_dir = pathlib.Path(os.environ["TEST_SYNC_DIR"])
 with (sync_dir / "order.log").open("a", encoding="utf-8") as f:
     f.write(item + "\\n")
 
-if item == "Q01":
+if item == "Q01" or item == "Q653":
     # Wait long enough for several poll cycles so duplicate-notice suppression is tested
-    release = sync_dir / "release_Q01"
-    deadline = time.time() + 25
-    while not release.exists():
-        if time.time() > deadline:
-            raise RuntimeError("timed out waiting release_Q01")
-        time.sleep(0.05)
+    release = sync_dir / f"release_{item}"
+    if (sync_dir / f"hold_{item}").exists():
+        deadline = time.time() + 25
+        while not release.exists():
+            if time.time() > deadline:
+                raise RuntimeError(f"timed out waiting release_{item}")
+            time.sleep(0.05)
+
+(sync_dir / f"prompt_{item}.txt").write_text(prompt, encoding="utf-8")
 
 f = pathlib.Path.cwd() / f"{item}.txt"
 f.write_text(item + "\\n", encoding="utf-8")
@@ -182,6 +185,51 @@ class BarrierNoticeUnitTest(unittest.TestCase):
             snap2 = relay_now.snapshot(str(d))
             self.assertFalse(snap2.get("barrier_notice"))
 
+    def test_now_snapshot_includes_exclusive_wait_notice_when_idle_lane_exists(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "config").write_text('LANES=2\nEXCLUSIVE_GROUPS="マイグレーション"\n', encoding="utf-8")
+            (d / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                "- Q653 [排他:マイグレーション] 先のマイグレ\n"
+                "- Q654 [排他:マイグレーション] 次のマイグレ\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+            lane1 = d / "lanes" / "1"
+            lane1.mkdir(parents=True)
+            (lane1 / "item").write_text("Q653\n", encoding="utf-8")
+            (lane1 / "line").write_text("- Q653 [排他:マイグレーション] 先のマイグレ\n", encoding="utf-8")
+
+            snap = relay_now.snapshot(str(d))
+            self.assertEqual(
+                snap.get("barrier_notice"),
+                "Q654 は [排他:マイグレーション] で Q653 を待っている。レーン2が空いている",
+            )
+
+    def test_now_snapshot_includes_invalid_exclusive_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "config").write_text('LANES=2\nEXCLUSIVE_GROUPS="マイグレーション"\n', encoding="utf-8")
+            (d / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                "- Q01 稼働中\n"
+                "- Q655 [排他:存在しない] 書き間違い\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+            lane1 = d / "lanes" / "1"
+            lane1.mkdir(parents=True)
+            (lane1 / "item").write_text("Q01\n", encoding="utf-8")
+            (lane1 / "line").write_text("- Q01 稼働中\n", encoding="utf-8")
+
+            snap = relay_now.snapshot(str(d))
+            notice = snap.get("barrier_notice") or ""
+            self.assertIn("Q655", notice)
+            self.assertIn("[排他:存在しない]", notice)
+
 
 class BarrierNoticeIntegrationTest(unittest.TestCase):
     def test_notifies_once_while_blocked_and_updates_dashboard_now_without_changing_dispatch_order(self):
@@ -229,6 +277,7 @@ class BarrierNoticeIntegrationTest(unittest.TestCase):
                 GIT_CONFIG_NOSYSTEM="1",
             )
 
+            (sync_dir / "hold_Q01").write_text("1", encoding="utf-8")
             expected_msg = "[仕切り] Q653 の下に配れる区切りが 2 件ある。レーン2が空いている。[仕切り] を下げるか、監督が見る"
             out_path = base / "relay.out"
             with out_path.open("w+", encoding="utf-8") as fo:
@@ -273,6 +322,140 @@ class BarrierNoticeIntegrationTest(unittest.TestCase):
             self.assertEqual(build_res.returncode, 0, build_res.stderr)
             html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
             self.assertIn("barrier_notice", html_text)
+
+    def test_exclusive_wait_notifies_once_and_injects_exclusive_groups_into_prompt(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            home = base / "relay-home"
+            repo = base / "repo"
+            sync_dir = base / "sync"
+            sync_dir.mkdir()
+            init_repo(repo)
+
+            proj = home / "proj"
+            proj.mkdir(parents=True)
+            (proj / "config").write_text(
+                f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\nEXCLUSIVE_GROUPS="マイグレーション 画面の枠"\n',
+                encoding="utf-8",
+            )
+            (proj / "dashboard.json").write_text(
+                json.dumps({"title": "test", "goal": "test", "scope": []}),
+                encoding="utf-8",
+            )
+            (proj / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                "- Q653 [排他:マイグレーション] 先のマイグレ\n"
+                "- Q654 [排他:マイグレーション] 次のマイグレ\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+
+            stub = base / "fake-claude"
+            stub.write_text(STUB_CLAUDE, encoding="utf-8")
+            stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                AGENT_RELAY_HOME=str(home),
+                CLAUDE_BIN=str(stub),
+                POLL_INTERVAL="1",
+                BACKOFF_SEC="1",
+                MAX_FAILS="1",
+                TEST_SYNC_DIR=str(sync_dir),
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+            (sync_dir / "hold_Q653").write_text("1", encoding="utf-8")
+            expected_msg = "Q654 は [排他:マイグレーション] で Q653 を待っている。レーン2が空いている"
+
+            out_path = base / "relay.out"
+            with out_path.open("w+", encoding="utf-8") as fo:
+                p = subprocess.Popen(
+                    [str(RELAY), "proj", "2"], env=env, stdout=fo, stderr=subprocess.STDOUT
+                )
+                try:
+                    deadline = time.time() + 15
+                    while not (sync_dir / "started_Q653").exists():
+                        if time.time() > deadline:
+                            raise AssertionError("Q653 never started")
+                        time.sleep(0.05)
+
+                    time.sleep(2.8)
+                    now_js = (proj / "dashboard-now.js").read_text(encoding="utf-8")
+                    self.assertIn(expected_msg, now_js)
+
+                    (sync_dir / "release_Q653").write_text("1", encoding="utf-8")
+                    rc = p.wait(timeout=20)
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+
+            out = out_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(expected_msg), 1, f"expected once in output:\n{out}")
+            order = (sync_dir / "order.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(order, ["Q653", "Q654"])
+            prompt_q653 = (sync_dir / "prompt_Q653.txt").read_text(encoding="utf-8")
+            self.assertIn("マイグレーション 画面の枠", prompt_q653)
+
+    def test_invalid_exclusive_is_skipped_and_notified_without_stopping_valid_items(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            home = base / "relay-home"
+            repo = base / "repo"
+            sync_dir = base / "sync"
+            sync_dir.mkdir()
+            init_repo(repo)
+
+            proj = home / "proj"
+            proj.mkdir(parents=True)
+            (proj / "config").write_text(
+                f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\nEXCLUSIVE_GROUPS="マイグレーション"\n',
+                encoding="utf-8",
+            )
+            (proj / "queue.md").write_text(
+                "次の番号：Q900\n\n"
+                "## 次にやる\n"
+                "- Q10 [排他:未知の名前] タイポ\n"
+                "- Q11 正常な項目\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+
+            stub = base / "fake-claude"
+            stub.write_text(STUB_CLAUDE, encoding="utf-8")
+            stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                AGENT_RELAY_HOME=str(home),
+                CLAUDE_BIN=str(stub),
+                POLL_INTERVAL="1",
+                BACKOFF_SEC="1",
+                MAX_FAILS="1",
+                TEST_SYNC_DIR=str(sync_dir),
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+
+            out_path = base / "relay.out"
+            with out_path.open("w+", encoding="utf-8") as fo:
+                p = subprocess.Popen(
+                    [str(RELAY), "proj", "1"], env=env, stdout=fo, stderr=subprocess.STDOUT
+                )
+                try:
+                    rc = p.wait(timeout=20)
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+
+            out = out_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(rc, 0, out)
+            order = (sync_dir / "order.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(order, ["Q11"])
+            self.assertIn("Q10", out)
+            self.assertIn("[排他:未知の名前]", out)
 
 
 if __name__ == "__main__":

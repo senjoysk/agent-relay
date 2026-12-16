@@ -119,7 +119,7 @@ def lane_count(relay_dir):
 def barrier_notice_of(relay_dir, lanes):
     idle = [l['n'] for l in lanes if not l['item'] and 'HOLD' not in l['tag']]
     active = [l for l in lanes if l['item']]
-    if not idle or not active:
+    if not idle:
         return None
     has_inbox = '1' if glob.glob(f'{relay_dir}/inbox/*.md') else '0'
     try:
@@ -130,12 +130,24 @@ def barrier_notice_of(relay_dir, lanes):
         sel = json.loads(out)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    b_item = sel.get('barrier_item')
-    b_cnt = sel.get('blocked_runnable') or 0
-    if sel.get('status') == 'wait' and b_item and b_cnt > 0:
+    notices = []
+    invalids = sel.get('invalid_exclusive') or []
+    if invalids:
+        parts = [f"{x.get('item', '')} の {x.get('tag', '')}（{x.get('reason', '')}）" for x in invalids]
+        notices.append('不正な排他の印があるため配っていない：' + '、'.join(parts))
+    if active and sel.get('status') == 'wait':
         idle_str = '・'.join(str(x) for x in idle)
-        return f'[仕切り] {b_item} の下に配れる区切りが {b_cnt} 件ある。レーン{idle_str}が空いている。[仕切り] を下げるか、監督が見る'
-    return None
+        b_item = sel.get('barrier_item')
+        b_cnt = sel.get('blocked_runnable') or 0
+        ew = sel.get('exclusive_wait')
+        if b_item and b_cnt > 0:
+            notices.append(f'[仕切り] {b_item} の下に配れる区切りが {b_cnt} 件ある。レーン{idle_str}が空いている。[仕切り] を下げるか、監督が見る')
+        elif isinstance(ew, dict) and ew.get('item') and ew.get('tag') and ew.get('blocker'):
+            if ew.get('kind') == 'item_peer':
+                notices.append(f"{ew['item']} は {ew['blocker']} の {ew['tag']} で待っている。レーン{idle_str}が空いている")
+            else:
+                notices.append(f"{ew['item']} は {ew['tag']} で {ew['blocker']} を待っている。レーン{idle_str}が空いている")
+    return ' ／ '.join(notices) if notices else None
 
 
 def snapshot(relay_dir, now=None):

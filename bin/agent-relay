@@ -24,6 +24,7 @@
 #                           LANE_LINK=（REPO から worktree に symlink する相対パスの並び）・
 #                           LANE_SETUP=（worktree を作ったとき1回流すコマンド）・
 #                           VERIFY_CMD=（rebase 後にレーンで流す検証コマンド。CHANGED を環境変数で渡す）・
+#                           EXCLUSIVE_GROUPS=（[排他:名前] に使える名前の一覧。空白区切り。例："マイグレーション 画面の枠"）・
 #                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
@@ -149,7 +150,7 @@ DIR=$HOME_DIR/$NAME
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""
-COUNTERS=""; Q_TAKE=3
+COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 source "$DIR/config"
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
@@ -312,6 +313,7 @@ STOP_REASON=""
 STOP_EXIT=0
 UNTIL_HIT_MSG=""
 LAST_BARRIER_KEY=""
+LAST_INVALID_EXCL_KEY=""
 
 # UNTIL=HH:MM … この時刻を過ぎたら新しい区切りを始めない（翌日の時刻も可。始めた区切りは最後まで行う）
 UNTIL_TS=""
@@ -1033,13 +1035,16 @@ run_lane_worker() {
   [ -f "$DIR/prompt.md" ] && PROMPT_PARTS+=("$DIR/prompt.md")
   local PROMPT
   PROMPT=$(cat "${PROMPT_PARTS[@]}" | sed -e "s|{DIR}|$DIR|g" -e "s|{LANE}|$lane_dir|g")
+  local excl_desc="なし（[排他:Qnn] か [仕切り] を使う）"
+  [ -n "${EXCLUSIVE_GROUPS:-}" ] && excl_desc="$EXCLUSIVE_GROUPS"
   PROMPT="$PROMPT
 
 ## 今回の区切り
 - 項目：$line
 - レーンのフォルダ：$lane_dir（RELAY_NAME=$NAME、RELAY_LANE=$n）
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
-- 新しく足す項目に使う番号：${newnums:-なし}（足りなければ Q?1・Q?2 の形で書く）"
+- 新しく足す項目に使う番号：${newnums:-なし}（足りなければ Q?1・Q?2 の形で書く）
+- 使える排他の名前（[排他:名前]）：$excl_desc"
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
@@ -1487,25 +1492,16 @@ dispatch_lane_locked() {
   sel=$("$OPS" select-item "$DIR" "$has_inbox")
   rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$sel" ]; then
-    print -r -- "error"
+    print -r -- '{"status":"error"}'
     return 0
   fi
   st=$(print -r -- "$sel" | jq -r '.status // empty' 2>/dev/null)
   if [ -z "$st" ]; then
-    print -r -- "error"
+    print -r -- '{"status":"error"}'
     return 0
   fi
   if [ "$st" != "pick" ]; then
-    if [ "$st" = "wait" ]; then
-      local b_item b_cnt
-      b_item=$(print -r -- "$sel" | jq -r '.barrier_item // empty' 2>/dev/null)
-      b_cnt=$(print -r -- "$sel" | jq -r '.blocked_runnable // 0' 2>/dev/null)
-      if [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; then
-        print -r -- "wait_barrier|${b_item}|${b_cnt}"
-        return 0
-      fi
-    fi
-    print -r -- "$st"
+    print -r -- "$sel"
     return 0
   fi
 
@@ -1516,7 +1512,7 @@ dispatch_lane_locked() {
   printf "%s\n" "$line" > "$lane_dir/line"
   allocate_for_lane > "$lane_dir/newnums"
   echo work > "$lane_dir/phase"
-  print -r -- "pick"
+  print -r -- "$sel"
 }
 
 # --- 取りまとめループ ---
@@ -1613,8 +1609,22 @@ while true; do
         continue
       fi
 
-      res=$(with_lock "$DIR/lock" dispatch_lane_locked "$n")
-      case "$res" in
+      sel_json=$(with_lock "$DIR/lock" dispatch_lane_locked "$n")
+      sel_st=$(print -r -- "$sel_json" | jq -r '.status // "error"' 2>/dev/null)
+      [ -n "$sel_st" ] || sel_st="error"
+
+      # 一覧にない名前・ない Q 番号・書き崩れの排他タグがある行は配らずに通知する（同じ状態では1回だけ）
+      inv_summary=$(print -r -- "$sel_json" | jq -r '(.invalid_exclusive // []) | map("\(.item) の \(.tag)（\(.reason)）") | join("、")' 2>/dev/null)
+      if [ -n "$inv_summary" ]; then
+        if [ "$inv_summary" != "$LAST_INVALID_EXCL_KEY" ]; then
+          notify "$NAME" "⚠ 不正な排他の印があるため配らなかった：${inv_summary}（queue.md か config の EXCLUSIVE_GROUPS を見る）"
+          LAST_INVALID_EXCL_KEY="$inv_summary"
+        fi
+      else
+        LAST_INVALID_EXCL_KEY=""
+      fi
+
+      case "$sel_st" in
         pick)
           LAST_BARRIER_KEY=""
           DISPATCHED=$((DISPATCHED + 1))
@@ -1645,25 +1655,41 @@ while true; do
           DRAINING=1
           notify "$NAME" "止まった：次の項目の選定（select-item）が失敗した"
           break ;;
-        wait_barrier\|*)
-          b_rest=${res#wait_barrier|}
-          b_item=${b_rest%%|*}
-          b_cnt=${b_rest#*|}
-          idle_str=""
-          for k in $(seq 1 "$LANES"); do
-            if [ -z "${LANE_PID[$k]:-}" ] && [ ! -s "$DIR/lanes/$k/item" ] && [ ! -f "$DIR/lanes/$k/HOLD" ]; then
-              idle_str="${idle_str:+${idle_str}・}${k}"
-            fi
-          done
-          [ -n "$idle_str" ] || idle_str="$n"
-          b_key="${b_item}:${idle_str}"
-          if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
-            notify "$NAME" "[仕切り] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[仕切り] を下げるか、監督が見る"
-            LAST_BARRIER_KEY="$b_key"
-          fi
-          break ;;
         wait)
-          LAST_BARRIER_KEY=""
+          b_item=$(print -r -- "$sel_json" | jq -r '.barrier_item // empty' 2>/dev/null)
+          b_cnt=$(print -r -- "$sel_json" | jq -r '.blocked_runnable // 0' 2>/dev/null)
+          ew_item=$(print -r -- "$sel_json" | jq -r '.exclusive_wait.item // empty' 2>/dev/null)
+          ew_tag=$(print -r -- "$sel_json" | jq -r '.exclusive_wait.tag // empty' 2>/dev/null)
+          ew_blocker=$(print -r -- "$sel_json" | jq -r '.exclusive_wait.blocker // empty' 2>/dev/null)
+          ew_kind=$(print -r -- "$sel_json" | jq -r '.exclusive_wait.kind // empty' 2>/dev/null)
+          if { [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; } || [ -n "$ew_item" ]; then
+            idle_str=""
+            for k in $(seq 1 "$LANES"); do
+              if [ -z "${LANE_PID[$k]:-}" ] && [ ! -s "$DIR/lanes/$k/item" ] && [ ! -f "$DIR/lanes/$k/HOLD" ]; then
+                idle_str="${idle_str:+${idle_str}・}${k}"
+              fi
+            done
+            [ -n "$idle_str" ] || idle_str="$n"
+            if [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; then
+              b_key="barrier:${b_item}:${idle_str}"
+              if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
+                notify "$NAME" "[仕切り] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[仕切り] を下げるか、監督が見る"
+                LAST_BARRIER_KEY="$b_key"
+              fi
+            else
+              b_key="excl:${ew_item}:${ew_tag}:${ew_blocker}:${idle_str}"
+              if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
+                if [ "$ew_kind" = "item_peer" ]; then
+                  notify "$NAME" "${ew_item} は ${ew_blocker} の ${ew_tag} で待っている。レーン${idle_str}が空いている"
+                else
+                  notify "$NAME" "${ew_item} は ${ew_tag} で ${ew_blocker} を待っている。レーン${idle_str}が空いている"
+                fi
+                LAST_BARRIER_KEY="$b_key"
+              fi
+            fi
+          else
+            LAST_BARRIER_KEY=""
+          fi
           break ;;
       esac
     done
