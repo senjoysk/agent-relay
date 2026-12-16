@@ -34,7 +34,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `agent-relay <案件> status` / `usage` | 取りまとめが動いているか・レーンごとの項目と状態（取り込み待ち・起こし直し・HOLD）・state と次の項目 ／ 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> stop` | 今の区切りが終わったら止める |
 | `agent-relay <案件> queue-edit begin\|end` | ロックと差分で安全に `queue.md` を直す（`begin` で `queue.md.edit` を作り、`end` で反映・マージ） |
-| `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` と書けば「次の番号」から自動採番） |
+| `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`--exclusive <名前\|Qnn>`（複数可）・`--barrier` で印を付けられる。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` で自動採番） |
 | `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける） |
 
 長く回すときの形（Claude Code の監督の会話から run_in_background で流すことが多い）：
@@ -52,12 +52,16 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
     - Q12 S11 の残り（稼働上限・主な所属）を作る            … 既定のモデル（config の MODEL）
     - Q37 [Opus] 機能の権限の作り。大きければ分ける          … Opus で回る
     - Q45 [Opus] [要承認] 権限設計の計画を plans/Q45.md に  … 書いたら STOP して人を待つ
+    - Q52 [排他:マイグレーション] 受注テーブルに列を足す     … 同じ名前どうしは並べず順を守る（config の EXCLUSIVE_GROUPS に一覧）
+    - Q53 [排他:Q50] 共通画面の枠を大きく直す                … Q50 と同時に回さない（順不同・片側に書けば両方に効く）
+    - Q54 [仕切り] ヒアリング回答の反映                      … ほかと一切並べず順番も越えさせない
 
 - 番号は「次の番号」から振り、振り直さない。並べ替えは行を動かすだけ
 - 終わった項目は区切りの会話が「## 済んだもの」に移し、コミット・仮で決めたこと・人に聞くことの番号を書く（問いそのものは案件の置き場所と decisions.md）
 - 「## 触らないもの」：人の答えが要るので手を付けないもの。区切りの会話は暫定案で避けて進める
 - モデルを後から変える：`<案件>/models` に `Q12 opus` と1行（[Opus] より優先。Teams から `r Q12 opus` でも書ける）
-- 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
+- 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[仕切り]`。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
+- 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
 
 ### state（`<案件>/state`）
 
