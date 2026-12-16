@@ -786,18 +786,26 @@ merge_and_fix_lane() {
         fix_start=$(date '+%m/%d %H:%M')
         fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix${total_fixes}.jsonl"
 
-        local reason_desc
+        local reason_desc test_desc
         if [ "$fail_reason" = "conflict" ]; then
           reason_desc="衝突した：
 $fail_tail"
+          # VERIFY_CMD がある案件では、起こし直しのあと取り込む前に必ず VERIFY_CMD を流す（need_verify）。
+          # VERIFY_CMD が全テストを流す案件では、ここでも全テストを流させると同じものを2回流すため、触った所だけにする
+          if [ -n "$VERIFY_CMD" ]; then
+            test_desc="衝突を解き、ビルドと、衝突を解いたファイルに関わるテストだけを流す（全テストは流さない。取り込む前に agent-relay が VERIFY_CMD で確かめる）"
+          else
+            test_desc="衝突を解き、テストを流し直す"
+          fi
         else
           reason_desc="VERIFY_CMD が落ちた：
 $fail_tail"
+          test_desc="上の出力で落ちた所を直し、落ちたテストを流して通ることを確かめる（取り込む前に agent-relay が VERIFY_CMD でもう一度確かめる）"
         fi
 
         fix_prompt="main が進み、あなたのコミットを main に載せ直すと ${reason_desc}
 
-git rebase main で載せ直し、衝突を解き、テストを流し直す。衝突を解いてコードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）。
+git rebase main で載せ直し、${test_desc}。衝突を解いて（直して）コードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）。
 連番の #番号が重なったら、あとから足した側（あなたの側）の番号を振り直し、参照も直す。
 終わったら、レーンのフォルダ（${lane_dir}）の state の1行目を CONTINUE にして終わる（直せなければ STOP: ${item} <理由> にする）。"
 
