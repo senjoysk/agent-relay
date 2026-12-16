@@ -6,6 +6,7 @@
 使い方：
   relay-ops select-item       <DIR> <has_inbox(0|1)>
   relay-ops allocate-nums     <DIR> <q_take> [name:prefix:take:repo_max ...]
+  relay-ops take-num          <DIR> <name> <prefix> <count> <repo_max> [lane_num]
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
   relay-ops write-state       <DIR> <summary_line>
   relay-ops migrate-handover  <DIR>
@@ -421,6 +422,16 @@ def bump_next_q(text, new_n, m):
     return text
 
 
+def _allocate_counter(counters_dir, name, prefix, take, repo_max):
+    c_path = counters_dir / name
+    cur_s = read_text(c_path).strip()
+    cur = int(cur_s) if cur_s.isdigit() else 0
+    start = max(cur, repo_max + 1, 1)
+    allocated = [f"{prefix}{k}" for k in range(start, start + take)]
+    atomic_write(c_path, f"{start + take}\n")
+    return allocated
+
+
 def cmd_allocate_nums(argv):
     if len(argv) < 2:
         sys.exit(2)
@@ -448,13 +459,39 @@ def cmd_allocate_nums(argv):
         name, prefix, take_s, repo_max_s = parts
         take = int(take_s) if take_s.isdigit() else 3
         repo_max = int(repo_max_s) if repo_max_s.isdigit() else 0
-        c_path = counters_dir / name
-        cur_s = read_text(c_path).strip()
-        cur = int(cur_s) if cur_s.isdigit() else 0
-        start = max(cur, repo_max + 1, 1)
-        for k in range(start, start + take):
-            allocated.append(f"{prefix}{k}")
-        atomic_write(c_path, f"{start + take}\n")
+        allocated.extend(_allocate_counter(counters_dir, name, prefix, take, repo_max))
+
+    print(" ".join(allocated))
+    return 0
+
+
+def cmd_take_num(argv):
+    if len(argv) < 5:
+        print("使い方：relay-ops take-num <DIR> <name> <prefix> <count> <repo_max> [lane_num]", file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    name = argv[1]
+    prefix = argv[2]
+    count_s = argv[3]
+    repo_max_s = argv[4]
+    lane_num = argv[5] if len(argv) >= 6 else ""
+
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        print(f"不正なカウンタ名：{name}", file=sys.stderr)
+        return 1
+    if not count_s.isdigit() or int(count_s) < 1:
+        print(f"個数は 1 以上の整数を指定して：{count_s}", file=sys.stderr)
+        return 2
+    take = int(count_s)
+    repo_max = int(repo_max_s) if repo_max_s.isdigit() else 0
+
+    allocated = _allocate_counter(d / "counters", name, prefix, take, repo_max)
+    if lane_num and lane_num.isdigit():
+        lane_dir = d / "lanes" / lane_num
+        if lane_dir.is_dir():
+            nn_path = lane_dir / "newnums"
+            existing = read_text(nn_path).strip().split()
+            atomic_write(nn_path, " ".join(existing + allocated) + "\n")
 
     print(" ".join(allocated))
     return 0
@@ -1293,6 +1330,7 @@ def main(argv):
     handlers = {
         "select-item": cmd_select_item,
         "allocate-nums": cmd_allocate_nums,
+        "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
         "write-state": cmd_write_state,
         "migrate-handover": cmd_migrate_handover,

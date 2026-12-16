@@ -8,6 +8,7 @@
 #   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
 #   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top|--after Qnn [--exclusive <名|Qnn>] [--barrier] "<行>"）
+#   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
 #     窓口が書くもの：<案件>/inbox/*.md（区切りの会話への答え・指示）・until（HH:MM）・models（「Q12 opus」）・stop・desk/resume
@@ -176,6 +177,23 @@ refresh_dashboard() {
   return 0
 }
 
+counter_repo_max() {
+  local cname=$1 max_cmd repo_max=0
+  max_cmd=${(P)${:-COUNTER_${cname}_MAX}:-}
+  if [ -n "$max_cmd" ]; then
+    repo_max=$( ( cd "$REPO" && eval "$max_cmd" ) 2>/dev/null | tr -cd '0-9' )
+    [ -n "$repo_max" ] || repo_max=0
+  fi
+  echo "$repo_max"
+}
+
+take_num_locked() {
+  local cname=$1 cnt=$2 lane=$3 prefix repo_max
+  prefix=${(P)${:-COUNTER_${cname}_PREFIX}:-#}
+  repo_max=$(counter_repo_max "$cname")
+  "$OPS" take-num "$DIR" "$cname" "$prefix" "$cnt" "$repo_max" "$lane"
+}
+
 case "${1:-}" in
   watch)
     # レーンごとに、いちばん新しいログ（起こし直しのログも）を追い、頭に [N] を付けて混ぜる。N を渡せばそのレーンだけ
@@ -255,6 +273,36 @@ case "${1:-}" in
       refresh_dashboard
     fi
     exit "$rc" ;;
+  take-num)
+    shift
+    tn_lane="${RELAY_LANE:-}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lane)
+          [ $# -ge 2 ] || { echo "--lane にはレーン番号を指定して" >&2; exit 2; }
+          tn_lane=$2; shift 2 ;;
+        --lane=*)
+          tn_lane=${1#--lane=}; shift ;;
+        *) break ;;
+      esac
+    done
+    [ $# -ge 1 ] && [ $# -le 2 ] || { echo "使い方：agent-relay $NAME take-num [--lane N] <名前> [個数]" >&2; exit 2; }
+    tn_name=$1
+    tn_cnt=${2:-1}
+    tn_found=0
+    for tn_c in ${=COUNTERS}; do
+      [ "$tn_c" = "$tn_name" ] && tn_found=1
+    done
+    if [ "$tn_found" -ne 1 ]; then
+      echo "COUNTERS にない名前：$tn_name（使える名前：${COUNTERS:-なし}）" >&2
+      exit 1
+    fi
+    if [[ "$tn_cnt" != <-> ]] || [ "$tn_cnt" -lt 1 ]; then
+      echo "個数は 1 以上の整数を指定して：$tn_cnt" >&2
+      exit 2
+    fi
+    with_lock "$DIR/lock" take_num_locked "$tn_name" "$tn_cnt" "$tn_lane"
+    exit $? ;;
   lock)
     shift
     [ "${1:-}" = "--" ] && shift
@@ -572,16 +620,11 @@ restore_hint() {
 }
 
 allocate_for_lane() {
-  local specs=() cname max_cmd take prefix repo_max
+  local specs=() cname take prefix repo_max
   for cname in ${=COUNTERS}; do
-    max_cmd=${(P)${:-COUNTER_${cname}_MAX}:-}
     take=${(P)${:-COUNTER_${cname}_TAKE}:-3}
     prefix=${(P)${:-COUNTER_${cname}_PREFIX}:-#}
-    repo_max=0
-    if [ -n "$max_cmd" ]; then
-      repo_max=$( ( cd "$REPO" && eval "$max_cmd" ) 2>/dev/null | tr -cd '0-9' )
-      [ -n "$repo_max" ] || repo_max=0
-    fi
+    repo_max=$(counter_repo_max "$cname")
     specs+=("${cname}:${prefix}:${take}:${repo_max}")
   done
   "$OPS" allocate-nums "$DIR" "${Q_TAKE:-3}" "${specs[@]}"
@@ -1062,13 +1105,15 @@ run_lane_worker() {
   PROMPT=$(cat "${PROMPT_PARTS[@]}" | sed -e "s|{DIR}|$DIR|g" -e "s|{LANE}|$lane_dir|g")
   local excl_desc="なし（[排他:Qnn] か [排他:All] を使う）"
   [ -n "${EXCLUSIVE_GROUPS:-}" ] && excl_desc="$EXCLUSIVE_GROUPS"
+  local counter_hint="カウンタ番号が足りなければ \`agent-relay ${NAME} take-num <名前> [個数]\` で追加をもらい、自分で続きの番号を使わない"
+  [ -n "${COUNTERS:-}" ] && counter_hint="${COUNTERS} の番号が足りなければ \`agent-relay ${NAME} take-num <名前> [個数]\` で追加をもらい、自分で続きの番号を使わない"
   PROMPT="$PROMPT
 
 ## 今回の区切り
 - 項目：$line
 - レーンのフォルダ：$lane_dir（RELAY_NAME=$NAME、RELAY_LANE=$n）
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
-- 新しく足す項目に使う番号：${newnums:-なし}（足りなければ Q?1・Q?2 の形で書く）
+- 新しく足す項目に使う番号：${newnums:-なし}（Q の番号が足りなければ Q?1・Q?2 の形で書く。${counter_hint}）
 - 使える排他の名前（[排他:名前]）：$excl_desc"
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
