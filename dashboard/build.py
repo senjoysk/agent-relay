@@ -120,13 +120,13 @@ def bars(items, w=560):
 
 
 def fold(parts, n, unit):
-    """先頭の n 個だけ出し、残りは隠して「残りを出す」の押しボタンで全部出す。"""
+    """先頭の n 個だけ出し、残りは隠して押しボタンで全部出す。もう一度押すとまた隠す。"""
     rest = len(parts) - n
     if rest <= 0:
         return ''.join(parts)
-    hide = [re.sub(r'^<(\w+)', r'<\1 hidden', x, count=1) for x in parts[n:]]
+    hide = [re.sub(r'^<(\w+)', r'<\1 hidden data-fold', x, count=1) for x in parts[n:]]
     return (''.join(parts[:n]) + ''.join(hide)
-            + f'<!--fold--><button class="more" onclick="unfold(this)">前の{rest}{unit}も出す</button>')
+            + f'<!--fold--><button class="more" data-label="前の{rest}{unit}も出す" onclick="unfold(this)">前の{rest}{unit}も出す</button>')
 
 
 def hm(m):
@@ -228,8 +228,14 @@ function loadNow(){{
   s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>s.remove(); document.body.appendChild(s);
 }}
 loadNow(); setInterval(loadNow,30000);
-// 隠した前の行を全部出す
-function unfold(b){{b.closest('.fold').querySelectorAll('[hidden]').forEach(x=>x.hidden=false); b.remove()}}
+// 隠した前の行を出す・また隠す（押すたびに切り替える）
+function unfold(b){{
+  const rows=b.closest('.fold').querySelectorAll('[data-fold]'); const open=rows.length&&rows[0].hidden;
+  const y=b.getBoundingClientRect().top;
+  rows.forEach(x=>x.hidden=!open); b.textContent=open?'前の行を閉じる':b.dataset.label;
+  // 閉じると上の行が消えて押したボタンが画面の外へ行くので、ボタンを押す前の位置に戻す（Chrome は自分で合わせるので動かない）
+  if(!open) window.scrollBy(0,b.getBoundingClientRect().top-y);
+}}
 // queue の番号を押すと全文をモーダルで出す
 document.addEventListener('click',ev=>{{
   const a=ev.target.closest('.qid'); if(!a) return; ev.preventDefault();
