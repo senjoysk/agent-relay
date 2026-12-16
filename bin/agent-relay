@@ -949,6 +949,10 @@ run_lane_worker() {
 
   if [ "$mode" = "fresh" ]; then
     reset_lane_worktree "$n"
+    # 前の項目の一時ファイル（コミットのメッセージなど）を残さない。12/16 Q602 で、msg.txt を書く文が hook に
+    # コマンドごと止められて流れず、残っていた Q599 の msg.txt でコミットした
+    [ -d "/tmp/lane${n}-work" ] && { /usr/bin/trash "/tmp/lane${n}-work" 2>/dev/null || mv "/tmp/lane${n}-work" "/tmp/lane${n}-work.old.$$"; }
+    mkdir -p "/tmp/lane${n}-work"
   else
     abort_rebase_if_any "$wt"
     save_state_meta "$lane_dir"
