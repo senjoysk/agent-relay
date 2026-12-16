@@ -87,5 +87,6 @@ def estimate(relay_dir, claude_dirs):
 
 if __name__ == '__main__':
     import sys
-    r = estimate(os.path.expanduser(f'~/.agent-relay/{sys.argv[1]}'), sys.argv[2:])
+    home_dir = os.environ.get('AGENT_RELAY_HOME', os.path.expanduser('~/.agent-relay'))
+    r = estimate(f'{home_dir}/{sys.argv[1]}', sys.argv[2:])
     print(json.dumps(r, ensure_ascii=False, indent=1))

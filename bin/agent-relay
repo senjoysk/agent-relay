@@ -565,6 +565,30 @@ reset_lane_worktree() {
   link_lane_files "$wt"
 }
 
+# 項目開始時にレーン専用の一時フォルダ（$lane_dir/work）を空にする。
+# /usr/bin/trash が失敗した場合は毎回一意な退避名へ移し、それでも空にできなければ 1 を返す。
+reset_work_tmp() {
+  local work_tmp=$1 need_clear=0 backup
+  if [ -L "$work_tmp" ]; then
+    need_clear=1
+  elif [ -d "$work_tmp" ]; then
+    local tmp_entries=( "$work_tmp"/*(DN) )
+    (( ${#tmp_entries} )) && need_clear=1
+  elif [ -e "$work_tmp" ]; then
+    need_clear=1
+  fi
+  if [ "$need_clear" -eq 1 ]; then
+    if ! /usr/bin/trash "$work_tmp" 2>/dev/null; then
+      backup="${work_tmp}.old.$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"
+      while [ -e "$backup" ] || [ -L "$backup" ]; do
+        backup="${work_tmp}.old.$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"
+      done
+      mv "$work_tmp" "$backup" || return 1
+    fi
+  fi
+  mkdir -p "$work_tmp" && [ -d "$work_tmp" ] && [ ! -L "$work_tmp" ]
+}
+
 clear_lane() {
   local n=$1
   clear_lane_files "$DIR/lanes/$n"
@@ -593,7 +617,7 @@ other_lane_has_fix_priority() {
 #  10 = rebase 衝突（merge_fail_* を書いてロック解放済み）
 #  11 = VERIFY_CMD が2回落ちた（merge_fail_* を書いてロック解放済み）
 merge_lane_once() {
-  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1"
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1" work_tmp="$DIR/lanes/$1/work"
   local fd M cur_br wait_reason notified=0 waited yield_cnt=0 rebase_out changed vrc
   echo merging > "$lane_dir/phase"
   while true; do
@@ -637,12 +661,13 @@ merge_lane_once() {
       fi
       # rebase した、または VERIFY 待ち（need_verify / fix_priority）のときは VERIFY_CMD をロックの中で流す（落ちたら1回だけ流し直す）
       if [ "$need_verify" -eq 1 ] && [ -n "$VERIFY_CMD" ]; then
+        mkdir -p "$work_tmp"
         changed=$(git -C "$wt" diff --name-only "${M}..HEAD" 2>/dev/null)
-        ( cd "$wt" && export RELAY_LANE="$n" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
+        ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
         vrc=$?
         if [ "$vrc" -ne 0 ]; then
           echo "[レーン$n] VERIFY_CMD が落ちたため1回だけ流し直す" >&2
-          ( cd "$wt" && export RELAY_LANE="$n" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
+          ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$lane_dir/verify.out" 2>&1
           vrc=$?
         fi
         if [ "$vrc" -ne 0 ]; then
@@ -693,7 +718,7 @@ merge_lane_once() {
 #   4 = 起こし直しが途中で落ちた（state 未記入。phase=fixing のまま backoff へ）
 # 引数：n [temp_stash_var_name]
 merge_and_fix_lane() {
-  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1"
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" work_tmp="$DIR/lanes/$1/work"
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   local model=$(cat "$lane_dir/model" 2>/dev/null)
   [ -n "$model" ] || model="$MODEL"
@@ -776,8 +801,9 @@ git rebase main で載せ直し、衝突を解き、テストを流し直す。�
 連番の #番号が重なったら、あとから足した側（あなたの側）の番号を振り直し、参照も直す。
 終わったら、レーンのフォルダ（${lane_dir}）の state の1行目を CONTINUE にして終わる（直せなければ STOP: ${item} <理由> にする）。"
 
+        mkdir -p "$work_tmp"
         echo "[レーン$n] $item 起こし直し（$fail_reason・${total_fixes}回目・--resume $sid）→ $fix_log"
-        ( cd "$wt" && RELAY_LANE="$n" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
+        ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
         watchdog "$CPID" "$fix_log" &
@@ -932,7 +958,7 @@ commit_and_merge_phase() {
 # 子プロセス本体（サブシェルでバックグラウンド実行）
 run_lane_worker() {
   local n=$1 mode=$2
-  local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n"
+  local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n" work_tmp="$DIR/lanes/$n/work"
   local CPID="" WPID="" TEMP_STASH=""
   trap - EXIT
   trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; exit 143' INT TERM
@@ -942,6 +968,7 @@ run_lane_worker() {
   local newnums=$(cat "$lane_dir/newnums" 2>/dev/null)
 
   if [ "$mode" = "merge_only" ]; then
+    mkdir -p "$work_tmp"
     abort_rebase_if_any "$wt"
     commit_and_merge_phase "$n" "$item"
     exit 0
@@ -949,11 +976,14 @@ run_lane_worker() {
 
   if [ "$mode" = "fresh" ]; then
     reset_lane_worktree "$n"
-    # 前の項目の一時ファイル（コミットのメッセージなど）を残さない。12/16 Q602 で、msg.txt を書く文が hook に
-    # コマンドごと止められて流れず、残っていた Q599 の msg.txt でコミットした
-    [ -d "/tmp/lane${n}-work" ] && { /usr/bin/trash "/tmp/lane${n}-work" 2>/dev/null || mv "/tmp/lane${n}-work" "/tmp/lane${n}-work.old.$$"; }
-    mkdir -p "/tmp/lane${n}-work"
+    # 前の項目の一時ファイル（コミットのメッセージなど）を残さない（案件・レーンごとに分離して並行稼働と干渉させない）
+    if ! reset_work_tmp "$work_tmp"; then
+      write_hold "$n" "$item" "一時フォルダ（$work_tmp）を空にできなかった"
+      echo finished > "$lane_dir/phase"
+      exit 0
+    fi
   else
+    mkdir -p "$work_tmp"
     abort_rebase_if_any "$wt"
     save_state_meta "$lane_dir"
     rm -f "$lane_dir/state" "$lane_dir/extra" "$lane_dir/review_warn" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind" \
@@ -984,7 +1014,8 @@ run_lane_worker() {
 
 ## 今回の区切り
 - 項目：$line
-- レーンのフォルダ：$lane_dir（RELAY_LANE=$n）
+- レーンのフォルダ：$lane_dir（RELAY_NAME=$NAME、RELAY_LANE=$n）
+- 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
 - 新しく足す項目に使う番号：${newnums:-なし}（足りなければ Q?1・Q?2 の形で書く）"
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
@@ -996,7 +1027,7 @@ run_lane_worker() {
   fi
 
   echo "[レーン$n] $item（$M）開始 $START → $LOG（途中は agent-relay $NAME watch）"
-  ( cd "$wt" && RELAY_LANE="$n" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
+  ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
       --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
   watchdog "$CPID" "$LOG" &
