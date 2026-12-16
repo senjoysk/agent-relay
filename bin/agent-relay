@@ -44,8 +44,11 @@ HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
 SCRIPT_DIR=${0:A:h}
 OPS="$SCRIPT_DIR/relay-ops"
 
-notify() {
+notify_osascript() {
   osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))' -e 'end run' -- "$1" "$2" 2>/dev/null
+}
+notify() {
+  notify_osascript "$1" "$2"
   print -r -- "$2"
 }
 
@@ -227,9 +230,24 @@ case "${1:-}" in
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"; exit 0 ;;
   queue-edit)
     shift
+    if [ "${1:-}" = "insert" ]; then
+      qe_out=$(with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "$@")
+      rc=$?
+      [ -n "$qe_out" ] && print -r -- "$qe_out"
+      if [ "$rc" -eq 0 ]; then
+        while IFS= read -r qe_line; do
+          case "$qe_line" in
+            *"に [仕切り] がある。今は [排他:All] と書く"*)
+              notify_osascript "$NAME" "$qe_line" ;;
+          esac
+        done <<< "$qe_out"
+        refresh_dashboard
+      fi
+      exit "$rc"
+    fi
     with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "$@"
     rc=$?
-    if [ "$rc" -eq 0 ] && { [ "${1:-}" = "end" ] || [ "${1:-}" = "insert" ]; }; then
+    if [ "$rc" -eq 0 ] && [ "${1:-}" = "end" ]; then
       refresh_dashboard
     fi
     exit "$rc" ;;

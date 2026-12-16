@@ -277,7 +277,7 @@ class QueueEditInsertTest(unittest.TestCase):
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
             secs2 = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
-            self.assertEqual(secs2["次にやる"][2], "- Q11 [仕切り] 仕切り項目")
+            self.assertEqual(secs2["次にやる"][2], "- Q11 [排他:All] 仕切り項目")
 
             # 行に直接 [排他:...] を書く形も --exclusive と同じく通り、済んだものの Q 番号も許可
             res3 = subprocess.run(
@@ -395,6 +395,79 @@ class QueueEditInsertTest(unittest.TestCase):
             secs = parse_sections(text)
             self.assertEqual(secs["次にやる"][0], "- Q05 空き番号へ")
             self.assertIn("次の番号：Q06", text)
+
+    def test_insert_barrier_and_exclusive_all_write_identical_line_without_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q10\n\n## 次にやる\n- Q01 既存\n\n## 済んだもの\n",
+            )
+            r1 = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "--barrier", "- Q? 同じ作業"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "--exclusive", "All", "- Q? 同じ作業"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            # 番号以外の部分が完全に同じ [排他:All] の行になる
+            self.assertEqual(secs["次にやる"][0], "- Q11 [排他:All] 同じ作業")
+            self.assertEqual(secs["次にやる"][1], "- Q10 [排他:All] 同じ作業")
+            self.assertNotIn("今は [排他:All] と書く", r1.stdout)
+            self.assertNotIn("今は [排他:All] と書く", r2.stdout)
+
+    def test_insert_direct_legacy_barrier_notifies_once_and_approval_gets_exclusive_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            proj, env = self._setup(
+                base,
+                "次の番号：Q900\n\n## 次にやる\n- Q01 既存\n\n## 済んだもの\n",
+            )
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            osa_log = base / "osascript.log"
+            fake_osa = fake_bin / "osascript"
+            fake_osa.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"with open({str(osa_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            fake_osa.chmod(0o755)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q? [仕切り] 古い書き方で挿入"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            expected_msg = "Q900 に [仕切り] がある。今は [排他:All] と書く"
+            self.assertEqual(res.stdout.count(expected_msg), 1, res.stdout)
+            self.assertTrue(osa_log.is_file())
+            self.assertEqual(osa_log.read_text(encoding="utf-8").count(expected_msg), 1)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(secs["次にやる"][0], "- Q900 [仕切り] 古い書き方で挿入")
+
+            # [要承認] を挿入すると自動で [排他:All] が付く
+            res2 = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q? [Opus] [要承認] 承認付き作業"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            secs2 = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(secs2["次にやる"][0], "- Q901 [Opus] [要承認] [排他:All] 承認付き作業")
 
 
 if __name__ == "__main__":

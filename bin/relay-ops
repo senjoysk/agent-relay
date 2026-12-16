@@ -925,24 +925,24 @@ def validate_queue_item_line(raw_line):
 
     # 全角角括弧の印（［仕切り］・［排他:...］など）を止める
     if re.search(r"［\s*(?:仕切り?|Opus|opus|OPUS|要承認|最後|排他[^］]*)\s*］", line):
-        return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]・[排他:名前]・[排他:Qnn]）"
+        return None, "印は半角の角括弧で書く（例：[排他:All]・[排他:名前]・[排他:Qnn]・[Opus]・[要承認]・[最後]）"
 
     # 行頭（- Qnn の直後）に並ぶタグ列は定義済みの印だけ許す
     rest = line[m_head.end():].lstrip(" ")
     while rest.startswith("[") or rest.startswith("［"):
         if rest.startswith("［"):
-            return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]・[排他:名前]・[排他:Qnn]）"
+            return None, "印は半角の角括弧で書く（例：[排他:All]・[排他:名前]・[排他:Qnn]・[Opus]・[要承認]・[最後]）"
         close_idx = rest.find("]")
         tag = rest[:close_idx + 1]
         if tag not in ALLOWED_QUEUE_TAGS and not _EXCL_VALID_RE.match(tag):
-            return None, f"不正な印：{tag}（使えるのは [Opus] [仕切り] [要承認] [最後] [排他:名前] [排他:Qnn]）"
+            return None, f"不正な印：{tag}（使えるのは [Opus] [要承認] [最後] [排他:All] [排他:名前] [排他:Qnn]）"
         rest = rest[close_idx + 1:].lstrip(" ")
 
     # 行中の既知印・排他印の崩れ（小文字・略記・余分な空白・全角コロンなど）を止める
     for bm in re.finditer(r"\[[^\]]*\]", line):
         tok = bm.group(0)
         if re.fullmatch(r"\[\s*(?:仕切り?|opus|Opus|OPUS|要承認|最後)\s*\]", tok) and tok not in ALLOWED_QUEUE_TAGS:
-            return None, f"印の書き方が崩れている：{tok}（使えるのは [Opus] [仕切り] [要承認] [最後]）"
+            return None, f"印の書き方が崩れている：{tok}（使えるのは [Opus] [要承認] [最後] [排他:All]）"
     _, _, malformed_excl = parse_exclusive_tags(line)
     if malformed_excl:
         return None, f"排他の印の書き方が崩れている：{malformed_excl[0][0]}（[排他:名前] または [排他:Qnn] の形で書く）"
@@ -1110,7 +1110,7 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
 
     extra_tags = []
     if add_barrier:
-        extra_tags.append("[仕切り]")
+        extra_tags.append("[排他:All]")
     for ex in exclusives:
         tag = f"[排他:{ex}]"
         if not _EXCL_VALID_RE.match(tag):
@@ -1122,6 +1122,8 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
     if err:
         print(f"挿入できない行：{err}", file=sys.stderr)
         return 1
+    if "[要承認]" in line and "[排他:All]" not in line and "[仕切り]" not in line and "[排他:All]" not in extra_tags:
+        extra_tags.append("[排他:All]")
     if extra_tags:
         line = _inject_tags_into_line(line, extra_tags)
         line, err = validate_queue_item_line(line)
@@ -1197,8 +1199,13 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         raise
 
     rc = _queue_edit_end(q_path, edit_path, base_path, sha_path)
-    if rc == 0 and assigned_id:
-        print(assigned_id)
+    if rc == 0:
+        if assigned_id:
+            print(assigned_id)
+        if "[仕切り]" in line:
+            inserted_id = assigned_id or (m_explicit.group(1) if m_explicit else "")
+            if inserted_id:
+                print(f"{inserted_id} に [仕切り] がある。今は [排他:All] と書く")
     return rc
 
 
