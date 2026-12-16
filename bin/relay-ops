@@ -68,9 +68,8 @@ def parse_todo_section(text):
     return start, end, items
 
 
-def stopped_ids(text):
-    """queue.md の「## 止めたもの」の節にある項目の番号の集まり。"""
-    m = re.search(r"^## 止めたもの[^\n]*\n", text, re.M)
+def _section_ids(text, heading_regex):
+    m = re.search(heading_regex, text, re.M)
     if not m:
         return set()
     body = text[m.end():]
@@ -84,6 +83,90 @@ def stopped_ids(text):
             if tok:
                 ids.add(tok[0].rstrip("：:"))
     return ids
+
+
+def stopped_ids(text):
+    """queue.md の「## 止めたもの」の節にある項目の番号の集まり。"""
+    return _section_ids(text, r"^## 止めたもの[^\n]*\n")
+
+
+def done_ids(text):
+    """queue.md の「## 済んだもの」の節にある項目の番号の集まり。"""
+    return _section_ids(text, r"^## 済んだもの[^\n]*\n")
+
+
+def load_exclusive_groups(d):
+    """<DIR>/config から EXCLUSIVE_GROUPS（空白区切り）を読む。未設定・ファイルなしは空リスト。"""
+    cfg = pathlib.Path(d) / "config"
+    if not cfg.is_file():
+        return []
+    try:
+        res = subprocess.run(
+            ["zsh", "-fc", 'EXCLUSIVE_GROUPS=""; source "$1" >/dev/null 2>&1 && print -rn -- "$EXCLUSIVE_GROUPS"', "_", str(cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0:
+            return [tok for tok in res.stdout.split() if tok]
+    except OSError:
+        pass
+    # フォールバック：単純な行代入
+    text = read_text(cfg)
+    m = re.search(r'^\s*EXCLUSIVE_GROUPS=(?:"([^"]*)"|\'([^\']*)\'|([^\s#]*))', text, re.M)
+    if not m:
+        return []
+    val = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else (m.group(3) or ""))
+    return [tok for tok in val.split() if tok]
+
+
+_EXCL_CAND_RE = re.compile(r"(?:\[排他[^\]]*\]|［排他[^］]*］)")
+_EXCL_VALID_RE = re.compile(r"^\[排他:([^\s:：\[\]］]+)\]$")
+
+
+def parse_exclusive_tags(line):
+    """行に含まれる排他の印を解析し (groups, items, malformed) を返す。
+    groups: [(group_name, raw_tag), ...]
+    items: [(q_id, raw_tag), ...]
+    malformed: [(raw_tag, reason), ...]
+    """
+    groups = []
+    items = []
+    malformed = []
+    for m in _EXCL_CAND_RE.finditer(line):
+        raw = m.group(0)
+        vm = _EXCL_VALID_RE.match(raw)
+        if not vm:
+            malformed.append((raw, "書き方が崩れている"))
+            continue
+        val = vm.group(1)
+        if re.fullmatch(r"Q\d+", val):
+            items.append((val, raw))
+        else:
+            groups.append((val, raw))
+    return groups, items, malformed
+
+
+def validate_exclusive_tags(line, allowed_groups, known_ids):
+    """排他の印を allowed_groups / known_ids に照らして検証する。
+    (valid_groups, valid_items, invalids) を返す。
+    invalids: [(raw_tag, reason), ...]
+    """
+    groups, items, malformed = parse_exclusive_tags(line)
+    valid_groups = []
+    valid_items = []
+    invalids = list(malformed)
+    for g, raw in groups:
+        if g in allowed_groups:
+            valid_groups.append((g, raw))
+        else:
+            invalids.append((raw, "一覧にない名前"))
+    for q, raw in items:
+        if q in known_ids:
+            valid_items.append((q, raw))
+        else:
+            invalids.append((raw, "ない Q 番号"))
+    return valid_groups, valid_items, invalids
 
 
 def is_barrier_line(item_id, line):
@@ -119,6 +202,21 @@ def active_lanes(d):
     return out
 
 
+def _exclusive_block_reason(item_id, valid_groups, valid_items, r_items, running_groups, upper_groups, running_peer_blocks):
+    for g, raw in valid_groups:
+        if g in running_groups:
+            return raw, running_groups[g], "group"
+        if g in upper_groups:
+            return raw, upper_groups[g], "group"
+    for q, raw in valid_items:
+        if q in r_items:
+            return raw, q, "item_self"
+    if item_id in running_peer_blocks:
+        peer_item, raw = running_peer_blocks[item_id]
+        return raw, peer_item, "item_peer"
+    return None
+
+
 def cmd_select_item(argv):
     if len(argv) < 2:
         sys.exit(2)
@@ -151,14 +249,50 @@ def cmd_select_item(argv):
         return 0
 
     todo_ids = {item_id for item_id, _ in todo if item_id}
+    s_ids = stopped_ids(q_text)
+    d_ids = done_ids(q_text)
     # 「止めたもの」にある項目も済んでいない。依存に入っていたら配らない（12/16：Q601 が止めたものにあるのに Q643 などを配った）
-    pending_ids = todo_ids | r_items | stopped_ids(q_text)
+    pending_ids = todo_ids | r_items | s_ids
+    known_ids = todo_ids | r_items | s_ids | d_ids
+    allowed_groups = set(load_exclusive_groups(d))
 
+    # 稼働中レーン（work・取り込み待ち・起こし直しを含む）の排他情報を集める
+    # lanes/N/line と queue.md 側の両方を参照し、稼働中に書き足された排他も拾う
+    todo_map = {item_id: line for item_id, line in todo if item_id}
+    running_groups = {}
+    running_peer_blocks = {}
+    for _, r_item, r_line, _ in running:
+        src_lines = [r_line]
+        if r_item in todo_map and todo_map[r_item] != r_line:
+            src_lines.append(todo_map[r_item])
+        for sl in src_lines:
+            g_list, q_list, _ = parse_exclusive_tags(sl)
+            for g, _ in g_list:
+                running_groups.setdefault(g, r_item)
+            for q, raw in q_list:
+                running_peer_blocks.setdefault(q, (r_item, raw))
+
+    upper_groups = {}
+    invalid_exclusive = []
+    first_exclusive_wait = None
     barrier_hit = None
     barrier_idx = None
+
     for idx, (item_id, line) in enumerate(todo):
         if item_id in r_items:
+            g_list, _, _ = parse_exclusive_tags(line)
+            for g, _ in g_list:
+                upper_groups.setdefault(g, item_id)
             continue
+
+        valid_groups, valid_items, invalids = validate_exclusive_tags(line, allowed_groups, known_ids)
+        if invalids:
+            for raw_tag, reason in invalids:
+                invalid_exclusive.append({"item": item_id, "tag": raw_tag, "reason": reason})
+            for g, _ in valid_groups:
+                upper_groups.setdefault(g, item_id)
+            continue
+
         deps = deps_of(line)
         blocked_by_dep = any(dep in pending_ids for dep in deps)
 
@@ -168,37 +302,90 @@ def cmd_select_item(argv):
                 barrier_hit = item_id
                 barrier_idx = idx
                 break
-            print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": True}, ensure_ascii=False))
+            res = {"status": "pick", "item": item_id, "line": line, "is_barrier": True}
+            if invalid_exclusive:
+                res["invalid_exclusive"] = invalid_exclusive
+            print(json.dumps(res, ensure_ascii=False))
             return 0
 
         if "[最後]" in line:
             if len(todo) == 1 and not r_items and not blocked_by_dep:
-                print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": False}, ensure_ascii=False))
+                res = {"status": "pick", "item": item_id, "line": line, "is_barrier": False}
+                if invalid_exclusive:
+                    res["invalid_exclusive"] = invalid_exclusive
+                print(json.dumps(res, ensure_ascii=False))
                 return 0
+            for g, _ in valid_groups:
+                upper_groups.setdefault(g, item_id)
             continue
+
+        excl_block = _exclusive_block_reason(
+            item_id, valid_groups, valid_items, r_items, running_groups, upper_groups, running_peer_blocks
+        )
+        for g, _ in valid_groups:
+            upper_groups.setdefault(g, item_id)
 
         if blocked_by_dep:
             continue
 
-        print(json.dumps({"status": "pick", "item": item_id, "line": line, "is_barrier": False}, ensure_ascii=False))
+        if excl_block is not None:
+            if first_exclusive_wait is None:
+                blk_tag, blk_item, blk_kind = excl_block
+                first_exclusive_wait = {
+                    "item": item_id,
+                    "tag": blk_tag,
+                    "blocker": blk_item,
+                    "kind": blk_kind,
+                }
+            continue
+
+        res = {"status": "pick", "item": item_id, "line": line, "is_barrier": False}
+        if invalid_exclusive:
+            res["invalid_exclusive"] = invalid_exclusive
+        print(json.dumps(res, ensure_ascii=False))
         return 0
 
     if r_items:
         res = {"status": "wait", "reason": "waiting_for_running"}
         if barrier_hit is not None:
             blocked_runnable = 0
+            sub_upper_groups = dict(upper_groups)
             for sub_id, sub_line in todo[barrier_idx + 1:]:
-                if sub_id in r_items or is_barrier_line(sub_id, sub_line) or "[最後]" in sub_line:
+                if sub_id in r_items:
+                    g_list, _, _ = parse_exclusive_tags(sub_line)
+                    for g, _ in g_list:
+                        sub_upper_groups.setdefault(g, sub_id)
                     continue
+                if is_barrier_line(sub_id, sub_line) or "[最後]" in sub_line:
+                    continue
+                vg, vi, inv = validate_exclusive_tags(sub_line, allowed_groups, known_ids)
+                if inv:
+                    for g, _ in vg:
+                        sub_upper_groups.setdefault(g, sub_id)
+                    continue
+                eb = _exclusive_block_reason(
+                    sub_id, vg, vi, r_items, running_groups, sub_upper_groups, running_peer_blocks
+                )
+                for g, _ in vg:
+                    sub_upper_groups.setdefault(g, sub_id)
                 if any(dep in pending_ids for dep in deps_of(sub_line)):
+                    continue
+                if eb is not None:
                     continue
                 blocked_runnable += 1
             if blocked_runnable > 0:
                 res["barrier_item"] = barrier_hit
                 res["blocked_runnable"] = blocked_runnable
+        if "barrier_item" not in res and first_exclusive_wait is not None:
+            res["exclusive_wait"] = first_exclusive_wait
+        if invalid_exclusive:
+            res["invalid_exclusive"] = invalid_exclusive
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(json.dumps({"status": "blocked", "reason": "no_runnable_item"}, ensure_ascii=False))
+        res = {"status": "blocked", "reason": "no_runnable_item"}
+        if invalid_exclusive:
+            res["invalid_exclusive"] = invalid_exclusive
+        print(json.dumps(res, ensure_ascii=False))
     return 0
 
 
