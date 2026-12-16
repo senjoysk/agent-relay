@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""queue-edit insert（--top / --after / Q? 採番 / バリデーション / 並行採番）のテスト。
+
+python3 tests/test_queue_edit_insert.py で流す。
+"""
+import concurrent.futures
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RELAY = ROOT / "bin" / "agent-relay"
+RELAY_OPS = ROOT / "bin" / "relay-ops"
+
+
+def run_git(repo, *args):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def init_repo(path):
+    path.mkdir(parents=True)
+    run_git(path, "init", "-b", "main")
+    run_git(path, "config", "user.name", "Test User")
+    run_git(path, "config", "user.email", "test@example.com")
+    (path / "README.md").write_text("init\n", encoding="utf-8")
+    run_git(path, "add", "README.md")
+    run_git(path, "commit", "-m", "init")
+
+
+def parse_sections(text):
+    sections = {}
+    cur = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            cur = line[3:].strip()
+            sections.setdefault(cur, [])
+        elif cur is not None and line.startswith("- "):
+            sections[cur].append(line)
+    return sections
+
+
+class QueueEditInsertTest(unittest.TestCase):
+    def _setup(self, base, queue_text):
+        home = base / "relay-home"
+        repo = base / "repo"
+        init_repo(repo)
+        proj = home / "proj"
+        proj.mkdir(parents=True)
+        (proj / "config").write_text(f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\n', encoding="utf-8")
+        (proj / "queue.md").write_text(queue_text, encoding="utf-8")
+        env = dict(
+            os.environ,
+            AGENT_RELAY_HOME=str(home),
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+        return proj, env
+
+    def test_insert_top_adds_right_below_todo_heading(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q10\n\n## 次にやる\n- Q01 最初\n- Q02 二番目\n\n## 済んだもの\n- Q00 済み\n",
+            )
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q10 [仕切り] 先頭に足す"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(
+                secs["次にやる"],
+                ["- Q10 [仕切り] 先頭に足す", "- Q01 最初", "- Q02 二番目"],
+            )
+            self.assertEqual(secs["済んだもの"], ["- Q00 済み"])
+            self.assertFalse((proj / "queue.md.edit").exists())
+
+    def test_insert_after_adds_below_target_in_todo(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q10\n\n## 次にやる\n- Q01 最初\n- Q02 二番目\n\n## 済んだもの\n- Q00 済み\n",
+            )
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--after", "Q01", "- Q10 [Opus] Q01の次"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(
+                secs["次にやる"],
+                ["- Q01 最初", "- Q10 [Opus] Q01の次", "- Q02 二番目"],
+            )
+            self.assertEqual(secs["済んだもの"], ["- Q00 済み"])
+
+    def test_insert_after_done_item_fails_and_writes_nothing(self):
+        """Q827 がすでに「済んだもの」に移っている場合、--after Q827 は失敗して何も書かない。"""
+        with tempfile.TemporaryDirectory() as td:
+            original = (
+                "次の番号：Q839\n\n"
+                "## 次にやる\n"
+                "- Q699 次の項目\n\n"
+                "## 済んだもの\n"
+                "- Q827 もう済んだ項目（712b7cdc）\n"
+            )
+            proj, env = self._setup(pathlib.Path(td), original)
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--after", "Q827", "- Q838 [仕切り] 新しい項目"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), original)
+            self.assertFalse((proj / "queue.md.edit").exists())
+            self.assertFalse((proj / "queue.md.base").exists())
+            self.assertFalse((proj / "queue.md.base.sha").exists())
+
+    def test_insert_after_does_not_match_prefix_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = (
+                "次の番号：Q90\n\n"
+                "## 次にやる\n"
+                "- Q827 長い番号\n\n"
+                "## 済んだもの\n"
+            )
+            proj, env = self._setup(pathlib.Path(td), original)
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--after", "Q82", "- Q90 新しい"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), original)
+
+    def test_insert_rejects_invalid_lines_and_broken_tags(self):
+        bad_lines = [
+            "Q10 ハイフンなし",
+            "- 10 Qなし",
+            "- Q10abc 番号の区切りなし",
+            "- Q10 [仕切り 閉じ忘れ",
+            "- Q10 仕切り] 開き忘れ",
+            "- Q10 ［仕切り］ 全角括弧",
+            "- Q10 [仕切] 略記",
+            "- Q10 [ 仕切り ] 余分な空白",
+            "- Q10 [opus] 小文字タグ",
+            "- Q10 [未知タグ] 定義外の先頭タグ",
+            "- Q10 複数行\n- Q11 二行目",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            original = "次の番号：Q10\n\n## 次にやる\n- Q01 最初\n\n## 済んだもの\n"
+            proj, env = self._setup(pathlib.Path(td), original)
+            for bad in bad_lines:
+                with self.subTest(bad=bad):
+                    res = subprocess.run(
+                        [str(RELAY), "proj", "queue-edit", "insert", "--top", bad],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"should reject: {bad!r}")
+                    self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), original)
+                    self.assertFalse((proj / "queue.md.edit").exists())
+
+    def test_insert_fails_when_already_editing(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = "次の番号：Q10\n\n## 次にやる\n- Q01 最初\n\n## 済んだもの\n"
+            proj, env = self._setup(pathlib.Path(td), original)
+            subprocess.run([str(RELAY), "proj", "queue-edit", "begin"], env=env, check=True, capture_output=True)
+            res = subprocess.run(
+                [str(RELAY), "proj", "queue-edit", "insert", "--top", "- Q10 新しい"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue((proj / "queue.md.edit").exists())
+            self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), original)
+
+    def test_insert_q_placeholder_allocates_number_and_is_safe_with_concurrent_allocate(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = "次の番号：Q100\n\n## 次にやる\n- Q01 最初\n\n## 済んだもの\n"
+            proj, env = self._setup(pathlib.Path(td), original)
+
+            def do_insert(idx):
+                r = subprocess.run(
+                    [str(RELAY), "proj", "queue-edit", "insert", "--top", f"- Q? [仕切り] 並行追加 {idx}"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                return ("insert", r.returncode, r.stdout, r.stderr)
+
+            def do_allocate():
+                r = subprocess.run(
+                    [str(RELAY), "proj", "lock", "--", "python3", str(RELAY_OPS), "allocate-nums", str(proj), "3"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                return ("alloc", r.returncode, r.stdout.strip(), r.stderr)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                futs = [ex.submit(do_insert, i) for i in range(4)] + [ex.submit(do_allocate) for _ in range(3)]
+                results = [f.result() for f in futs]
+
+            alloc_nums = []
+            for kind, rc, out, err in results:
+                self.assertEqual(rc, 0, f"{kind} failed: {out} {err}")
+                if kind == "alloc":
+                    alloc_nums.extend(out.split())
+
+            text = (proj / "queue.md").read_text(encoding="utf-8")
+            secs = parse_sections(text)
+            inserted_nums = [re.match(r"^- (Q\d+)\b", l).group(1) for l in secs["次にやる"] if "並行追加" in l]
+            self.assertEqual(len(inserted_nums), 4)
+            self.assertEqual(len(alloc_nums), 9)
+            all_nums = inserted_nums + alloc_nums
+            self.assertEqual(len(all_nums), len(set(all_nums)), f"duplicate Q numbers: {all_nums}")
+            self.assertEqual(set(all_nums), {f"Q{n}" for n in range(100, 113)})
+            self.assertIn("次の番号：Q113", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,7 @@
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
   relay-ops write-state       <DIR> <summary_line>
   relay-ops migrate-handover  <DIR>
-  relay-ops queue-edit        <DIR> <begin|end>
+  relay-ops queue-edit        <DIR> <begin|end|insert --top <line>|insert --after <Qnn> <line>>
   relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
 """
 import hashlib
@@ -678,6 +678,191 @@ def cmd_code_patch_changed(argv):
         return 1
 
 
+ALLOWED_QUEUE_TAGS = {"[Opus]", "[仕切り]", "[要承認]", "[最後]"}
+
+
+def validate_queue_item_line(raw_line):
+    """queue.md の「次にやる」に足す1行を検証し、正規化した行（末尾改行なし）か (None, 理由) を返す。"""
+    if raw_line is None:
+        return None, "行が指定されていない"
+    line = raw_line[:-1] if raw_line.endswith("\n") else raw_line
+    if "\n" in line or "\r" in line:
+        return None, "複数行は入れられない（1行＝1項目）"
+    if not line.strip():
+        return None, "空の行は入れられない"
+    m_head = re.match(r"^- (Q(?:\d+|\?))(?:\s|[：:]|$)", line)
+    if not m_head:
+        return None, "行は「- Qnn ...」または「- Q? ...」で始める必要がある"
+
+    # 半角角括弧の対応チェック（閉じ忘れ・開き忘れ・ネストを止める）
+    depth = 0
+    for ch in line:
+        if ch == "[":
+            depth += 1
+            if depth > 1:
+                return None, "角括弧 [ ] が入れ子になっている"
+        elif ch == "]":
+            depth -= 1
+            if depth < 0:
+                return None, "閉じ角括弧 ] の対応が崩れている"
+    if depth != 0:
+        return None, "角括弧 [ の閉じ忘れがある"
+
+    # 全角角括弧の印（［仕切り］など）を止める
+    if re.search(r"［\s*(?:仕切り?|Opus|opus|OPUS|要承認|最後)\s*］", line):
+        return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]）"
+
+    # 行頭（- Qnn の直後）に並ぶタグ列は定義済みの印だけ許す
+    rest = line[m_head.end():].lstrip(" ")
+    while rest.startswith("[") or rest.startswith("［"):
+        if rest.startswith("［"):
+            return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]）"
+        close_idx = rest.find("]")
+        tag = rest[:close_idx + 1]
+        if tag not in ALLOWED_QUEUE_TAGS:
+            return None, f"不正な印：{tag}（使えるのは [Opus] [仕切り] [要承認] [最後]）"
+        rest = rest[close_idx + 1:].lstrip(" ")
+
+    # 行中の既知印の崩れ（小文字・略記・余分な空白）を止める
+    for bm in re.finditer(r"\[[^\]]*\]", line):
+        tok = bm.group(0)
+        if re.fullmatch(r"\[\s*(?:仕切り?|opus|Opus|OPUS|要承認|最後)\s*\]", tok) and tok not in ALLOWED_QUEUE_TAGS:
+            return None, f"印の書き方が崩れている：{tok}（使えるのは [Opus] [仕切り] [要承認] [最後]）"
+
+    return line, None
+
+
+def _cleanup_queue_edit_files(edit_path, base_path, sha_path):
+    for p in (edit_path, base_path, sha_path):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def _queue_edit_begin(q_path, edit_path, base_path, sha_path, quiet=False):
+    if not q_path.is_file():
+        print(f"queue.md がない：{q_path}", file=sys.stderr)
+        return 1
+    if edit_path.exists():
+        print(f"すでに編集中（{edit_path} がある）。終わるなら queue-edit end、やり直すなら trash してから begin", file=sys.stderr)
+        return 1
+    text = read_text(q_path)
+    atomic_write(base_path, text)
+    atomic_write(edit_path, text)
+    atomic_write(sha_path, sha256_text(text) + "\n")
+    if not quiet:
+        print(str(edit_path))
+    return 0
+
+
+def _queue_edit_end(q_path, edit_path, base_path, sha_path):
+    if not edit_path.is_file() or not base_path.is_file():
+        print("queue-edit begin を先に行う必要がある", file=sys.stderr)
+        return 1
+    cur_text = read_text(q_path)
+    base_sha = read_text(sha_path).strip()
+    cur_sha = sha256_text(cur_text)
+    if cur_sha == base_sha:
+        edit_text = read_text(edit_path)
+        atomic_write(q_path, edit_text)
+        _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+        print("queue.md を更新した")
+        return 0
+
+    res = subprocess.run(
+        ["git", "merge-file", "-p",
+         "-L", "今のqueue.md", "-L", "begin時", "-L", "queue.md.edit",
+         str(q_path), str(base_path), str(edit_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if res.returncode == 0:
+        atomic_write(q_path, res.stdout)
+        _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+        print("begin からの変更とマージして queue.md を更新した")
+        return 0
+
+    print("begin のあとに queue.md が変わり、差分が衝突したため反映しなかった（queue.md.edit は残した）", file=sys.stderr)
+    diff_res = subprocess.run(
+        ["diff", "-u", str(base_path), str(q_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if diff_res.stdout:
+        print("--- begin から今の queue.md への変化 ---", file=sys.stderr)
+        print(diff_res.stdout, file=sys.stderr)
+    if res.stdout:
+        print("--- 衝突したマージ結果 ---", file=sys.stderr)
+        print(res.stdout, file=sys.stderr)
+    return 1
+
+
+def _queue_edit_insert(q_path, edit_path, base_path, sha_path, args):
+    if len(args) >= 2 and args[0] == "--top" and len(args) == 2:
+        mode = "top"
+        target_id = None
+        raw_line = args[1]
+    elif len(args) >= 3 and args[0] == "--after" and len(args) == 3:
+        mode = "after"
+        target_id = args[1].strip()
+        raw_line = args[2]
+        if not re.fullmatch(r"Q\d+", target_id):
+            print(f"--after の項目番号が不正：{target_id}", file=sys.stderr)
+            return 2
+    else:
+        print("使い方：queue-edit insert --top \"<行>\" または --after Qnn \"<行>\"", file=sys.stderr)
+        return 2
+
+    line, err = validate_queue_item_line(raw_line)
+    if err:
+        print(f"挿入できない行：{err}", file=sys.stderr)
+        return 1
+
+    rc = _queue_edit_begin(q_path, edit_path, base_path, sha_path, quiet=True)
+    if rc != 0:
+        return rc
+
+    try:
+        text = read_text(edit_path)
+        assigned_id = None
+        if re.match(r"^- Q\?(?:\s|[：:]|$)", line):
+            n, m_next = next_q_number(text)
+            assigned_id = format_q(n)
+            line = re.sub(r"^- Q\?", f"- {assigned_id}", line, count=1)
+            if m_next:
+                text = bump_next_q(text, n + 1, m_next)
+
+        start, end, _ = parse_todo_section(text)
+        if start is None:
+            _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+            print("queue.md に「## 次にやる」が見つからない", file=sys.stderr)
+            return 1
+
+        if mode == "top":
+            new_text = text[:start] + line + "\n" + text[start:]
+        else:
+            body = text[start:end]
+            pat = re.compile(r"^- " + re.escape(target_id) + r"(?:[ ：:].*|$)\n?", re.M)
+            m = pat.search(body)
+            if not m:
+                _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+                print(f"「## 次にやる」に {target_id} がないため挿入しなかった", file=sys.stderr)
+                return 1
+            seg = m.group(0)
+            ins = ("" if seg.endswith("\n") else "\n") + line + "\n"
+            new_body = body[:m.end()] + ins + body[m.end():]
+            new_text = text[:start] + new_body + text[end:]
+
+        atomic_write(edit_path, new_text)
+    except Exception:
+        _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+        raise
+
+    rc = _queue_edit_end(q_path, edit_path, base_path, sha_path)
+    if rc == 0 and assigned_id:
+        print(assigned_id)
+    return rc
+
+
 def cmd_queue_edit(argv):
     if len(argv) < 2:
         sys.exit(2)
@@ -689,67 +874,15 @@ def cmd_queue_edit(argv):
     sha_path = d / "queue.md.base.sha"
 
     if sub == "begin":
-        if not q_path.is_file():
-            print(f"queue.md がない：{q_path}", file=sys.stderr)
-            return 1
-        if edit_path.exists():
-            print(f"すでに編集中（{edit_path} がある）。終わるなら queue-edit end、やり直すなら trash してから begin", file=sys.stderr)
-            return 1
-        text = read_text(q_path)
-        atomic_write(base_path, text)
-        atomic_write(edit_path, text)
-        atomic_write(sha_path, sha256_text(text) + "\n")
-        print(str(edit_path))
-        return 0
+        return _queue_edit_begin(q_path, edit_path, base_path, sha_path)
 
     if sub == "end":
-        if not edit_path.is_file() or not base_path.is_file():
-            print("queue-edit begin を先に行う必要がある", file=sys.stderr)
-            return 1
-        cur_text = read_text(q_path)
-        base_sha = read_text(sha_path).strip()
-        cur_sha = sha256_text(cur_text)
-        if cur_sha == base_sha:
-            edit_text = read_text(edit_path)
-            atomic_write(q_path, edit_text)
-            for p in (edit_path, base_path, sha_path):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-            print("queue.md を更新した")
-            return 0
+        return _queue_edit_end(q_path, edit_path, base_path, sha_path)
 
-        res = subprocess.run(
-            ["git", "merge-file", "-p",
-             "-L", "今のqueue.md", "-L", "begin時", "-L", "queue.md.edit",
-             str(q_path), str(base_path), str(edit_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        if res.returncode == 0:
-            atomic_write(q_path, res.stdout)
-            for p in (edit_path, base_path, sha_path):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-            print("begin からの変更とマージして queue.md を更新した")
-            return 0
+    if sub == "insert":
+        return _queue_edit_insert(q_path, edit_path, base_path, sha_path, argv[2:])
 
-        print("begin のあとに queue.md が変わり、差分が衝突したため反映しなかった（queue.md.edit は残した）", file=sys.stderr)
-        diff_res = subprocess.run(
-            ["diff", "-u", str(base_path), str(q_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        if diff_res.stdout:
-            print("--- begin から今の queue.md への変化 ---", file=sys.stderr)
-            print(diff_res.stdout, file=sys.stderr)
-        if res.stdout:
-            print("--- 衝突したマージ結果 ---", file=sys.stderr)
-            print(res.stdout, file=sys.stderr)
-        return 1
-
-    print(f"不明な queue-edit の引数：{sub}（begin または end）", file=sys.stderr)
+    print(f"不明な queue-edit の引数：{sub}（begin・end・insert）", file=sys.stderr)
     return 2
 
 

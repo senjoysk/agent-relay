@@ -7,7 +7,7 @@
 #   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
 #   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
-#   agent-relay <案件> queue-edit begin|end … ロックと差分で安全に queue.md を直す
+#   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top "<行>" / --after Qnn "<行>"）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
 #     窓口が書くもの：<案件>/inbox/*.md（区切りの会話への答え・指示）・until（HH:MM）・models（「Q12 opus」）・stop・desk/resume
@@ -213,7 +213,8 @@ case "${1:-}" in
   usage)
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"; exit 0 ;;
   queue-edit)
-    with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "${2:-}"
+    shift
+    with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "$@"
     exit $? ;;
   lock)
     shift
