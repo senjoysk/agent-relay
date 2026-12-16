@@ -264,12 +264,12 @@ function renderNow(){{
   const nx=d.next&&d.next.length?'<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>':'';
   // 一番上と「queue：次にやる」の上の2か所に出す（queue を見ているときにも分かるように）。次にやるは一番上だけ（下はすぐ下が queue）
   document.querySelectorAll('.now').forEach(el=>el.innerHTML=el.dataset.next?h+nx:h);
-  // HTML 再生成前でも、レーンで実行中になった項目を「queue：次にやる」から隠す
+  // HTML 再生成前でも、レーンで実行中または直近で済んだ項目を「queue：次にやる」から隠す
   const qEl=document.getElementById('queue-next');
   if(qEl){{
-    const running=new Set((d.lanes||[]).map(l=>l.item).filter(Boolean));
+    const hideIds=new Set([...(d.lanes||[]).map(l=>l.item),...(d.done||[])].filter(Boolean));
     let vis=0;
-    qEl.querySelectorAll('li[data-item]').forEach(li=>{{const hide=running.has(li.dataset.item); li.hidden=hide; if(!hide) vis++;}});
+    qEl.querySelectorAll('li[data-item]').forEach(li=>{{const hide=hideIds.has(li.dataset.item); li.hidden=hide; if(!hide) vis++;}});
     let em=qEl.querySelector('li.empty-msg');
     if(vis===0){{if(!em){{em=document.createElement('li'); em.className='empty-msg'; em.textContent='なし'; qEl.appendChild(em);}} em.hidden=false;}}
     else if(em){{em.hidden=true;}}

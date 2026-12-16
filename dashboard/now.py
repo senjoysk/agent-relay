@@ -199,6 +199,14 @@ def snapshot(relay_dir, now=None):
         nxt.append(short(l[2:], 200))
         if len(nxt) >= 3:
             break
+    md = re.search(r'^## 済んだもの\n(.*?)(?=^## |\Z)', q, re.S | re.M)
+    done_recent = []
+    for l in (md.group(1) if md else '').splitlines():
+        im = re.match(r'- ([A-Z]+\d+)\b', l)
+        if im:
+            done_recent.append(im.group(1))
+            if len(done_recent) >= 20:
+                break
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
         'at_epoch': int(now.timestamp()),
@@ -209,6 +217,7 @@ def snapshot(relay_dir, now=None):
         'barrier_notice': barrier_notice_of(relay_dir, lanes),
         'lanes': lanes,
         'next': nxt,
+        'done': done_recent,
     }
 
 

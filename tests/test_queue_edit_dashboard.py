@@ -6,6 +6,7 @@ python3 tests/test_queue_edit_dashboard.py で流す。
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -229,6 +230,95 @@ class QueueEditDashboardTest(unittest.TestCase):
             self.assertNotIn("Q11", joined_next)
             self.assertIn("Q12", joined_next)
             self.assertIn("Q13", joined_next)
+
+    def test_dashboard_render_now_hides_recently_done_items_before_html_rebuild(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            # 1) build.py 時点では Q12・Q13 が両方「次にやる」にある
+            (proj / "queue.md").write_text(
+                "次の番号：Q20\n\n"
+                "## 次にやる\n"
+                "- Q12 これから実行してすぐ終わる項目\n"
+                "- Q13 まだ残る項目\n\n"
+                "## 済んだもの\n"
+                "- Q01 古い完了項目\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertIn('data-item="Q12"', next_section)
+            self.assertIn('data-item="Q13"', next_section)
+
+            # 2) Q12 が終わってレーンから消え、「済んだもの」先頭へ移る。
+            #    dashboard.html は作り直さず、now.py だけ更新された状態を再現する。
+            (proj / "queue.md").write_text(
+                "次の番号：Q20\n\n"
+                "## 次にやる\n"
+                "- Q13 まだ残る項目\n\n"
+                "## 済んだもの\n"
+                "- Q12 終わった（abc1234）\n"
+                "- Q01 古い完了項目\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "now.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            now_js = (proj / "dashboard-now.js").read_text(encoding="utf-8")
+            prefix = "window.RELAY_NOW = "
+            self.assertTrue(now_js.startswith(prefix))
+            now_data = json.loads(now_js[len(prefix):].rstrip(";\n"))
+            self.assertIn("done", now_data)
+            self.assertEqual(now_data["done"][:2], ["Q12", "Q01"])
+
+            # 3) 古い dashboard.html の renderNow() を node で実行し、Q12 が隠れたままになることを確かめる
+            script = re.search(r"<script>(.*?)</script>", html_text, re.S).group(1)
+            runner = td / "run_render.js"
+            runner.write_text(
+                f"""
+const items = [
+  {{ dataset: {{ item: 'Q12' }}, hidden: false }},
+  {{ dataset: {{ item: 'Q13' }}, hidden: false }},
+];
+let emptyEl = null;
+const qEl = {{
+  querySelectorAll: (sel) => (sel === 'li[data-item]' ? items : []),
+  querySelector: (sel) => (sel === 'li.empty-msg' ? emptyEl : null),
+  appendChild: (el) => {{ emptyEl = el; }},
+}};
+global.window = {{ RELAY_NOW: {json.dumps(now_data, ensure_ascii=False)} }};
+global.document = {{
+  querySelectorAll: () => [],
+  getElementById: (id) => (id === 'queue-next' ? qEl : null),
+  createElement: () => ({{ className: '', textContent: '', hidden: false, remove() {{}} }}),
+  addEventListener: () => {{}},
+  body: {{ appendChild: () => {{}} }},
+}};
+global.setInterval = () => {{}};
+{script}
+renderNow();
+console.log(JSON.stringify({{
+  q12Hidden: items[0].hidden,
+  q13Hidden: items[1].hidden,
+  emptyShown: !!(emptyEl && !emptyEl.hidden),
+}}));
+""",
+                encoding="utf-8",
+            )
+            r = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            res_obj = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertTrue(res_obj["q12Hidden"], res_obj)
+            self.assertFalse(res_obj["q13Hidden"], res_obj)
+            self.assertFalse(res_obj["emptyShown"], res_obj)
 
 
 if __name__ == "__main__":
