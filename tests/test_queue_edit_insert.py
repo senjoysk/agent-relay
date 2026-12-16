@@ -50,13 +50,16 @@ def parse_sections(text):
 
 
 class QueueEditInsertTest(unittest.TestCase):
-    def _setup(self, base, queue_text):
+    def _setup(self, base, queue_text, exclusive_groups=None):
         home = base / "relay-home"
         repo = base / "repo"
         init_repo(repo)
         proj = home / "proj"
         proj.mkdir(parents=True)
-        (proj / "config").write_text(f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\n', encoding="utf-8")
+        cfg = f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\n'
+        if exclusive_groups is not None:
+            cfg += f'EXCLUSIVE_GROUPS="{" ".join(exclusive_groups)}"\n'
+        (proj / "config").write_text(cfg, encoding="utf-8")
         (proj / "queue.md").write_text(queue_text, encoding="utf-8")
         env = dict(
             os.environ,
@@ -234,6 +237,94 @@ class QueueEditInsertTest(unittest.TestCase):
             self.assertEqual(len(all_nums), len(set(all_nums)), f"duplicate Q numbers: {all_nums}")
             self.assertEqual(set(all_nums), {f"Q{n}" for n in range(100, 113)})
             self.assertIn("次の番号：Q113", text)
+
+    def test_insert_with_exclusive_and_barrier_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                "次の番号：Q10\n\n## 次にやる\n- Q01 既存1\n- Q02 既存2\n\n## 済んだもの\n- Q00 済み\n",
+                exclusive_groups=["マイグレーション", "画面の枠"],
+            )
+            res = subprocess.run(
+                [
+                    str(RELAY), "proj", "queue-edit", "insert",
+                    "--top",
+                    "--exclusive", "マイグレーション",
+                    "--exclusive", "Q01",
+                    "- Q? [Opus] マイグレ追加",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(
+                secs["次にやる"][0],
+                "- Q10 [Opus] [排他:マイグレーション] [排他:Q01] マイグレ追加",
+            )
+
+            res2 = subprocess.run(
+                [
+                    str(RELAY), "proj", "queue-edit", "insert",
+                    "--after", "Q01",
+                    "--barrier",
+                    "- Q? 仕切り項目",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            secs2 = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(secs2["次にやる"][2], "- Q11 [仕切り] 仕切り項目")
+
+            # 行に直接 [排他:...] を書く形も --exclusive と同じく通り、済んだものの Q 番号も許可
+            res3 = subprocess.run(
+                [
+                    str(RELAY), "proj", "queue-edit", "insert",
+                    "--top",
+                    "- Q? [排他:画面の枠] [排他:Q00] 直接書いた排他",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            secs3 = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(secs3["次にやる"][0], "- Q12 [排他:画面の枠] [排他:Q00] 直接書いた排他")
+
+    def test_insert_rejects_unknown_exclusive_group_or_unknown_q_or_malformed(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = "次の番号：Q10\n\n## 次にやる\n- Q01 既存\n\n## 済んだもの\n"
+            proj, env = self._setup(
+                pathlib.Path(td),
+                original,
+                exclusive_groups=["マイグレーション"],
+            )
+            bad_cases = [
+                ["--top", "--exclusive", "存在しないグループ", "- Q10 未知グループ"],
+                ["--top", "--exclusive", "Q999", "- Q10 存在しないQ"],
+                ["--top", "--exclusive", "", "- Q10 空グループ"],
+                ["--top", "- Q10 [排他:存在しないグループ] 直接未知グループ"],
+                ["--top", "- Q10 [排他:Q999] 直接存在しないQ"],
+                ["--top", "- Q10 [排他:] 空"],
+                ["--top", "- Q10 [排他：マイグレーション] 全角コロン"],
+                ["--top", "- Q10 ［排他:マイグレーション］ 全角括弧"],
+                ["--top", "- Q10 [排他: マイグレーション] 余分な空白"],
+            ]
+            for args in bad_cases:
+                with self.subTest(args=args):
+                    res = subprocess.run(
+                        [str(RELAY), "proj", "queue-edit", "insert", *args],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"should reject: {args!r}")
+                    self.assertEqual((proj / "queue.md").read_text(encoding="utf-8"), original)
+                    self.assertFalse((proj / "queue.md.edit").exists())
+                    self.assertFalse((proj / "queue.md.base").exists())
 
 
 if __name__ == "__main__":

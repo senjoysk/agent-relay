@@ -9,7 +9,7 @@
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
   relay-ops write-state       <DIR> <summary_line>
   relay-ops migrate-handover  <DIR>
-  relay-ops queue-edit        <DIR> <begin|end|insert --top <line>|insert --after <Qnn> <line>>
+  relay-ops queue-edit        <DIR> <begin|end|insert [--top|--after <Qnn>] [--exclusive <名|Qnn>]... [--barrier] <line>>
   relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
   relay-ops count-review-rounds <review_model> <log_file...>
 """
@@ -912,28 +912,63 @@ def validate_queue_item_line(raw_line):
     if depth != 0:
         return None, "角括弧 [ の閉じ忘れがある"
 
-    # 全角角括弧の印（［仕切り］など）を止める
-    if re.search(r"［\s*(?:仕切り?|Opus|opus|OPUS|要承認|最後)\s*］", line):
-        return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]）"
+    # 全角角括弧の印（［仕切り］・［排他:...］など）を止める
+    if re.search(r"［\s*(?:仕切り?|Opus|opus|OPUS|要承認|最後|排他[^］]*)\s*］", line):
+        return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]・[排他:名前]・[排他:Qnn]）"
 
     # 行頭（- Qnn の直後）に並ぶタグ列は定義済みの印だけ許す
     rest = line[m_head.end():].lstrip(" ")
     while rest.startswith("[") or rest.startswith("［"):
         if rest.startswith("［"):
-            return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]）"
+            return None, "印は半角の角括弧で書く（例：[仕切り]・[Opus]・[要承認]・[最後]・[排他:名前]・[排他:Qnn]）"
         close_idx = rest.find("]")
         tag = rest[:close_idx + 1]
-        if tag not in ALLOWED_QUEUE_TAGS:
-            return None, f"不正な印：{tag}（使えるのは [Opus] [仕切り] [要承認] [最後]）"
+        if tag not in ALLOWED_QUEUE_TAGS and not _EXCL_VALID_RE.match(tag):
+            return None, f"不正な印：{tag}（使えるのは [Opus] [仕切り] [要承認] [最後] [排他:名前] [排他:Qnn]）"
         rest = rest[close_idx + 1:].lstrip(" ")
 
-    # 行中の既知印の崩れ（小文字・略記・余分な空白）を止める
+    # 行中の既知印・排他印の崩れ（小文字・略記・余分な空白・全角コロンなど）を止める
     for bm in re.finditer(r"\[[^\]]*\]", line):
         tok = bm.group(0)
         if re.fullmatch(r"\[\s*(?:仕切り?|opus|Opus|OPUS|要承認|最後)\s*\]", tok) and tok not in ALLOWED_QUEUE_TAGS:
             return None, f"印の書き方が崩れている：{tok}（使えるのは [Opus] [仕切り] [要承認] [最後]）"
+    _, _, malformed_excl = parse_exclusive_tags(line)
+    if malformed_excl:
+        return None, f"排他の印の書き方が崩れている：{malformed_excl[0][0]}（[排他:名前] または [排他:Qnn] の形で書く）"
 
     return line, None
+
+
+def _inject_tags_into_line(line, extra_tags):
+    """- Qnn（および既存の先頭タグ列）の直後に extra_tags を差し込む（重複は足さない）。"""
+    to_add = []
+    for tag in extra_tags:
+        if tag not in line and tag not in to_add:
+            to_add.append(tag)
+    if not to_add:
+        return line
+    m_head = re.match(r"^- (Q(?:\d+|\?))", line)
+    if not m_head:
+        return line
+    pos = m_head.end()
+    # 既存の先頭タグ列を読み進める
+    while True:
+        m_ws = re.match(r"[ \t]+", line[pos:])
+        next_pos = pos + (m_ws.end() if m_ws else 0)
+        if next_pos < len(line) and line[next_pos] == "[":
+            close_idx = line.find("]", next_pos)
+            if close_idx != -1:
+                tag = line[next_pos:close_idx + 1]
+                if tag in ALLOWED_QUEUE_TAGS or _EXCL_VALID_RE.match(tag):
+                    pos = close_idx + 1
+                    continue
+        break
+    prefix = line[:pos]
+    suffix = line[pos:].lstrip(" ")
+    joined = " ".join(to_add)
+    if suffix:
+        return f"{prefix} {joined} {suffix}"
+    return f"{prefix} {joined}"
 
 
 def _cleanup_queue_edit_files(edit_path, base_path, sha_path):
@@ -1000,25 +1035,86 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
     return 1
 
 
-def _queue_edit_insert(q_path, edit_path, base_path, sha_path, args):
-    if len(args) >= 2 and args[0] == "--top" and len(args) == 2:
-        mode = "top"
-        target_id = None
-        raw_line = args[1]
-    elif len(args) >= 3 and args[0] == "--after" and len(args) == 3:
-        mode = "after"
-        target_id = args[1].strip()
-        raw_line = args[2]
-        if not re.fullmatch(r"Q\d+", target_id):
-            print(f"--after の項目番号が不正：{target_id}", file=sys.stderr)
-            return 2
-    else:
-        print("使い方：queue-edit insert --top \"<行>\" または --after Qnn \"<行>\"", file=sys.stderr)
+def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
+    usage = '使い方：queue-edit insert --top|--after Qnn [--exclusive <名前|Qnn>]... [--barrier] "<行>"'
+    mode = None
+    target_id = None
+    exclusives = []
+    add_barrier = False
+    positional = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            positional.extend(args[i + 1:])
+            break
+        if tok == "--top":
+            if mode is not None:
+                print(usage, file=sys.stderr)
+                return 2
+            mode = "top"
+            i += 1
+        elif tok == "--after":
+            if mode is not None or i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            mode = "after"
+            target_id = args[i + 1].strip()
+            if not re.fullmatch(r"Q\d+", target_id):
+                print(f"--after の項目番号が不正：{target_id}", file=sys.stderr)
+                return 2
+            i += 2
+        elif tok == "--exclusive":
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            exclusives.append(args[i + 1])
+            i += 2
+        elif tok == "--barrier":
+            add_barrier = True
+            i += 1
+        else:
+            positional.append(tok)
+            i += 1
+
+    if mode is None or len(positional) != 1:
+        print(usage, file=sys.stderr)
         return 2
+    raw_line = positional[0]
+
+    extra_tags = []
+    if add_barrier:
+        extra_tags.append("[仕切り]")
+    for ex in exclusives:
+        tag = f"[排他:{ex}]"
+        if not _EXCL_VALID_RE.match(tag):
+            print(f"挿入できない排他の指定：{ex!r}（空白や括弧・コロンは使えない）", file=sys.stderr)
+            return 1
+        extra_tags.append(tag)
 
     line, err = validate_queue_item_line(raw_line)
     if err:
         print(f"挿入できない行：{err}", file=sys.stderr)
+        return 1
+    if extra_tags:
+        line = _inject_tags_into_line(line, extra_tags)
+        line, err = validate_queue_item_line(line)
+        if err:
+            print(f"挿入できない行：{err}", file=sys.stderr)
+            return 1
+
+    if not q_path.is_file():
+        print(f"queue.md がない：{q_path}", file=sys.stderr)
+        return 1
+    cur_q_text = read_text(q_path)
+    _, _, cur_todo = parse_todo_section(cur_q_text)
+    cur_r_items = {item for _, item, _, _ in active_lanes(d)}
+    known_ids = {item_id for item_id, _ in cur_todo if item_id} | cur_r_items | stopped_ids(cur_q_text) | done_ids(cur_q_text)
+    allowed_groups = set(load_exclusive_groups(d))
+    _, _, excl_invalids = validate_exclusive_tags(line, allowed_groups, known_ids)
+    if excl_invalids:
+        detail = "、".join(f"{t}（{r}）" for t, r in excl_invalids)
+        print(f"挿入できない排他の印：{detail}", file=sys.stderr)
         return 1
 
     rc = _queue_edit_begin(q_path, edit_path, base_path, sha_path, quiet=True)
@@ -1084,7 +1180,7 @@ def cmd_queue_edit(argv):
         return _queue_edit_end(q_path, edit_path, base_path, sha_path)
 
     if sub == "insert":
-        return _queue_edit_insert(q_path, edit_path, base_path, sha_path, argv[2:])
+        return _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, argv[2:])
 
     print(f"不明な queue-edit の引数：{sub}（begin・end・insert）", file=sys.stderr)
     return 2
