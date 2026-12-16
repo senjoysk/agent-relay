@@ -163,14 +163,28 @@ def main(name):
                     + '<br>例のテストは API・計算の確かめが多く、画面ができたかは上の表で見る。</small></p>')
 
     def items(xs):
-        # 長い行は切って出し、番号を押すと全文をモーダルで出す
+        # 長い行は切って出し、番号を押すと全文をモーダルで出す。排他・仕切り等の印は番号の横にバッジで出す
+        tag_re = re.compile(r'\[(?:排他:[^\]]+|仕切り|要承認|Opus|最後)\]')
+
         def li(x):
             m = re.match(r'([A-Z]+\d+)\s*(.*)', x, re.S)
             if not m:
                 return f'<li>{e(x[:160])}</li>'
             rest = m.group(2)
-            return (f'<li><a href="#" class="qid" data-full="{e(x)}">{e(m.group(1))}</a> '
-                    f'{e(rest[:160])}{"…" if len(rest) > 160 else ""}</li>')
+            tags = tag_re.findall(rest)
+            badges = []
+            for t in tags:
+                if t.startswith('[排他:'):
+                    cls = 'excl'
+                elif t in ('[仕切り]', '[要承認]'):
+                    cls = 'mid'
+                else:
+                    cls = 'out'
+                badges.append(f'<span class="t {cls}">{e(t)}</span>')
+            body = re.sub(r'\s+', ' ', tag_re.sub('', rest)).strip()
+            badge_html = (' ' + ' '.join(badges)) if badges else ''
+            return (f'<li><a href="#" class="qid" data-full="{e(x)}">{e(m.group(1))}</a>{badge_html} '
+                    f'{e(body[:160])}{"…" if len(body) > 160 else ""}</li>')
         return ''.join(li(x) for x in xs) or '<li>なし</li>'
     days = sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"]), reverse=True)
     day_rows = fold([f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>'
@@ -184,7 +198,7 @@ h1{{font-size:22px}} h2{{font-size:17px;margin-top:32px;border-bottom:1px solid 
 .k{{display:flex;gap:12px;flex-wrap:wrap}} .c{{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:150px}}
 .c b{{display:block;font-size:26px}} .c span{{color:#59636e;font-size:12px}}
 table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom:1px solid #eaeef2;padding:6px;text-align:left;vertical-align:top}}
-.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}} .excl{{background:#ddf4ff;color:#0969da}}
 .b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
 li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 dialog{{max-width:760px;width:90%;border:1px solid #d0d7de;border-radius:8px;padding:16px 20px}} dialog::backdrop{{background:rgba(0,0,0,.35)}}

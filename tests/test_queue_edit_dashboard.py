@@ -142,6 +142,37 @@ class QueueEditDashboardTest(unittest.TestCase):
                 msg="dashboard.err written when build.py fails",
             )
 
+    def test_dashboard_queue_todo_renders_exclusive_tags_as_badges(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._setup(
+                pathlib.Path(td),
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            long_desc = "あ" * 180
+            (proj / "queue.md").write_text(
+                "次の番号：Q20\n\n"
+                "## 次にやる\n"
+                "- Q10 [排他:マイグレーション] [排他:Q01] マイグレ作業\n"
+                f"- Q11 {long_desc} [排他:画面の枠]\n"
+                "- Q12 [仕切り] 仕切り作業\n\n"
+                "## 済んだもの\n"
+                "- Q01 済み\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            self.assertIn('<span class="t excl">[排他:マイグレーション]</span>', html_text)
+            self.assertIn('<span class="t excl">[排他:Q01]</span>', html_text)
+            # 160文字より後ろにある [排他:画面の枠] も切り捨てられずバッジで出る
+            self.assertIn('<span class="t excl">[排他:画面の枠]</span>', html_text)
+            self.assertIn('<span class="t mid">[仕切り]</span>', html_text)
+
 
 if __name__ == "__main__":
     unittest.main()
