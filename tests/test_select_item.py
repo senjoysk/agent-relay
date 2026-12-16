@@ -49,6 +49,15 @@ class SelectItemDeps(unittest.TestCase):
         self.write(["Q03 Q01・Q02 のあと 何か", "Q04 ほか"])
         self.assertEqual(select(self.d).get("item"), "Q03")
 
+    def test_stopped_dep_is_not_done(self):
+        # 12/16：依存の Q01 が「止めたもの」にあるのに Q03 を配った
+        (self.d / "queue.md").write_text("次の番号：Q90\n\n## 次にやる\n- Q03 Q01 のあと 何か\n- Q04 ほか\n\n## 止めたもの（人が見る）\n- Q01 止めた\n\n## 済んだもの\n- Q02 済み\n", encoding="utf-8")
+        self.assertEqual(select(self.d).get("item"), "Q04")
+
+    def test_done_dep_still_picked_with_stopped_section(self):
+        (self.d / "queue.md").write_text("次の番号：Q90\n\n## 次にやる\n- Q03 Q02 のあと 何か\n\n## 止めたもの（人が見る）\n- Q01 止めた\n\n## 済んだもの\n- Q02 済み\n", encoding="utf-8")
+        self.assertEqual(select(self.d).get("item"), "Q03")
+
 
 if __name__ == "__main__":
     unittest.main()

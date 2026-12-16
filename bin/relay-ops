@@ -67,6 +67,24 @@ def parse_todo_section(text):
     return start, end, items
 
 
+def stopped_ids(text):
+    """queue.md の「## 止めたもの」の節にある項目の番号の集まり。"""
+    m = re.search(r"^## 止めたもの[^\n]*\n", text, re.M)
+    if not m:
+        return set()
+    body = text[m.end():]
+    nxt = re.search(r"^## ", body, re.M)
+    if nxt:
+        body = body[:nxt.start()]
+    ids = set()
+    for line in body.splitlines():
+        if line.startswith("- "):
+            tok = line[2:].strip().split()
+            if tok:
+                ids.add(tok[0].rstrip("：:"))
+    return ids
+
+
 def is_barrier_line(item_id, line):
     if item_id == "inbox":
         return True
@@ -132,7 +150,8 @@ def cmd_select_item(argv):
         return 0
 
     todo_ids = {item_id for item_id, _ in todo if item_id}
-    pending_ids = todo_ids | r_items
+    # 「止めたもの」にある項目も済んでいない。依存に入っていたら配らない（12/16：Q601 が止めたものにあるのに Q643 などを配った）
+    pending_ids = todo_ids | r_items | stopped_ids(q_text)
 
     for item_id, line in todo:
         if item_id in r_items:
