@@ -6,7 +6,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
     ./install.sh     # ~/.local/bin/agent-relay と ~/.agent-relay/{common.md,desk.*} をこの repo への symlink にする
 
-要るもの：Claude Code（`claude`）・jq・zsh。新しい Mac では mac-setup の setup.sh が clone して流す。
+要るもの：Claude Code（`claude`）・jq・zsh（レビューだけ Codex で回す場合は Codex CLI `codex` も）。新しい Mac では mac-setup の setup.sh が clone して流す。
 
 ## 置き場所
 
@@ -56,12 +56,13 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
     - Q52 [排他:マイグレーション] 受注テーブルに列を足す     … 同じ名前どうしは並べず順を守る（config の EXCLUSIVE_GROUPS に一覧）
     - Q53 [排他:Q50] 共通画面の枠を大きく直す                … Q50 と同時に回さない（順不同・片側に書けば両方に効く）
     - Q54 [排他:All] ヒアリング回答の反映                    … ほかと一切並べず順番も越えさせない
+    - Q55 [レビュー:codex] 認可チェックと権限境界の実装      … この項目だけレビューを Codex で回す（[レビュー:claude] で逆も可能）
 
 - 番号は「次の番号」から振り、振り直さない。並べ替えは行を動かすだけ
 - 終わった項目は区切りの会話が「## 済んだもの」に移し、コミット・仮で決めたこと・人に聞くことの番号を書く（問いそのものは案件の置き場所と decisions.md）
 - 「## 触らないもの」：人の答えが要るので手を付けないもの。区切りの会話は暫定案で避けて進める
 - モデルを後から変える：`<案件>/models` に `Q12 opus` と1行（[Opus] より優先。Teams から `r Q12 opus` でも書ける）
-- レビューだけ Codex（`codex exec`）にする：`config` の `REVIEW_BACKEND=codex`、起動時の環境変数 `REVIEW_BACKEND=codex agent-relay <案件> 5`、または項目の `[レビュー:codex]` / `[レビュー:claude]` タグで切り替えられる（優先順位：項目タグ ＞ 環境変数 ＞ config ＞ 既定 `claude`）。Codex の生ログは `<案件>/review/`、計測は `<案件>/review-usage.tsv` に分かれる
+- レビューだけ Codex（`codex exec`）にする：項目に `[レビュー:codex]` / `[レビュー:claude]`、起動時の環境変数 `REVIEW_BACKEND=codex`、または `config` で切り替える（くわしくは下の「レビューだけ Codex（`codex exec`）で回す」）
 - 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[排他:All]`（`All` は予約名で `EXCLUSIVE_GROUPS` 不要。旧 `[仕切り]` も移行互換として同じ意味で読む）。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
 - 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn|All>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
 
@@ -85,9 +86,40 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
 ### 自動で止める・知らせる
 
-- `CODE_PATHS` が変わったのに、レビューのエージェントを呼んでいなければ STOP
+- `CODE_PATHS` が変わったのに、レビューのエージェントを呼んでいなければ STOP（`REVIEW_BACKEND=claude` 時）
 - レビューのモデルが `REVIEW_MODEL` でない・`FLOW_PATTERN` のコマンド（アプリを起こして通す）がないときは通知に ⚠
 - 区切りが終わるたびに macOS の通知と `usage.tsv` に1行
+
+### レビューだけ Codex（`codex exec`）で回す
+
+実装は Claude Code のまま、コミット後のコードレビューだけを `agent-relay` 本体から独立して `codex exec`（`--sandbox read-only`）で回せる（詳細設計は `plans/codex-review.md`）。
+
+#### 切り替え方（優先順位の高い順）
+
+1. **項目単位（`queue.md`）**：行に `[レビュー:codex]` または `[レビュー:claude]` を付ける（`[Review:codex]` / `[Review:claude]` も可）。同じ案件内で混在できる
+2. **起動単位（環境変数）**：`REVIEW_BACKEND=codex agent-relay <案件> 5`（今回だけ試す／戻すときに `config` を触らず使える）
+3. **案件単位（`<案件>/config`）**：`REVIEW_BACKEND=codex`（既定は `claude`）
+
+#### 動きと主な設定（`<案件>/config`）
+
+- `CODE_PATHS` に変更があるときだけ、`merge.lock` の外で `bin/relay-review` 経由の Codex レビューを実行する（`CODE_PATHS` が空、または対象外ファイルの変更のみならスキップ）
+- 指摘は `blocking`（今回変更の実害バグ）・`separate_bugs`（別箇所のバグ）・`notes`（改善案・メモ）に分けて判定する
+- `blocking` が出たら `--resume` で Claude に直させて確認レビューを行う（2回目以降は前回 `blocking` の解消と修正の回帰のみ確認し、後出しループを抑える）。上限回数まで直しても残れば `main` には入れず **STOP**（`relay/stopped` に退避）
+- `rebase` 衝突や `VERIFY_CMD` 失敗の起こし直しでコードが変わった場合も、直した差分を自動で Codex 再レビューする
+- 対象 repo に「コミット前に Claude のレビュー Agent を必須にする hook」がある場合、Codex 対象の項目では環境変数 `RELAY_REVIEW_EXTERNAL=1` が渡されるため、hook 側でスキップ条件にしておくと衝突しない（`prompt.md` は書き換えなくてもプロンプト末尾に案内が自動挿入される）
+- 生ログと判定 JSON は `<案件>/review/`、時間・トークン計測は `<案件>/review-usage.tsv` に分かれる（`usage.tsv`・ダッシュボード・Teams 窓口の通知とは干渉しない）
+
+| config 項目 | 既定値 | 役割 |
+|---|---|---|
+| `REVIEW_BACKEND` | `claude` | `claude`（会話内 Agent）または `codex`（本体側ゲート） |
+| `CODEX_MODEL` | `""` | Codex のモデル（空なら `codex` CLI の既定） |
+| `CODEX_EFFORT` | `high` | Codex の推論強度（`model_reasoning_effort`） |
+| `REVIEW_MAX_FIX_CYCLES` | `2` | `blocking` 指摘を受けて Claude が直す上限回数（超えても残れば STOP） |
+| `REVIEW_FIX_MODEL` | `""` | 2回目以降のレビュー修正だけ切り替える Claude モデル（例：`opus`） |
+| `REVIEW_SEPARATE_BUGS` | `handover` | 別箇所のバグの扱い：`handover`（申し送り）／`new_md`（`queue.md` へ自動起票）／`log`（ログのみ） |
+| `REVIEW_SEPARATE_BUGS_MAX` | `2` | 1区切りで `handover` / `new_md` へ出す別件バグの上限件数 |
+| `REVIEW_PROMPT_FILE` | `""` | 案件固有のレビュー観点ファイル（任意） |
+| `REVIEW_TIMEOUT` | `600` | Codex 実行の無進捗タイムアウト秒 |
 
 ### memory の手入れ（config の `MEMORY_INDEX` があるとき）
 
