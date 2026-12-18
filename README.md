@@ -112,8 +112,8 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | config 項目 | 既定値 | 役割 |
 |---|---|---|
 | `REVIEW_BACKEND` | `claude` | `claude`（会話内 Agent）または `codex`（本体側ゲート） |
-| `CODEX_MODEL` | `""` | Codex のモデル（空なら `codex` CLI の既定） |
-| `CODEX_EFFORT` | `high` | Codex の推論強度（`model_reasoning_effort`） |
+| `CODEX_MODEL` | `gpt-6.2-sol` | Codex のモデル（環境変数 `CODEX_MODEL` で上書き可。利用可能 ID は `~/.codex/models_cache.json` の `.models[].slug` で確認） |
+| `CODEX_EFFORT` | `medium` | Codex の推論強度（`model_reasoning_effort`。環境変数 `CODEX_EFFORT` で上書き可） |
 | `REVIEW_MAX_FIX_CYCLES` | `2` | `blocking` 指摘を受けて Claude が直す上限回数（超えても残れば STOP） |
 | `REVIEW_FIX_MODEL` | `""` | 2回目以降のレビュー修正だけ切り替える Claude モデル（例：`opus`） |
 | `REVIEW_SEPARATE_BUGS` | `handover` | 別箇所のバグの扱い：`handover`（申し送り）／`new_md`（`queue.md` へ自動起票）／`log`（ログのみ） |

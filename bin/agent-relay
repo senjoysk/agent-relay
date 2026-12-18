@@ -31,7 +31,8 @@
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
 #                           REVIEW_MODEL=（レビューのモデル）・REVIEW_MAX_ROUNDS=（レビュー回数の上限。超えたら警告。空なら数えない）・
 #                           REVIEW_BACKEND=（claude 既定｜codex。環境変数で上書き可。queue.md の [レビュー:codex]/[レビュー:claude] が最優先）・
-#                           CODEX_MODEL=・CODEX_EFFORT=（既定 high）・REVIEW_MAX_FIX_CYCLES=（既定 2）・REVIEW_FIX_MODEL=・
+#                           CODEX_MODEL=（既定 gpt-6.2-sol。環境変数で上書き可）・CODEX_EFFORT=（既定 medium。環境変数で上書き可）・
+#                           REVIEW_MAX_FIX_CYCLES=（既定 2）・REVIEW_FIX_MODEL=・
 #                           REVIEW_SEPARATE_BUGS=（handover 既定｜new_md｜log）・REVIEW_SEPARATE_BUGS_MAX=（既定 2）・
 #                           REVIEW_PROMPT_FILE=・REVIEW_TIMEOUT=（無進捗秒。既定 600）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
@@ -164,15 +165,19 @@ NAME=$1; shift
 DIR=$HOME_DIR/$NAME
 [ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
 ENV_REVIEW_BACKEND="${REVIEW_BACKEND:-}"
+ENV_CODEX_MODEL="${CODEX_MODEL:-}"
+ENV_CODEX_EFFORT="${CODEX_EFFORT:-}"
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
-REVIEW_BACKEND="claude"; CODEX_MODEL=""; CODEX_EFFORT="high"; REVIEW_MAX_FIX_CYCLES=2
+REVIEW_BACKEND="claude"; CODEX_MODEL="gpt-6.2-sol"; CODEX_EFFORT="medium"; REVIEW_MAX_FIX_CYCLES=2
 REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
 REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 source "$DIR/config"
 [ -n "$ENV_REVIEW_BACKEND" ] && REVIEW_BACKEND="$ENV_REVIEW_BACKEND"
+[ -n "$ENV_CODEX_MODEL" ] && CODEX_MODEL="$ENV_CODEX_MODEL"
+[ -n "$ENV_CODEX_EFFORT" ] && CODEX_EFFORT="$ENV_CODEX_EFFORT"
 case "$REVIEW_BACKEND" in
   claude|codex) ;;
   *) echo "REVIEW_BACKEND は claude か codex を指定して：$REVIEW_BACKEND" >&2; exit 1 ;;

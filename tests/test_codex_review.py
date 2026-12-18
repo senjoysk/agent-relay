@@ -153,8 +153,16 @@ trace_dir = pathlib.Path(os.environ["TEST_TRACE_DIR"])
 trace_file = trace_dir / "codex_calls.jsonl"
 n = len(trace_file.read_text(encoding="utf-8").splitlines()) + 1 if trace_file.exists() else 1
 
+model_arg = args[args.index("--model") + 1] if "--model" in args else ""
+cfg_arg = args[args.index("--config") + 1] if "--config" in args else ""
 with trace_file.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"call": n, "has_fix_diff": "scope=fix_diff" in prompt, "prompt_head": prompt[:240]}, ensure_ascii=False) + "\\n")
+    fh.write(json.dumps({
+        "call": n,
+        "model": model_arg,
+        "config": cfg_arg,
+        "has_fix_diff": "scope=fix_diff" in prompt,
+        "prompt_head": prompt[:240],
+    }, ensure_ascii=False) + "\\n")
 
 # TEST_CODEX_SCRIPT: comma-separated actions per call: pass, fix, fix_sep, transient
 actions = [a.strip() for a in os.environ.get("TEST_CODEX_SCRIPT", "pass").split(",") if a.strip()]
@@ -302,10 +310,25 @@ class CodexReviewIntegrationTest(unittest.TestCase):
         self.assertEqual(c_calls[0]["ext_rev"], "1")
         self.assertTrue(c_calls[0]["has_codex_notice"])
         self.assertEqual(len(x_calls), 1)
+        self.assertEqual(x_calls[0]["model"], "gpt-6.2-sol")
+        self.assertEqual(x_calls[0]["config"], 'model_reasoning_effort="medium"')
         self.assertTrue((repo / "src" / "Q01.py").is_file())
         self.assertIn("- Q01 done", (proj / "queue.md").read_text(encoding="utf-8"))
         self.assertTrue((proj / "review-usage.tsv").is_file())
         self.assertIn("REV:PASS", (proj / "review-usage.tsv").read_text(encoding="utf-8"))
+
+    def test_codex_model_and_effort_env_override(self):
+        q = "次の番号：Q10\n\n## 次にやる\n- Q01 環境変数上書き\n\n## 済んだもの\n"
+        rc, out, _proj, _repo, _c, x_calls = self._run_relay(
+            q,
+            cfg_extra='CODEX_MODEL="gpt-6-sol"\nCODEX_EFFORT="low"',
+            codex_script="pass",
+            extra_env={"CODEX_MODEL": "gpt-6.2-sol", "CODEX_EFFORT": "high"},
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(x_calls), 1)
+        self.assertEqual(x_calls[0]["model"], "gpt-6.2-sol")
+        self.assertEqual(x_calls[0]["config"], 'model_reasoning_effort="high"')
 
     def test_fix_cycle_and_model_escalation_then_pass(self):
         q = "次の番号：Q10\n\n## 次にやる\n- Q01 バグ修正付き\n\n## 済んだもの\n"

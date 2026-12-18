@@ -84,8 +84,8 @@ Claude 実装・コミット（phase=work）
 | 項目 | 既定値 | 意味 |
 |---|---|---|
 | `REVIEW_BACKEND` | `claude` | `claude`（従来どおり会話内 Agent チェック）または `codex`（本体側ゲート）。起動時の環境変数で `config` を上書きでき、さらに `queue.md` の `[レビュー:codex]` / `[レビュー:claude]` が最優先 |
-| `CODEX_MODEL` | `""` | 空なら `codex` CLI の既定モデル。指定すれば `-m` 等で渡す |
-| `CODEX_EFFORT` | `"high"` | Codex の推論強度（CLI フラグは実装前に実機確認） |
+| `CODEX_MODEL` | `"gpt-6.2-sol"` | Codex の既定モデル（環境変数 `CODEX_MODEL` で上書き可。空指定なら `codex` CLI の既定） |
+| `CODEX_EFFORT` | `"medium"` | Codex の推論強度（環境変数 `CODEX_EFFORT` で上書き可） |
 | `REVIEW_MAX_FIX_CYCLES` | `2` | 指摘を受けて Claude が直す最大回数（`2` なら初回＋修正1＋確認1＋修正2＋確認2＝最大3回 Codex 実行） |
 | `REVIEW_FIX_MODEL` | `""` | 空なら項目と同じモデル。指定すれば（例：`opus`）、2 回目以降のレビュー修正だけモデルを昇格させる |
 | `REVIEW_SEPARATE_BUGS` | `"handover"` | `separate_bug` の扱い：`new_md`（`{LANE}/new.md` に自動起票）／`handover`（監督への申し送りに記載）／`log`（ログのみ） |
