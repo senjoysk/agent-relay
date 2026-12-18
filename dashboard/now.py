@@ -165,6 +165,12 @@ def snapshot(relay_dir, now=None):
             lane['tag'] = '空き'
         elif os.path.exists(f'{ld}/waiting_merge'):
             lane['tag'] = '取り込み待ち'
+        elif phase == 'reviewing':
+            lane['tag'] = 'レビュー中（Codex）'
+        elif phase == 'review_fixing':
+            lane['tag'] = 'レビュー修正中（Codex 指摘を直している）'
+        elif phase == 'review_stopped':
+            lane['tag'] = 'レビュー停止・退避中'
         elif phase == 'fixing':
             lane['tag'] = '起こし直し（取り込みで衝突・テストの失敗を直している）'
         elif phase == 'merging':

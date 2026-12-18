@@ -15,7 +15,16 @@ COUNTERS=""             # 配るときに番号を払い出すカウンタ名（
 # COUNTER_hear_TAKE=3   # 1区切りに払い出す数
 CODE_PATHS="src tests"  # ここが変わったのにレビューのエージェントを呼んでいなければ STOP
 FLOW_PATTERN="curl |npm run dev"  # コードが変わったのに、これに当たるコマンド（アプリを起こして通す）がなければ知らせる
-REVIEW_MODEL=opus       # レビューのエージェントがこれ以外のモデルなら知らせる
+REVIEW_MODEL=opus       # レビューのエージェントがこれ以外のモデルなら知らせる（REVIEW_BACKEND=claude 時）
 REVIEW_MAX_ROUNDS=""    # REVIEW_MODEL のレビュー回数の上限（例：2。超えたら警告、空なら数えない）
+REVIEW_BACKEND=claude   # claude（既定：会話内 Agent）| codex（本体から codex exec を独立実行）。環境変数や queue.md の [レビュー:codex]/[レビュー:claude] で上書き可
+# CODEX_MODEL=""        # REVIEW_BACKEND=codex 時のモデル（空なら codex の既定）
+# CODEX_EFFORT="high"   # REVIEW_BACKEND=codex 時の推論強度
+# REVIEW_MAX_FIX_CYCLES=2      # Codex 指摘の最大修正回数（超えても blocking が残れば STOP）
+# REVIEW_FIX_MODEL=""          # 2回目以降のレビュー修正だけ上げるモデル（例：opus。空なら項目と同じ）
+# REVIEW_SEPARATE_BUGS=handover # 別箇所のバグの扱い：handover（既定）| new_md（自動起票）| log
+# REVIEW_SEPARATE_BUGS_MAX=2   # 1区切りで handover / new_md に出す別件バグの上限
+# REVIEW_PROMPT_FILE=""        # 案件固有の Codex レビュー観点ファイル（任意）
+# REVIEW_TIMEOUT=600           # Codex 実行の無進捗タイムアウト秒
 MEMORY_INDEX=""         # 毎回読み込まれる memory の索引（例 ~/.claude/projects/<repo の名前>/memory/MEMORY.md）。区切りのたびに引き継ぎの行を新しい5件だけ残す
 INVENTORY_EVERY=40      # この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す（0 で足さない）

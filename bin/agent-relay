@@ -30,6 +30,10 @@
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
 #                           FLOW_PATTERN=（コードが変わったのに、これに当たるコマンドがなければ知らせる）・
 #                           REVIEW_MODEL=（レビューのモデル）・REVIEW_MAX_ROUNDS=（レビュー回数の上限。超えたら警告。空なら数えない）・
+#                           REVIEW_BACKEND=（claude 既定｜codex。環境変数で上書き可。queue.md の [レビュー:codex]/[レビュー:claude] が最優先）・
+#                           CODEX_MODEL=・CODEX_EFFORT=（既定 high）・REVIEW_MAX_FIX_CYCLES=（既定 2）・REVIEW_FIX_MODEL=・
+#                           REVIEW_SEPARATE_BUGS=（handover 既定｜new_md｜log）・REVIEW_SEPARATE_BUGS_MAX=（既定 2）・
+#                           REVIEW_PROMPT_FILE=・REVIEW_TIMEOUT=（無進捗秒。既定 600）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
 #                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
@@ -44,6 +48,7 @@ zmodload zsh/system || { echo "zsh/system が使えない" >&2; exit 1; }
 HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
 SCRIPT_DIR=${0:A:h}
 OPS="$SCRIPT_DIR/relay-ops"
+REV="$SCRIPT_DIR/relay-review"
 
 notify_osascript() {
   osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))' -e 'end run' -- "$1" "$2" 2>/dev/null
@@ -158,11 +163,24 @@ fi
 NAME=$1; shift
 DIR=$HOME_DIR/$NAME
 [ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
+ENV_REVIEW_BACKEND="${REVIEW_BACKEND:-}"
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
+REVIEW_BACKEND="claude"; CODEX_MODEL=""; CODEX_EFFORT="high"; REVIEW_MAX_FIX_CYCLES=2
+REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
+REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 source "$DIR/config"
+[ -n "$ENV_REVIEW_BACKEND" ] && REVIEW_BACKEND="$ENV_REVIEW_BACKEND"
+case "$REVIEW_BACKEND" in
+  claude|codex) ;;
+  *) echo "REVIEW_BACKEND は claude か codex を指定して：$REVIEW_BACKEND" >&2; exit 1 ;;
+esac
+case "$REVIEW_SEPARATE_BUGS" in
+  handover|new_md|log) ;;
+  *) echo "REVIEW_SEPARATE_BUGS は handover / new_md / log のいずれかを指定して：$REVIEW_SEPARATE_BUGS" >&2; exit 1 ;;
+esac
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
 STATE=$DIR/state
@@ -232,6 +250,9 @@ case "${1:-}" in
       [ -n "$it" ] || { echo "レーン$n：空き"; continue; }
       ph=$(cat "$ld/phase" 2>/dev/null); tag=""
       if [ -f "$ld/waiting_merge" ]; then tag="取り込み待ち"
+      elif [ "$ph" = reviewing ]; then tag="レビュー中（Codex）"
+      elif [ "$ph" = review_fixing ]; then tag="レビュー修正中"
+      elif [ "$ph" = review_stopped ]; then tag="レビュー停止・退避中"
       elif [ "$ph" = fixing ]; then tag="起こし直し"
       elif [ "$ph" = merged ]; then tag="取り込み済み・後始末"
       fi
@@ -637,6 +658,9 @@ clear_lane_files() {
            save_failed HOLD waiting_merge fix_priority need_verify temp_stash orig_approval \
            saved_pub usage_recorded extra review_warn warnings upkeep_msg \
            merge_fail_reason merge_fail_m merge_fail_tail verify.out fix_logs \
+           review_backend review_rounds review_fix_cycles review_passed_head \
+           review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
+           review_separate_bugs.json review_separate_bugs_applied stop_paused \
            log logs start model rc commits; do
     rm -f "$lane_dir/$f"
   done
@@ -888,15 +912,25 @@ $fail_tail"
           test_desc="上の出力で落ちた所を直し、落ちたテストを流して通ることを確かめる（取り込む前に agent-relay が VERIFY_CMD でもう一度確かめる）"
         fi
 
+        local rb_fix=$(cat "$lane_dir/review_backend" 2>/dev/null)
+        [ -n "$rb_fix" ] || rb_fix="${REVIEW_BACKEND:-claude}"
+        local fix_review_inst
+        if [ "$rb_fix" = "codex" ]; then
+          fix_review_inst="衝突を解いて（直して）コードが変わった場合も、この会話内でレビュー用の Agent は呼ばなくてよい（取り込む前に agent-relay が Codex で直した差分を自動レビューする）"
+        else
+          fix_review_inst="衝突を解いて（直して）コードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）"
+        fi
         fix_prompt="main が進み、あなたのコミットを main に載せ直すと ${reason_desc}
 
-git rebase main で載せ直し、${test_desc}。衝突を解いて（直して）コードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）。
+git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
 連番の #番号が重なったら、あとから足した側（あなたの側）の番号を振り直し、参照も直す。
 終わったら、レーンのフォルダ（${lane_dir}）の state の1行目を CONTINUE にして終わる（直せなければ STOP: ${item} <理由> にする）。"
 
         mkdir -p "$work_tmp"
         echo "[レーン$n] $item 起こし直し（$fail_reason・${total_fixes}回目・--resume $sid）→ $fix_log"
-        ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
+        local fix_ext_rev=0
+        [ "$rb_fix" = "codex" ] && fix_ext_rev=1
+        ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
         watchdog "$CPID" "$fix_log" &
@@ -932,32 +966,7 @@ git rebase main で載せ直し、${test_desc}。衝突を解いて（直して�
               return 2
             fi
 
-            # 起こし直しの前後で CODE_PATHS の差分の中身が変わったのに REVIEW_MODEL の Agent がなければ STOP
-            # （code-patch-changed が例外や非0で落ちた場合も安全側＝変わった扱い）
-            post_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
-            post_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
-            if [ -n "$CODE_PATHS" ]; then
-              local cpc_out cpc_rc
-              cpc_out=$("$OPS" code-patch-changed "$wt" "$pre_base" "$pre_head" "$post_base" "$post_head" ${=CODE_PATHS})
-              cpc_rc=$?
-              if [ "$cpc_rc" -ne 0 ] || [ "$cpc_out" != "unchanged" ]; then
-                if [ -n "${REVIEW_MODEL:-}" ]; then
-                  fix_rev=$(jq -r --arg rm "$REVIEW_MODEL" 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent" and (.input.model // "") == $rm) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
-                else
-                  fix_rev=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
-                fi
-                if [ "${fix_rev:-0}" -eq 0 ]; then
-                  local warn="。⚠ 起こし直しでコードが変わったのに ${REVIEW_MODEL:-レビュー} のエージェントを呼んでいない"
-                  printf "%s\n" "$warn" >> "$lane_dir/review_warn"
-                  printf "%s" "$(cat "$lane_dir/extra" 2>/dev/null)$warn" > "$lane_dir/extra"
-                  printf "STOP: %s 起こし直しでコードが変わったのに %s のエージェントを呼んでいない（監督が見る）\n" "$item" "${REVIEW_MODEL:-レビュー}" > "$lane_dir/state"
-                  restore_saved_pub "$lane_dir"
-                  return 2
-                fi
-              fi
-            fi
-
-            # 起こし直し後に未コミット残りがあれば一時退避して再取り込みへ
+            # 起こし直し後に未コミット残りがあれば一時退避しておく（Codex 再レビュー前に作業ツリーを clean に保つ）
             if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
               if [ -n "${TEMP_STASH:-}" ]; then
                 write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で起こし直しにも未コミット残りが発生した"
@@ -974,6 +983,39 @@ git rebase main で載せ直し、${test_desc}。衝突を解いて（直して�
               git -C "$wt" reset --hard HEAD >/dev/null 2>&1
             fi
 
+            # 起こし直しの前後で CODE_PATHS の差分の中身が変わったときのレビュー確認
+            # （code-patch-changed が例外や非0で落ちた場合も安全側＝変わった扱い）
+            post_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+            post_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+            if [ -n "$CODE_PATHS" ]; then
+              local cpc_out cpc_rc
+              cpc_out=$("$OPS" code-patch-changed "$wt" "$pre_base" "$pre_head" "$post_base" "$post_head" ${=CODE_PATHS})
+              cpc_rc=$?
+              if [ "$cpc_rc" -ne 0 ] || [ "$cpc_out" != "unchanged" ]; then
+                if [ "$rb_fix" = "codex" ]; then
+                  review_gate_lane "$n" "$item" fix_diff "$pre_head" 1
+                  local rr_rc=$?
+                  if [ "$rr_rc" -ne 0 ]; then
+                    return "$rr_rc"
+                  fi
+                else
+                  if [ -n "${REVIEW_MODEL:-}" ]; then
+                    fix_rev=$(jq -r --arg rm "$REVIEW_MODEL" 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent" and (.input.model // "") == $rm) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
+                  else
+                    fix_rev=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "$fix_log" 2>/dev/null | wc -l | tr -d ' ')
+                  fi
+                  if [ "${fix_rev:-0}" -eq 0 ]; then
+                    local warn="。⚠ 起こし直しでコードが変わったのに ${REVIEW_MODEL:-レビュー} のエージェントを呼んでいない"
+                    printf "%s\n" "$warn" >> "$lane_dir/review_warn"
+                    printf "%s" "$(cat "$lane_dir/extra" 2>/dev/null)$warn" > "$lane_dir/extra"
+                    printf "STOP: %s 起こし直しでコードが変わったのに %s のエージェントを呼んでいない（監督が見る）\n" "$item" "${REVIEW_MODEL:-レビュー}" > "$lane_dir/state"
+                    restore_saved_pub "$lane_dir"
+                    return 2
+                  fi
+                fi
+              fi
+            fi
+
             # 起こし直しが CONTINUE で終わったので優先権を立てて取り込みへ
             echo 1 > "$lane_dir/fix_priority" ;;
           *)
@@ -986,26 +1028,372 @@ git rebase main で載せ直し、${test_desc}。衝突を解いて（直して�
   done
 }
 
+# 独立 Codex レビューゲート（merge.lock の外で実行）。
+# 引数：n item [scope=full|fix_diff] [base_override] [max_cycles_override]
+# 戻り値：
+#   0 = PASS（またはレビュー不要でスキップ）
+#   2 = STOP（phase=review_stopped または HOLD を記録済み）
+#   3 = stop 印で中断（stop_paused を立て phase=reviewing のまま）
+#   4 = 一時失敗／修正途中落ち（FAIL → backoff へ）
+review_gate_lane() {
+  local n=$1 item=$2 scope=${3:-full} base_override=${4:-} max_cycles=${5:-${REVIEW_MAX_FIX_CYCLES:-2}}
+  local lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" work_tmp="$DIR/lanes/$1/work"
+  local rb=$(cat "$lane_dir/review_backend" 2>/dev/null)
+  [ -n "$rb" ] || rb="${REVIEW_BACKEND:-claude}"
+  [ "$rb" = "codex" ] || return 0
+
+  local cur_ph=$(cat "$lane_dir/phase" 2>/dev/null)
+  if [ "$cur_ph" = "review_stopped" ]; then
+    return 2
+  fi
+
+  local line=$(cat "$lane_dir/line" 2>/dev/null)
+  local model=$(cat "$lane_dir/model" 2>/dev/null)
+  [ -n "$model" ] || model="$MODEL"
+  local head_sha base_sha git_rc
+  head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null); git_rc=$?
+  if [ "$git_rc" -ne 0 ] || [ -z "$head_sha" ]; then
+    printf "STOP: %s Codex レビュー前に HEAD を取得できなかった\n" "$item" > "$lane_dir/state"
+    restore_saved_pub "$lane_dir"
+    echo review_stopped > "$lane_dir/phase"
+    return 2
+  fi
+  base_sha=$(git -C "$wt" merge-base HEAD main 2>/dev/null); git_rc=$?
+  if [ "$git_rc" -ne 0 ] || [ -z "$base_sha" ]; then
+    printf "STOP: %s Codex レビュー前に merge-base を取得できなかった\n" "$item" > "$lane_dir/state"
+    restore_saved_pub "$lane_dir"
+    echo review_stopped > "$lane_dir/phase"
+    return 2
+  fi
+
+  if [ "$scope" = "full" ]; then
+    local passed_head=$(cat "$lane_dir/review_passed_head" 2>/dev/null)
+    if [ -n "$passed_head" ] && [ "$passed_head" = "$head_sha" ]; then
+      [ -s "$lane_dir/state" ] || printf "CONTINUE\n" > "$lane_dir/state"
+      restore_saved_pub "$lane_dir"
+      return 0
+    fi
+    if [ -z "$CODE_PATHS" ]; then
+      echo "$head_sha" > "$lane_dir/review_passed_head"
+      return 0
+    fi
+    local diff_out diff_rc
+    diff_out=$(git -C "$wt" diff --name-only "${base_sha}..${head_sha}" -- ${=CODE_PATHS} 2>/dev/null)
+    diff_rc=$?
+    if [ "$diff_rc" -ne 0 ]; then
+      printf "STOP: %s CODE_PATHS の差分取得に失敗した（rc=%s・CODE_PATHS=%s）\n" "$item" "$diff_rc" "$CODE_PATHS" > "$lane_dir/state"
+      restore_saved_pub "$lane_dir"
+      echo review_stopped > "$lane_dir/phase"
+      return 2
+    fi
+    if [ -z "$diff_out" ]; then
+      echo "$head_sha" > "$lane_dir/review_passed_head"
+      return 0
+    fi
+  fi
+
+  mkdir -p "$DIR/review" "$work_tmp"
+  local local_cycles=0 local_round=0 total_rounds_persisted=0
+  local prev_json="" prev_head=""
+  local ckpt="$lane_dir/review_checkpoint.json"
+  if [ "$scope" = "full" ]; then
+    local_cycles=$(cat "$lane_dir/review_fix_cycles" 2>/dev/null)
+    [[ "$local_cycles" == <-> ]] || local_cycles=0
+    if [ -f "$ckpt" ]; then
+      local ck_vals
+      ck_vals=$(jq -r '[(.round // 0 | tostring), (.total_rounds // .round // 0 | tostring), (.last_json // ""), (.last_head // "")] | @tsv' "$ckpt" 2>/dev/null)
+      if [ $? -ne 0 ] || [ -z "$ck_vals" ]; then
+        printf "STOP: %s review_checkpoint.json が壊れているため安全側で停止した\n" "$item" > "$lane_dir/state"
+        restore_saved_pub "$lane_dir"
+        echo review_stopped > "$lane_dir/phase"
+        return 2
+      fi
+      IFS=$'\t' read -r local_round total_rounds_persisted prev_json prev_head <<< "$ck_vals"
+      [[ "$local_round" == <-> ]] || local_round=0
+      [[ "$total_rounds_persisted" == <-> ]] || total_rounds_persisted=$local_round
+    fi
+  else
+    prev_head="$base_override"
+    total_rounds_persisted=$(cat "$lane_dir/review_rounds" 2>/dev/null)
+    [[ "$total_rounds_persisted" == <-> ]] || total_rounds_persisted=0
+  fi
+
+  # phase=review_fixing からの復旧：既存 STOP を失わず、未完了の修正だけを専用プロンプトで再開する
+  local resume_fix_now=0
+  if [ "$scope" = "full" ] && [ "$cur_ph" = "review_fixing" ]; then
+    local rf_st=$(head -1 "$lane_dir/state" 2>/dev/null)
+    case "$rf_st" in
+      "STOP: 要承認"*|"STOP:要承認"*)
+        save_state_meta "$lane_dir" ;;
+      STOP*)
+        restore_saved_pub "$lane_dir"
+        echo review_stopped > "$lane_dir/phase"
+        return 2 ;;
+      CONTINUE*|DONE*)
+        # 修正 Claude が完了した直後に落ちた場合：未コミット残りを退避し、確認レビューへ進む
+        if [ -n "$prev_head" ] && { [ "$head_sha" != "$prev_head" ] || [ -s "$lane_dir/review_rebuttal.md" ]; }; then
+          if [ "$local_cycles" -lt "$local_round" ]; then
+            local_cycles=$local_round
+            echo "$local_cycles" > "$lane_dir/review_fix_cycles"
+          fi
+        fi ;;
+      *)
+        # 修正途中で落ちた場合：保存済み prev_json があれば同じ blocking 指摘で修正を再開する
+        if [ -n "$prev_json" ] && [ -f "$prev_json" ]; then
+          resume_fix_now=1
+        fi ;;
+    esac
+  fi
+
+  while true; do
+    local out_json="$prev_json"
+    if [ "$resume_fix_now" -eq 0 ]; then
+      if [ -e "$STOPFLAG" ]; then
+        echo reviewing > "$lane_dir/phase"
+        echo 1 > "$lane_dir/stop_paused"
+        return 3
+      fi
+
+      head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null); git_rc=$?
+      base_sha=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+      if [ "$git_rc" -ne 0 ] || [ -z "$head_sha" ] || [ -z "$base_sha" ]; then
+        printf "STOP: %s Codex レビュー中に git リビジョンを取得できなかった\n" "$item" > "$lane_dir/state"
+        restore_saved_pub "$lane_dir"
+        echo review_stopped > "$lane_dir/phase"
+        return 2
+      fi
+      local next_round=$((local_round + 1))
+      local total_rev_num=$((total_rounds_persisted + 1))
+
+      echo reviewing > "$lane_dir/phase"
+      rm -f "$lane_dir/stop_paused"
+
+      local rev_ts=$(date +%Y%m%d-%H%M%S)
+      out_json="$DIR/review/${rev_ts}-L${n}-rev${total_rev_num}.json"
+      local out_jsonl="$DIR/review/${rev_ts}-L${n}-rev${total_rev_num}.jsonl"
+      local rev_args=(
+        run
+        --wt "$wt"
+        --base "$base_sha"
+        --head "$head_sha"
+        --item "$item"
+        --line "$line"
+        --round "$next_round"
+        --total-rounds "$total_rev_num"
+        --out-json "$out_json"
+        --out-jsonl "$out_jsonl"
+        --code-paths "${CODE_PATHS:-}"
+        --scope "$scope"
+        --timeout "${REVIEW_TIMEOUT:-600}"
+        --usage-tsv "$DIR/review-usage.tsv"
+        --lane "$n"
+      )
+      [ "$scope" = "full" ] && rev_args+=(--checkpoint "$ckpt")
+      [ -n "${CODEX_MODEL:-}" ] && rev_args+=(--model "$CODEX_MODEL")
+      [ -n "${CODEX_EFFORT:-}" ] && rev_args+=(--effort "$CODEX_EFFORT")
+      [ -n "${REVIEW_PROMPT_FILE:-}" ] && rev_args+=(--prompt-file "$REVIEW_PROMPT_FILE")
+      [ -n "$prev_json" ] && [ -f "$prev_json" ] && rev_args+=(--prev-json "$prev_json")
+      [ -n "$prev_head" ] && rev_args+=(--prev-head "$prev_head")
+      [ -s "$lane_dir/review_rebuttal.md" ] && rev_args+=(--rebuttal-file "$lane_dir/review_rebuttal.md")
+
+      echo "[レーン$n] $item Codex レビュー開始（${next_round}回目・scope=${scope}）→ $out_json"
+      "$REV" "${rev_args[@]}" &
+      CPID=$!
+      wait "$CPID"
+      local rrc=$?
+      CPID=""
+
+      if [ "$rrc" -eq 20 ]; then
+        write_hold "$n" "$item" "Codex レビュー後に作業ツリーが変化した（read-only 逸脱）"
+        return 2
+      elif [ "$rrc" -eq 11 ]; then
+        return 4
+      elif [ "$rrc" -eq 12 ] || { [ "$rrc" -ne 0 ] && [ "$rrc" -ne 10 ]; }; then
+        printf "STOP: %s Codex レビューの実行に失敗した（rc=%s・%s）\n" "$item" "$rrc" "$out_jsonl" > "$lane_dir/state"
+        restore_saved_pub "$lane_dir"
+        echo review_stopped > "$lane_dir/phase"
+        return 2
+      fi
+
+      local_round=$next_round
+      total_rounds_persisted=$total_rev_num
+      echo "$total_rev_num" > "$lane_dir/review_rounds"
+      prev_json="$out_json"
+      prev_head="$head_sha"
+      rm -f "$lane_dir/review_rebuttal.md"
+      "$REV" collect-separate-bugs --acc "$lane_dir/review_separate_bugs.json" --from-json "$out_json"
+
+      if [ "$rrc" -eq 0 ]; then
+        echo "$head_sha" > "$lane_dir/review_passed_head"
+        [ -s "$lane_dir/state" ] || printf "CONTINUE\n" > "$lane_dir/state"
+        restore_saved_pub "$lane_dir"
+        if [ -s "$lane_dir/review_separate_bugs.json" ] && [ ! -f "$lane_dir/review_separate_bugs_applied" ]; then
+          local sep_msg
+          sep_msg=$("$REV" apply-separate-bugs --acc "$lane_dir/review_separate_bugs.json" --mode "${REVIEW_SEPARATE_BUGS:-handover}" --max "${REVIEW_SEPARATE_BUGS_MAX:-2}" --lane-dir "$lane_dir" --item "$item" 2>/dev/null)
+          touch "$lane_dir/review_separate_bugs_applied"
+          [ -n "$sep_msg" ] && printf "%s。%s" "$(cat "$lane_dir/extra" 2>/dev/null)" "$sep_msg" > "$lane_dir/extra"
+        fi
+        if [ "$scope" = "full" ]; then
+          local rev_sum
+          rev_sum=$("$REV" summary --json "$out_json" --acc "$lane_dir/review_separate_bugs.json" --rounds "$total_rev_num" --mode pass 2>/dev/null)
+          [ -n "$rev_sum" ] && printf "%s。%s" "$(cat "$lane_dir/extra" 2>/dev/null)" "$rev_sum" > "$lane_dir/extra"
+        fi
+        return 0
+      fi
+    fi
+    resume_fix_now=0
+
+    # rrc == 10（blocking 指摘あり）または review_fixing 再開
+    if [ "$local_cycles" -ge "$max_cycles" ]; then
+      local b_first
+      b_first=$("$REV" summary --json "$out_json" --mode blocking 2>/dev/null)
+      printf "STOP: %s Codex レビューの blocking 指摘が %s 回の修正でも残った（%s）\n" "$item" "$local_cycles" "${b_first:-詳細は $out_json}" > "$lane_dir/state"
+      restore_saved_pub "$lane_dir"
+      echo review_stopped > "$lane_dir/phase"
+      return 2
+    fi
+
+    if [ -e "$STOPFLAG" ]; then
+      echo reviewing > "$lane_dir/phase"
+      echo 1 > "$lane_dir/stop_paused"
+      return 3
+    fi
+
+    local sid=$(cat "$lane_dir/session" 2>/dev/null)
+    if [ -z "$sid" ]; then
+      printf "STOP: %s session_id がなく Codex レビュー指摘の修正に起こし直しできない\n" "$item" > "$lane_dir/state"
+      restore_saved_pub "$lane_dir"
+      echo review_stopped > "$lane_dir/phase"
+      return 2
+    fi
+
+    local next_cycle=$((local_cycles + 1))
+    local fix_model="$model"
+    if [ "$next_cycle" -ge 2 ] && [ -n "${REVIEW_FIX_MODEL:-}" ]; then
+      fix_model="$REVIEW_FIX_MODEL"
+    fi
+    local fix_prompt
+    fix_prompt=$("$REV" format-fix-prompt --json "$out_json" --item "$item" --lane-dir "$lane_dir" --cycle "$next_cycle" --max-cycles "$max_cycles")
+
+    save_state_meta "$lane_dir"
+    echo review_fixing > "$lane_dir/phase"
+    rm -f "$lane_dir/state"
+
+    local fix_start=$(date '+%m/%d %H:%M')
+    local fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix-rev${total_rounds_persisted}.jsonl"
+    echo "[レーン$n] $item Codex 指摘修正（${next_cycle}/${max_cycles}回目・$fix_model・--resume $sid）→ $fix_log"
+    ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" \
+        --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
+    CPID=$!
+    watchdog "$CPID" "$fix_log" &
+    WPID=$!
+    wait "$CPID"; local fix_rc=$?
+    kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+    CPID=""; WPID=""
+    echo "$fix_rc" > "$lane_dir/rc"
+    echo "$fix_log" >> "$lane_dir/logs"
+
+    grep '"type":"result"' "$fix_log" 2>/dev/null | tail -1 | jq -r '.result // ""' 2>/dev/null
+
+    local fix_st=$(head -1 "$lane_dir/state" 2>/dev/null)
+    if [ -n "$fix_st" ]; then
+      save_state_meta "$lane_dir"
+      restore_saved_pub "$lane_dir"
+    fi
+    printf "%s\t%s\t%s\t%s\n" "$fix_start" "$fix_model" "$fix_log" "RFIX:${fix_st%% *}" >> "$lane_dir/fix_logs"
+
+    case "$fix_st" in
+      STOP*)
+        echo review_stopped > "$lane_dir/phase"
+        return 2 ;;
+      CONTINUE*|DONE*)
+        local_cycles=$next_cycle
+        if [ "$scope" = "full" ]; then
+          echo "$local_cycles" > "$lane_dir/review_fix_cycles"
+        fi
+        # 修正で未コミット残りが出たら一時退避して作業ツリーを clean にしてから確認レビューへ
+        if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+          if [ -n "${TEMP_STASH:-}" ]; then
+            write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態でレビュー修正にも未コミット残りが発生した"
+            return 2
+          fi
+          git -C "$wt" add -A >/dev/null 2>&1
+          local new_ts=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
+          if [ -z "$new_ts" ]; then
+            write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
+            return 2
+          fi
+          TEMP_STASH="$new_ts"
+          printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
+          git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+        fi ;;
+      *)
+        return 4 ;;
+    esac
+  done
+}
+
 # コミットがあるときの取り込み＋後処理（leftover は取り込み成功後にのみ作る）
 commit_and_merge_phase() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" item=$2
   save_state_meta "$lane_dir"
   TEMP_STASH=$(cat "$lane_dir/temp_stash" 2>/dev/null)
-  if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
-    if [ -n "$TEMP_STASH" ]; then
-      write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で作業ツリーにも未コミット残りがある"
-      echo finished > "$lane_dir/phase"
-      return 0
+
+  # レビュー停止後にクラッシュ復旧した場合：再レビュー・マージせず退避だけを完遂する
+  local pre_ph=$(cat "$lane_dir/phase" 2>/dev/null)
+  if [ "$pre_ph" != "review_stopped" ]; then
+    if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+      if [ -n "$TEMP_STASH" ]; then
+        write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で作業ツリーにも未コミット残りがある"
+        echo finished > "$lane_dir/phase"
+        return 0
+      fi
+      git -C "$wt" add -A >/dev/null 2>&1
+      TEMP_STASH=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
+      if [ -z "$TEMP_STASH" ]; then
+        write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
+        echo finished > "$lane_dir/phase"
+        return 0
+      fi
+      printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
+      git -C "$wt" reset --hard HEAD >/dev/null 2>&1
     fi
-    git -C "$wt" add -A >/dev/null 2>&1
-    TEMP_STASH=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
-    if [ -z "$TEMP_STASH" ]; then
-      write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
-      echo finished > "$lane_dir/phase"
-      return 0
+  fi
+
+  review_gate_lane "$n" "$item" full "" "${REVIEW_MAX_FIX_CYCLES:-2}"
+  local rrc=$?
+  # 安全ガード：要承認以外の STOP が state に残っていれば絶対にマージへ進ませない
+  if [ "$rrc" -eq 0 ]; then
+    local post_rev_st=$(head -1 "$lane_dir/state" 2>/dev/null)
+    case "$post_rev_st" in
+      "STOP: 要承認"*|"STOP:要承認"*) ;;
+      STOP*)
+        echo review_stopped > "$lane_dir/phase"
+        rrc=2 ;;
+    esac
+  fi
+  if [ "$rrc" -eq 3 ]; then
+    return 0
+  elif [ "$rrc" -eq 4 ]; then
+    return 0
+  elif [ "$rrc" -ne 0 ]; then
+    rm -f "$lane_dir/fix_priority"
+    if [ ! -f "$lane_dir/HOLD" ]; then
+      abort_rebase_if_any "$wt"
+      if [ -n "$TEMP_STASH" ]; then
+        if ! git -C "$wt" stash apply "$TEMP_STASH" >/dev/null 2>&1; then
+          write_hold "$n" "$item" "レビュー停止後に未コミット残りを戻せなかった（temp_stash: $TEMP_STASH）"
+          echo finished > "$lane_dir/phase"
+          return 0
+        fi
+        rm -f "$lane_dir/temp_stash"
+      fi
+      if ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+        write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
+      fi
     fi
-    printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
-    git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+    echo finished > "$lane_dir/phase"
+    return 0
   fi
 
   merge_and_fix_lane "$n"
@@ -1091,6 +1479,17 @@ run_lane_worker() {
   case "$MO" in opus|sonnet|haiku) M=$MO ;; esac
   echo "$M" > "$lane_dir/model"
 
+  local RB=""
+  [ "$mode" = "resume" ] && RB=$(cat "$lane_dir/review_backend" 2>/dev/null)
+  if [ "$RB" != "claude" ] && [ "$RB" != "codex" ]; then
+    RB="${REVIEW_BACKEND:-claude}"
+    case "$line" in
+      *"[レビュー:codex]"*|*"[Review:codex]"*) RB=codex ;;
+      *"[レビュー:claude]"*|*"[Review:claude]"*) RB=claude ;;
+    esac
+  fi
+  echo "$RB" > "$lane_dir/review_backend"
+
   local START=$(date '+%m/%d %H:%M')
   echo "$START" > "$lane_dir/start"
   local LOG="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}.jsonl"
@@ -1115,6 +1514,10 @@ run_lane_worker() {
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
 - 新しく足す項目に使う番号：${newnums:-なし}（Q の番号が足りなければ Q?1・Q?2 の形で書く。${counter_hint}）
 - 使える排他の名前（[排他:名前]）：$excl_desc"
+  if [ "$RB" = "codex" ]; then
+    PROMPT="$PROMPT
+- レビュー方針：この項目はコミット後に agent-relay が Codex で自動レビューするため、この会話内でレビュー用の Agent / Task は呼ばない。"
+  fi
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
@@ -1124,8 +1527,10 @@ run_lane_worker() {
     fi
   fi
 
-  echo "[レーン$n] $item（$M）開始 $START → $LOG（途中は agent-relay $NAME watch）"
-  ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
+  local EXT_REV=0
+  [ "$RB" = "codex" ] && EXT_REV=1
+  echo "[レーン$n] $item（$M・review:$RB）開始 $START → $LOG（途中は agent-relay $NAME watch）"
+  ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
       --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
   watchdog "$CPID" "$LOG" &
@@ -1168,24 +1573,26 @@ run_lane_worker() {
 
   local EXTRA=""
   if [ -n "$CODE_PATHS" ] && [ "$COMMITS" -gt 0 ] && [ -n "$(git -C "$wt" diff --name-only "${BASE}..HEAD" -- ${=CODE_PATHS})" ]; then
-    local NREV=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "${log_files[@]}" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "${NREV:-0}" -eq 0 ]; then
-      EXTRA="。⚠ コードを変えたのにレビューのエージェントを呼んでいない"
-      printf "%s\n" "$EXTRA" > "$lane_dir/review_warn"
-      ST="STOP: $item コードを変えたのにレビューのエージェントを呼んでいない（監督が見る）"
-      local PUB_TAIL=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
-      printf "%s\n" "$ST" > "$lane_dir/state"
-      [ -n "$PUB_TAIL" ] && printf "%s\n" "$PUB_TAIL" >> "$lane_dir/state"
-    fi
-    if [ -n "${REVIEW_MODEL:-}" ]; then
-      local NOTM=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent") | (.input.model // "既定")' "${log_files[@]}" 2>/dev/null | grep -vx "$REVIEW_MODEL" | sort | uniq -c | tr '\n' ' ')
-      [ -n "$NOTM" ] && EXTRA="${EXTRA}。⚠ $REVIEW_MODEL 以外でレビュー等を呼んだ：$NOTM"
+    if [ "$RB" = "claude" ]; then
+      local NREV=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and (.name=="Agent" or .name=="Task")) | .name' "${log_files[@]}" 2>/dev/null | wc -l | tr -d ' ')
+      if [ "${NREV:-0}" -eq 0 ]; then
+        EXTRA="。⚠ コードを変えたのにレビューのエージェントを呼んでいない"
+        printf "%s\n" "$EXTRA" > "$lane_dir/review_warn"
+        ST="STOP: $item コードを変えたのにレビューのエージェントを呼んでいない（監督が見る）"
+        local PUB_TAIL=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
+        printf "%s\n" "$ST" > "$lane_dir/state"
+        [ -n "$PUB_TAIL" ] && printf "%s\n" "$PUB_TAIL" >> "$lane_dir/state"
+      fi
+      if [ -n "${REVIEW_MODEL:-}" ]; then
+        local NOTM=$(jq -r 'select(.type=="assistant" and .parent_tool_use_id==null) | .message.content[]? | select(.type=="tool_use" and .name=="Agent") | (.input.model // "既定")' "${log_files[@]}" 2>/dev/null | grep -vx "$REVIEW_MODEL" | sort | uniq -c | tr '\n' ' ')
+        [ -n "$NOTM" ] && EXTRA="${EXTRA}。⚠ $REVIEW_MODEL 以外でレビュー等を呼んだ：$NOTM"
+      fi
     fi
     if [ -n "$FLOW_PATTERN" ] && ! jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Bash") | .input.command' "${log_files[@]}" 2>/dev/null | grep -Eq "$FLOW_PATTERN"; then
       EXTRA="${EXTRA}。⚠ アプリを起動してふつうの流れを通していない"
     fi
   fi
-  if [ -n "${REVIEW_MODEL:-}" ] && [[ "${REVIEW_MAX_ROUNDS:-}" == <-> ]] && [ "$REVIEW_MAX_ROUNDS" -gt 0 ]; then
+  if [ "$RB" = "claude" ] && [ -n "${REVIEW_MODEL:-}" ] && [[ "${REVIEW_MAX_ROUNDS:-}" == <-> ]] && [ "$REVIEW_MAX_ROUNDS" -gt 0 ]; then
     local REV_ROUNDS=$("$OPS" count-review-rounds "$REVIEW_MODEL" "${log_files[@]}" 2>/dev/null)
     if [[ "${REV_ROUNDS:-}" == <-> ]] && [ "$REV_ROUNDS" -gt "$REVIEW_MAX_ROUNDS" ]; then
       EXTRA="${EXTRA}。⚠ レビューを ${REV_ROUNDS} 回行った（${REVIEW_MAX_ROUNDS}回目で止まらなかった。監督が見る）"
@@ -1289,9 +1696,9 @@ reap_lane() {
   local n=$1 lane_dir="$DIR/lanes/$1"
   local ph=$(cat "$lane_dir/phase" 2>/dev/null)
 
-  # 取り込み待ち中に stop 印で抜けた場合：phase=merging と item と作業ツリーを残して止まる
-  if [ "$ph" = "merging" ]; then
-    rm -f "$lane_dir/waiting_merge"
+  # 取り込み待ち・レビュー中に stop 印で抜けた場合：phase と item と作業ツリーを残して止まる
+  if [ "$ph" = "merging" ] || [ -f "$lane_dir/stop_paused" ]; then
+    rm -f "$lane_dir/waiting_merge" "$lane_dir/stop_paused"
     DRAINING=1
     STOP_EXIT=4
     STOP_REASON="CONTINUE"
@@ -1315,6 +1722,10 @@ reap_lane() {
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   restore_saved_pub "$lane_dir"
   local st=$(head -1 "$lane_dir/state" 2>/dev/null)
+  # reviewing / review_fixing のまま抜けた（一時失敗・途中落ち）ときは前の CONTINUE を誤って完了扱いしない
+  if { [ "$ph" = "reviewing" ] || [ "$ph" = "review_fixing" ]; } && [ ! -f "$lane_dir/HOLD" ]; then
+    st=""
+  fi
   local pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
   local log=$(cat "$lane_dir/log" 2>/dev/null)
   local model=$(cat "$lane_dir/model" 2>/dev/null)
@@ -1524,11 +1935,13 @@ for n in $(seq 1 "$LANES"); do
       merged|finished)
         echo "[レーン$n] 前の回の終わった項目を後始末する（$(cat "$lane_dir/item")）"
         reap_lane "$n" ;;
-      merging)
+      merging|reviewing|review_fixing|review_stopped)
         if [ -e "$STOPFLAG" ]; then
-          echo "[レーン$n] stop の印があるので、前の回の取り込み再開は見送る（$(cat "$lane_dir/item")）"
+          echo "[レーン$n] stop の印があるので、前の回の${ph}再開は見送る（$(cat "$lane_dir/item")）"
+        elif [ -s "$DIR/backoff" ] && [ "$(date +%s)" -lt "$(cat "$DIR/backoff" 2>/dev/null || echo 0)" ]; then
+          echo "[レーン$n] backoff 中のため、前の回の${ph}再開は backoff 明けに行う（$(cat "$lane_dir/item")）"
         else
-          echo "[レーン$n] 前の回の取り込みをやり直す（$(cat "$lane_dir/item")）"
+          echo "[レーン$n] 前の回の${ph}をやり直す（$(cat "$lane_dir/item")）"
           run_lane_worker "$n" merge_only &
           w_pid=$!
           LANE_PID[$n]=$w_pid
@@ -1671,8 +2084,13 @@ while true; do
       # 起動時の引き継ぎ／backoff 待ちだった途中項目があれば、そのまま続きから再開
       if [ -s "$lane_dir/item" ]; then
         LAST_BARRIER_KEY=""
+        resume_ph=$(cat "$lane_dir/phase" 2>/dev/null)
+        resume_mode=resume
+        if [ "$resume_ph" = "reviewing" ] || [ "$resume_ph" = "review_fixing" ] || [ "$resume_ph" = "review_stopped" ] || [ "$resume_ph" = "merging" ]; then
+          resume_mode=merge_only
+        fi
         DISPATCHED=$((DISPATCHED + 1))
-        run_lane_worker "$n" resume &
+        run_lane_worker "$n" "$resume_mode" &
         w_pid=$!
         LANE_PID[$n]=$w_pid
         echo "$w_pid" > "$lane_dir/pid"

@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+"""agent-relay 用の独立 Codex レビュー実行・判定・起票ヘルパー。
+
+サブコマンド：
+  relay-review run ...                  codex exec を read-only で実行し、スキーマ検証・判定する
+  relay-review format-fix-prompt ...    blocking 指摘から Claude 起こし直し用プロンプトを作る
+  relay-review collect-separate-bugs ... ラウンドの separate_bugs を重複排除して蓄積する
+  relay-review apply-separate-bugs ...  蓄積した separate_bugs を handover / new_md / log へ反映する
+  relay-review summary ...              通知・STOP メッセージ向けの短い要約を出す
+
+終了コード（run）：
+   0 = PASS（blocking 0 件かつ前ラウンド未解消なし）
+  10 = FIX（blocking 1 件以上、または前ラウンド未解消あり）
+  11 = TRANSIENT_ERR（タイムアウト・無進捗・レート制限・一時障害 → backoff 候補）
+  12 = FATAL_ERR（バイナリ不在・認証エラー・設定ミス・継続不能エラー → STOP）
+  20 = DIRTY_WT（read-only 逸脱で worktree が変化した → HOLD）
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import pathlib
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+
+SCHEMA_VERSION = 1
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+MAX_DIFF_PREVIEW_CHARS = 12000
+
+REVIEW_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version",
+        "verdict",
+        "blocking",
+        "previous_blocking_status",
+        "separate_bugs",
+        "notes",
+        "summary",
+    ],
+    "properties": {
+        "schema_version": {"type": "integer", "const": SCHEMA_VERSION},
+        "verdict": {"type": "string", "enum": ["pass", "request_changes"]},
+        "blocking": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "file", "line", "summary", "repro", "fix_hint"],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "file": {"type": "string", "minLength": 1},
+                    "line": {"type": "string"},
+                    "summary": {"type": "string", "minLength": 1},
+                    "repro": {"type": "string", "minLength": 1},
+                    "fix_hint": {"type": "string"},
+                },
+            },
+        },
+        "previous_blocking_status": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "status", "note"],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "status": {"type": "string", "enum": ["resolved", "unresolved"]},
+                    "note": {"type": "string"},
+                },
+            },
+        },
+        "separate_bugs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["priority", "title", "locator", "repro"],
+                "properties": {
+                    "priority": {"type": "string", "enum": ["high", "normal"]},
+                    "title": {"type": "string", "minLength": 1},
+                    "locator": {"type": "string", "minLength": 1},
+                    "repro": {"type": "string", "minLength": 1},
+                },
+            },
+        },
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+}
+
+TRANSIENT_PATTERNS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "usage limit",
+    "quota",
+    "overloaded",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "502",
+    "503",
+    "504",
+    "econnreset",
+    "econnrefused",
+    "etimedout",
+    "connection reset",
+    "connection refused",
+    "network error",
+    "timed out",
+    "timeout",
+    "stalled",
+    "try again",
+)
+
+FATAL_PATTERNS = (
+    "unauthorized",
+    "authentication",
+    "not logged in",
+    "login required",
+    "invalid api key",
+    "api key",
+    "unknown option",
+    "unexpected argument",
+    "unrecognized option",
+    "invalid value",
+    "invalid config",
+    "invalid option",
+    "invalid argument",
+    "error: invalid",
+    "usage:",
+    "no such file or directory",
+    "permission denied",
+    "model not found",
+    "invalid model",
+    "unsupported model",
+)
+
+
+def atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: pathlib.Path, obj: Any) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def run_git(wt: pathlib.Path, *args: str) -> Tuple[int, str, str]:
+    proc = subprocess.run(
+        ["git", "-C", str(wt), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace")
+    err = proc.stderr.decode("utf-8", errors="replace")
+    return proc.returncode, out, err
+
+
+def sanitize_single_line(text: str, max_len: int = 240) -> str:
+    s = " ".join(str(text).split())
+    # queue.md のタグ誤解釈（不正な [排他:...] や意図しない [要承認]・[仕切り]・[Opus] 等）を防ぐ
+    s = s.replace("[", "［").replace("]", "］")
+    if len(s) > max_len:
+        s = s[: max_len - 1] + "…"
+    return s
+
+
+def value_has_type(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return False
+
+
+def validate_instance(value: Any, schema: Dict[str, Any], loc: str = "$") -> List[str]:
+    errs: List[str] = []
+    expected = schema.get("type")
+    if expected is not None:
+        types = expected if isinstance(expected, list) else [expected]
+        if not any(value_has_type(value, t) for t in types):
+            return [f"{loc}: expected {types}, got {type(value).__name__}"]
+    if "const" in schema and value != schema["const"]:
+        errs.append(f"{loc}: does not match const {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        errs.append(f"{loc}: value {value!r} not in enum {schema['enum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            if req not in value:
+                errs.append(f"{loc}: missing required key {req!r}")
+        if schema.get("additionalProperties") is False:
+            for k in value:
+                if k not in props:
+                    errs.append(f"{loc}: unexpected key {k!r}")
+        for k, sub in props.items():
+            if k in value:
+                errs.extend(validate_instance(value[k], sub, f"{loc}.{k}"))
+    elif isinstance(value, list):
+        if "items" in schema:
+            for idx, item in enumerate(value):
+                errs.extend(validate_instance(item, schema["items"], f"{loc}[{idx}]"))
+    elif isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errs.append(f"{loc}: length < minLength({schema['minLength']})")
+    return errs
+
+
+def build_prompt(
+    wt: pathlib.Path,
+    base: str,
+    head: str,
+    item: str,
+    line: str,
+    round_num: int,
+    code_paths: List[str],
+    prompt_file: Optional[pathlib.Path],
+    prev_result: Optional[Dict[str, Any]],
+    prev_head: Optional[str],
+    rebuttal_text: str,
+    scope: str,
+) -> str:
+    _, log_out, _ = run_git(wt, "log", "--oneline", f"{base}..{head}")
+    diff_stat_args = ["diff", "--stat", f"{base}..{head}"]
+    if code_paths:
+        diff_stat_args.extend(["--", *code_paths])
+    _, stat_out, _ = run_git(wt, *diff_stat_args)
+
+    parts: List[str] = [
+        "あなたは独立したコードレビュアー（read-only）である。ファイルの編集・作成・git 操作での変更は一切行わない。",
+        "リポジトリ内の実ファイルと git diff を直接読んで確認した事実だけを根拠にし、指定された JSON Schema に厳密に従って日本語で回答する。",
+        "",
+        "## レビュー対象",
+        f"- 項目ID：{item}",
+        f"- 項目内容：{line}",
+        f"- ラウンド：{round_num}回目（scope={scope}）",
+        f"- 比較範囲：{base}..{head}",
+        f"- CODE_PATHS：{' '.join(code_paths) if code_paths else '（指定なし＝全変更）'}",
+        "",
+        "### コミット一覧（base..head）",
+        log_out.strip() or "（なし）",
+        "",
+        "### 変更ファイル統計（base..head）",
+        stat_out.strip() or "（なし）",
+    ]
+
+    if scope == "fix_diff" and prev_head:
+        _, fix_stat, _ = run_git(wt, "diff", "--stat", f"{prev_head}..{head}")
+        _, fix_patch, _ = run_git(wt, "diff", f"{prev_head}..{head}")
+        if len(fix_patch) > MAX_DIFF_PREVIEW_CHARS:
+            fix_patch = fix_patch[:MAX_DIFF_PREVIEW_CHARS] + "\n...（長いため省略。必要に応じて git diff で確認）"
+        parts.extend(
+            [
+                "",
+                f"### 今回の起こし直し（rebase / 検証失敗）による修正差分（{prev_head}..{head}）",
+                fix_stat.strip() or "（なし）",
+                "```diff",
+                fix_patch.strip(),
+                "```",
+            ]
+        )
+
+    if round_num >= 2 and prev_result is not None:
+        prev_blocking = prev_result.get("blocking") or []
+        parts.extend(
+            [
+                "",
+                "## 2回目以降の厳格ルール（後出し禁止）",
+                "- 今回の目的は「前回指摘した blocking 項目が解消されたか」と「今回の修正コミットで新たに壊した明確な回帰がないか」を確認することだけである。",
+                "- すべての前回 blocking ID について、`previous_blocking_status` に `resolved` または `unresolved` を必ず 1 件ずつ返すこと。",
+                "- 未解消（`unresolved`）の前回 blocking がある場合は、同じ ID を使って `blocking` にも残すこと。",
+                "- 新規に `blocking` を追加してよいのは、**今回の修正差分（prev_head..head）によって新しく入った明確な回帰**だけである。",
+                "- 1回目で見落とした既存差分や別箇所のバグに気づいた場合は、`blocking` ではなく必ず `separate_bugs` に入れること（今回の項目を無限に引き延ばさない）。",
+                "",
+                "### 前回の blocking 一覧",
+                json.dumps(prev_blocking, ensure_ascii=False, indent=2),
+            ]
+        )
+        if prev_head:
+            _, fix_stat, _ = run_git(wt, "diff", "--stat", f"{prev_head}..{head}")
+            _, fix_patch, _ = run_git(wt, "diff", f"{prev_head}..{head}")
+            if len(fix_patch) > MAX_DIFF_PREVIEW_CHARS:
+                fix_patch = fix_patch[:MAX_DIFF_PREVIEW_CHARS] + "\n...（長いため省略。必要に応じて git diff で確認）"
+            parts.extend(
+                [
+                    "",
+                    f"### 今回の修正差分（{prev_head}..{head}）",
+                    fix_stat.strip() or "（なし）",
+                    "```diff",
+                    fix_patch.strip(),
+                    "```",
+                ]
+            )
+        if rebuttal_text.strip():
+            parts.extend(
+                [
+                    "",
+                    "### 書き手（Claude）からの確認・反論メモ",
+                    "以下は書き手の主張である。鵜呑みにせず必ず実コードと突き合わせて妥当性を判定すること。",
+                    rebuttal_text.strip(),
+                ]
+            )
+
+    parts.extend(
+        [
+            "",
+            "## 分類基準（重要）",
+            "1. `blocking`（止める：この場で修正必須）",
+            "   - 今回の変更（base..head）に起因する明確なバグ・データ不整合／消失・セキュリティ欠陥・要件との明確な不一致・ビルド／テスト不能・既存機能の回帰 **のみ**。",
+            "   - 具体的な `file`・`line`・`repro`（入力・実行経路・壊れ方）を書けるものだけを入れる。",
+            "   - 推測・理論上の極端なエッジケース・命名や設計の好み・今回の項目スコープ外のリファクタ・既存コード由来の負債は **絶対に入れない**。",
+            "2. `separate_bugs`（別件起票：今の項目は止めない）",
+            "   - 変更箇所の周辺や既存コードで見つかった実害のあるバグ、または 2 回目以降で気づいた今回の修正と無関係な別箇所のバグ。",
+            "   - 具体的な `locator`（ファイル・関数・行）と `repro` を書ける実害バグだけを入れる。設計改善や好みは入れない。",
+            "   - すぐ直すべき深刻なバグは `priority: \"high\"`、それ以外は `\"normal\"`。",
+            "3. `notes`（ログメモ：止めない・起票しない）",
+            "   - 軽微な改善提案・リファクタ案・好みの範囲・追加テストのアイデアなど。",
+            "4. `verdict`",
+            "   - `blocking` が空で、かつ（2回目以降）`previous_blocking_status` に `unresolved` が 1 件もなければ `\"pass\"`。",
+            "   - それ以外は `\"request_changes\"`。",
+            "   - 1回目のときは `previous_blocking_status` を空配列 `[]` にする。",
+        ]
+    )
+
+    if prompt_file is not None and prompt_file.is_file():
+        custom = prompt_file.read_text(encoding="utf-8", errors="replace").strip()
+        if custom:
+            parts.extend(["", "## 案件固有のレビュー観点", custom])
+
+    return "\n".join(parts) + "\n"
+
+
+def codex_chunk_reports_progress(pending: bytes, chunk: bytes) -> Tuple[bytes, bool]:
+    lines = (pending + chunk).split(b"\n")
+    remainder = lines.pop()
+    progressed = False
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            ev = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(ev, dict):
+            ev_type = ev.get("type")
+            if ev_type in ("thread.started", "item.started", "item.completed", "turn.completed"):
+                progressed = True
+    return remainder, progressed
+
+
+def stop_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_codex_once(
+    cmd: List[str],
+    wt: pathlib.Path,
+    prompt_text: str,
+    idle_timeout: float,
+) -> Tuple[int, str, str, bool]:
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(wt),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=False,
+        bufsize=0,
+        start_new_session=True,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    terminated_by_signal = False
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal terminated_by_signal
+        terminated_by_signal = True
+        stop_process_group(proc)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        try:
+            proc.stdin.write(prompt_text.encode("utf-8"))
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        captured = {"stdout": bytearray(), "stderr": bytearray()}
+        pending = b""
+        stalled = False
+        last_progress = time.monotonic()
+
+        try:
+            while sel.get_map():
+                for key, _ in sel.select(timeout=0.25):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    stream = str(key.data)
+                    if len(captured["stdout"]) + len(captured["stderr"]) + len(chunk) <= MAX_CAPTURE_BYTES:
+                        captured[stream].extend(chunk)
+                    if stream == "stdout":
+                        pending, progressed = codex_chunk_reports_progress(pending, chunk)
+                        if progressed:
+                            last_progress = time.monotonic()
+                if proc.poll() is None and idle_timeout > 0 and (time.monotonic() - last_progress) >= idle_timeout:
+                    stalled = True
+                    stop_process_group(proc)
+                    break
+        finally:
+            sel.close()
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+            if proc.poll() is None and not terminated_by_signal:
+                proc.wait()
+
+        stdout = bytes(captured["stdout"]).decode("utf-8", errors="replace")
+        stderr = bytes(captured["stderr"]).decode("utf-8", errors="replace")
+        return proc.returncode if proc.returncode is not None else 1, stdout, stderr, stalled
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+
+
+def parse_codex_events(stdout: str) -> Tuple[Optional[str], Dict[str, int], bool]:
+    thread_id: Optional[str] = None
+    usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    completed = False
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "thread.started":
+            tid = ev.get("thread_id")
+            if isinstance(tid, str) and tid:
+                thread_id = tid
+        elif ev_type == "turn.completed":
+            completed = True
+            raw_u = ev.get("usage")
+            if isinstance(raw_u, dict):
+                for k in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                    val = raw_u.get(k, 0)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        usage[k] = val
+    return thread_id, usage, completed
+
+
+def classify_error(rc: int, stdout: str, stderr: str, stalled: bool, exc_msg: str = "") -> int:
+    if stalled:
+        return 11
+    haystack = f"{stderr}\n{stdout[-2000:]}\n{exc_msg}".lower()
+    for pat in TRANSIENT_PATTERNS:
+        if pat in haystack:
+            return 11
+    for pat in FATAL_PATTERNS:
+        if pat in haystack:
+            return 12
+    # rc=127（コマンド不在）や rc=2（clap/argparse の引数・設定エラー）は FATAL
+    if rc in (2, 127):
+        return 12
+    return 11
+
+
+def evaluate_verdict(
+    result: Dict[str, Any],
+    round_num: int,
+    prev_result: Optional[Dict[str, Any]],
+) -> Tuple[bool, List[str]]:
+    """PASS かどうかを判定する。安全側で未解消・未報告・重複矛盾の前回 blocking も検出する。"""
+    blocking = result.get("blocking") or []
+    unresolved_ids: List[str] = []
+    if round_num >= 2:
+        if prev_result is None:
+            raise ValueError("round >= 2 requires a valid prev_result")
+        prev_blocking = prev_result.get("blocking") or []
+        prev_ids = [str(b.get("id", "")).strip() for b in prev_blocking if str(b.get("id", "")).strip()]
+        seen_statuses: Dict[str, List[str]] = {}
+        for entry in result.get("previous_blocking_status") or []:
+            eid = str(entry.get("id", "")).strip()
+            est = str(entry.get("status", "")).strip()
+            if eid:
+                seen_statuses.setdefault(eid, []).append(est)
+        for pid in prev_ids:
+            statuses = seen_statuses.get(pid) or []
+            # 欠落・unresolved 混在・重複報告はいずれも安全側で未解消扱い
+            if not statuses or "unresolved" in statuses or len(statuses) > 1 or any(s != "resolved" for s in statuses):
+                unresolved_ids.append(pid)
+        for eid, statuses in seen_statuses.items():
+            if ("unresolved" in statuses or len(statuses) > 1) and eid not in unresolved_ids:
+                unresolved_ids.append(eid)
+    is_pass = (len(blocking) == 0) and (len(unresolved_ids) == 0)
+    return is_pass, unresolved_ids
+
+
+def append_review_usage(
+    tsv_path: pathlib.Path,
+    started_str: str,
+    item: str,
+    model: str,
+    round_num: int,
+    duration_sec: int,
+    usage: Dict[str, int],
+    verdict_label: str,
+    n_blocking: int,
+    n_separate: int,
+    lane: str,
+) -> None:
+    tsv_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = tsv_path.with_suffix(".tsv.lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            need_header = (not tsv_path.exists()) or tsv_path.stat().st_size == 0
+            with tsv_path.open("a", encoding="utf-8") as fh:
+                if need_header:
+                    fh.write(
+                        "開始\t項目\tモデル\tラウンド\t秒\t入力\tキャッシュ\t出力\t判定\tblocking\t別件バグ\tレーン\n"
+                    )
+                fh.write(
+                    f"{started_str}\t{item}\t{model or 'codex:default'}\t{round_num}\t{duration_sec}\t"
+                    f"{usage.get('input_tokens', 0)}\t{usage.get('cached_input_tokens', 0)}\t"
+                    f"{usage.get('output_tokens', 0)}\t{verdict_label}\t{n_blocking}\t{n_separate}\t{lane}\n"
+                )
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    wt = pathlib.Path(args.wt).resolve()
+    out_json = pathlib.Path(args.out_json)
+    out_jsonl = pathlib.Path(args.out_jsonl)
+    out_stderr = pathlib.Path(args.out_stderr) if args.out_stderr else out_jsonl.with_suffix(".stderr")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+    codex_bin = os.environ.get("CODEX_BIN") or "codex"
+    code_paths = [p for p in (args.code_paths or "").split() if p]
+    prompt_file = pathlib.Path(args.prompt_file) if args.prompt_file else None
+    prev_result: Optional[Dict[str, Any]] = None
+    if args.prev_json and pathlib.Path(args.prev_json).is_file():
+        try:
+            loaded_prev = json.loads(pathlib.Path(args.prev_json).read_text(encoding="utf-8"))
+            if isinstance(loaded_prev, dict):
+                prev_result = loaded_prev
+        except (OSError, json.JSONDecodeError):
+            prev_result = None
+    if args.round >= 2 and prev_result is None:
+        print(
+            f"round={args.round} だが有効な前ラウンド結果（--prev-json）がないため安全側で停止する",
+            file=sys.stderr,
+        )
+        return 12
+    rebuttal_text = ""
+    if args.rebuttal_file and pathlib.Path(args.rebuttal_file).is_file():
+        rebuttal_text = pathlib.Path(args.rebuttal_file).read_text(encoding="utf-8", errors="replace")
+
+    prompt_text = build_prompt(
+        wt=wt,
+        base=args.base,
+        head=args.head,
+        item=args.item,
+        line=args.line,
+        round_num=args.round,
+        code_paths=code_paths,
+        prompt_file=prompt_file,
+        prev_result=prev_result,
+        prev_head=args.prev_head or None,
+        rebuttal_text=rebuttal_text,
+        scope=args.scope,
+    )
+
+    _, status_before, _ = run_git(wt, "status", "--porcelain")
+    started_str = datetime.datetime.now().strftime("%m/%d %H:%M")
+    t0 = time.monotonic()
+
+    max_attempts = max(1, int(args.retries) + 1)
+    last_err_code = 11
+    last_err_msg = ""
+    total_usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    first_attempt_logs: Optional[Tuple[str, str]] = None
+
+    with tempfile.TemporaryDirectory(prefix="relay-review-") as td:
+        td_path = pathlib.Path(td)
+        schema_path = td_path / "schema.json"
+        atomic_write_json(schema_path, REVIEW_SCHEMA)
+
+        for attempt in range(1, max_attempts + 1):
+            result_tmp = td_path / f"result-{attempt}.json"
+            cmd = [
+                codex_bin,
+                "exec",
+                "--ephemeral",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "--json",
+                "--output-schema",
+                str(schema_path),
+                "--output-last-message",
+                str(result_tmp),
+                "--cd",
+                str(wt),
+            ]
+            if args.model:
+                cmd.extend(["--model", args.model])
+            if args.effort:
+                cmd.extend(["--config", f'model_reasoning_effort="{args.effort}"'])
+            cmd.append("-")
+
+            try:
+                rc, stdout, stderr, stalled = run_codex_once(cmd, wt, prompt_text, float(args.timeout))
+            except FileNotFoundError as exc:
+                last_err_msg = f"codex binary not found: {codex_bin} ({exc})"
+                print(last_err_msg, file=sys.stderr)
+                return 12
+            except PermissionError as exc:
+                last_err_msg = f"codex binary not executable: {codex_bin} ({exc})"
+                print(last_err_msg, file=sys.stderr)
+                return 12
+
+            # リトライが発生したときだけ各 attempt の生ログを .attemptN 付きで保存し、最新を out_jsonl/out_stderr に書く
+            if attempt == 1:
+                first_attempt_logs = (stdout, stderr)
+            else:
+                if first_attempt_logs is not None:
+                    atomic_write_text(
+                        out_jsonl.with_name(f"{out_jsonl.stem}.attempt1{out_jsonl.suffix}"),
+                        first_attempt_logs[0],
+                    )
+                    atomic_write_text(
+                        out_stderr.with_name(f"{out_stderr.stem}.attempt1{out_stderr.suffix}"),
+                        first_attempt_logs[1],
+                    )
+                    first_attempt_logs = None
+                atomic_write_text(
+                    out_jsonl.with_name(f"{out_jsonl.stem}.attempt{attempt}{out_jsonl.suffix}"),
+                    stdout,
+                )
+                atomic_write_text(
+                    out_stderr.with_name(f"{out_stderr.stem}.attempt{attempt}{out_stderr.suffix}"),
+                    stderr,
+                )
+            atomic_write_text(out_jsonl, stdout)
+            atomic_write_text(out_stderr, stderr)
+
+            _tid, attempt_usage, _completed = parse_codex_events(stdout)
+            for k in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                total_usage[k] += attempt_usage.get(k, 0)
+
+            _, status_after, _ = run_git(wt, "status", "--porcelain")
+            if status_after != status_before:
+                print(
+                    f"Codex レビュー後に作業ツリーが変化した（read-only 逸脱）：\n{status_after}",
+                    file=sys.stderr,
+                )
+                return 20
+
+            if stalled:
+                last_err_code = 11
+                last_err_msg = f"Codex レビューが無進捗タイムアウト（{args.timeout}秒）"
+                continue
+            if rc != 0:
+                last_err_code = classify_error(rc, stdout, stderr, stalled=False)
+                last_err_msg = f"codex exec failed (rc={rc}): {(stderr.strip() or stdout.strip())[-300:]}"
+                if last_err_code == 12:
+                    break
+                continue
+
+            if not result_tmp.is_file():
+                last_err_code = 11
+                last_err_msg = "codex exec did not write --output-last-message file"
+                continue
+
+            try:
+                parsed = json.loads(result_tmp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                last_err_code = 11
+                last_err_msg = f"invalid JSON from codex: {exc}"
+                continue
+
+            errs = validate_instance(parsed, REVIEW_SCHEMA)
+            if errs:
+                last_err_code = 11
+                last_err_msg = "schema validation failed: " + "; ".join(errs[:5])
+                continue
+
+            is_pass, unresolved_ids = evaluate_verdict(parsed, args.round, prev_result)
+
+            # 未解消の前ラウンド ID が blocking から漏れていた場合、安全側で補完する
+            if unresolved_ids:
+                existing_ids = {str(b.get("id", "")).strip() for b in parsed.get("blocking") or []}
+                prev_map = {
+                    str(b.get("id", "")).strip(): b
+                    for b in ((prev_result or {}).get("blocking") or [])
+                    if str(b.get("id", "")).strip()
+                }
+                for uid in unresolved_ids:
+                    if uid not in existing_ids:
+                        base_entry = prev_map.get(uid) or {}
+                        parsed["blocking"].append(
+                            {
+                                "id": uid,
+                                "file": base_entry.get("file", "不明"),
+                                "line": base_entry.get("line", ""),
+                                "summary": base_entry.get("summary", f"前回指摘 {uid} が未解消（または未報告・重複矛盾）"),
+                                "repro": base_entry.get("repro", "前ラウンドの blocking が解消された確認が取れなかった"),
+                                "fix_hint": base_entry.get("fix_hint", ""),
+                            }
+                        )
+            if not is_pass:
+                parsed["verdict"] = "request_changes"
+
+            atomic_write_json(out_json, parsed)
+            if args.checkpoint:
+                atomic_write_json(
+                    pathlib.Path(args.checkpoint),
+                    {
+                        "schema_version": 1,
+                        "round": args.round,
+                        "total_rounds": args.total_rounds if args.total_rounds > 0 else args.round,
+                        "last_json": str(out_json),
+                        "last_head": args.head,
+                        "verdict": "pass" if is_pass else "request_changes",
+                    },
+                )
+            duration_sec = max(0, int(round(time.monotonic() - t0)))
+            verdict_label = "REV:PASS" if is_pass else "REV:FIX"
+            if args.usage_tsv:
+                append_review_usage(
+                    tsv_path=pathlib.Path(args.usage_tsv),
+                    started_str=started_str,
+                    item=args.item,
+                    model=args.model or "codex:default",
+                    round_num=args.round,
+                    duration_sec=duration_sec,
+                    usage=total_usage,
+                    verdict_label=verdict_label,
+                    n_blocking=len(parsed.get("blocking") or []),
+                    n_separate=len(parsed.get("separate_bugs") or []),
+                    lane=str(args.lane or ""),
+                )
+            return 0 if is_pass else 10
+
+    duration_sec = max(0, int(round(time.monotonic() - t0)))
+    if args.usage_tsv:
+        append_review_usage(
+            tsv_path=pathlib.Path(args.usage_tsv),
+            started_str=started_str,
+            item=args.item,
+            model=args.model or "codex:default",
+            round_num=args.round,
+            duration_sec=duration_sec,
+            usage=total_usage,
+            verdict_label="REV:ERR",
+            n_blocking=0,
+            n_separate=0,
+            lane=str(args.lane or ""),
+        )
+    if last_err_msg:
+        print(last_err_msg, file=sys.stderr)
+    return last_err_code
+
+
+def cmd_format_fix_prompt(args: argparse.Namespace) -> int:
+    data = json.loads(pathlib.Path(args.json).read_text(encoding="utf-8"))
+    blocking = data.get("blocking") or []
+    lines = [
+        f"独立レビュー（Codex・修正サイクル {args.cycle}/{args.max_cycles} 回目）で、以下の止める指摘（blocking）が出た。",
+        "",
+        "## blocking 指摘一覧",
+    ]
+    for b in blocking:
+        bid = b.get("id", "?")
+        loc = b.get("file", "")
+        if b.get("line"):
+            loc = f"{loc}:{b['line']}"
+        lines.append(f"- [{bid}] {loc}：{b.get('summary', '')}")
+        if b.get("repro"):
+            lines.append(f"  - 再現・経路：{b['repro']}")
+        if b.get("fix_hint"):
+            lines.append(f"  - 直し方の案：{b['fix_hint']}")
+
+    lines.extend(
+        [
+            "",
+            "## 進め方",
+            "- 上の blocking 項目を1つずつ実コードで確認し、バグであれば直して関連テストを通し、このブランチへコミットする。",
+            "- スコープ外の別箇所のバグや軽微な改善案に手を出さず、上の blocking の解消に集中する。",
+            f"- もし Codex の明らかな誤読（実コードと食い違う指摘）がある場合は、無理に壊さず根拠（ファイル・行・実挙動）を `{args.lane_dir}/review_rebuttal.md` に書いてよい（次の確認レビューで Codex に渡る）。判断に迷う・直せない場合は STOP にする。",
+            "- レビューはコミット後に agent-relay が Codex で自動実行するため、この会話内でレビュー Agent は呼ばなくてよい。",
+            f"- 終わったら `{args.lane_dir}/state` の 1 行目を `CONTINUE` にして終わる（直せなければ `STOP: {args.item} <理由>`）。",
+        ]
+    )
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def cmd_collect_separate_bugs(args: argparse.Namespace) -> int:
+    acc_path = pathlib.Path(args.acc)
+    src_path = pathlib.Path(args.from_json)
+    acc: List[Dict[str, Any]] = []
+    if acc_path.is_file():
+        try:
+            loaded = json.loads(acc_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                acc = loaded
+        except (OSError, json.JSONDecodeError):
+            acc = []
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    incoming = src.get("separate_bugs") or []
+
+    seen = {
+        (sanitize_single_line(x.get("locator", ""), 120).lower(), sanitize_single_line(x.get("title", ""), 120).lower())
+        for x in acc
+        if isinstance(x, dict)
+    }
+    for bug in incoming:
+        if not isinstance(bug, dict):
+            continue
+        key = (
+            sanitize_single_line(bug.get("locator", ""), 120).lower(),
+            sanitize_single_line(bug.get("title", ""), 120).lower(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        acc.append(
+            {
+                "priority": "high" if bug.get("priority") == "high" else "normal",
+                "title": str(bug.get("title", "")).strip(),
+                "locator": str(bug.get("locator", "")).strip(),
+                "repro": str(bug.get("repro", "")).strip(),
+            }
+        )
+    atomic_write_json(acc_path, acc)
+    return 0
+
+
+def next_placeholder_q_num(new_md_path: pathlib.Path) -> int:
+    max_num = 900
+    if new_md_path.is_file():
+        text = new_md_path.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"Q\?(\d+)", text):
+            val = int(m.group(1))
+            if val > max_num:
+                max_num = val
+    return max_num + 1
+
+
+def cmd_apply_separate_bugs(args: argparse.Namespace) -> int:
+    acc_path = pathlib.Path(args.acc)
+    if not acc_path.is_file():
+        return 0
+    try:
+        bugs = json.loads(acc_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(bugs, list) or not bugs:
+        return 0
+
+    # high を優先して上限件数まで採用
+    ordered = sorted(bugs, key=lambda b: 0 if b.get("priority") == "high" else 1)
+    limit = max(0, int(args.max))
+    selected = ordered[:limit]
+    overflow = len(ordered) - len(selected)
+    mode = args.mode
+    lane_dir = pathlib.Path(args.lane_dir)
+
+    if mode == "log" or not selected:
+        if len(ordered) > 0:
+            sys.stdout.write(f"別件バグ {len(ordered)}件（ログのみ）\n")
+        return 0
+
+    if mode == "new_md":
+        new_md = lane_dir / "new.md"
+        q_num = next_placeholder_q_num(new_md)
+        out_lines: List[str] = []
+        for bug in selected:
+            title = sanitize_single_line(bug.get("title", ""), 100)
+            locator = sanitize_single_line(bug.get("locator", ""), 80)
+            repro = sanitize_single_line(bug.get("repro", ""), 140)
+            prefix = "先頭: " if bug.get("priority") == "high" else ""
+            out_lines.append(
+                f"{prefix}- Q?{q_num} （Codex指摘・{args.item}由来）{title}（{locator}：{repro}）"
+            )
+            q_num += 1
+        existing = new_md.read_text(encoding="utf-8", errors="replace") if new_md.is_file() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        atomic_write_text(new_md, existing + "\n".join(out_lines) + "\n")
+        msg = f"別件バグ {len(selected)}件を new.md へ起票"
+        if overflow > 0:
+            msg += f"（他 {overflow}件はログのみ）"
+        sys.stdout.write(msg + "\n")
+        return 0
+
+    if mode == "handover":
+        pub_lines: List[str] = []
+        for bug in selected:
+            prio = "高" if bug.get("priority") == "high" else "通常"
+            title = sanitize_single_line(bug.get("title", ""), 100)
+            locator = sanitize_single_line(bug.get("locator", ""), 80)
+            repro = sanitize_single_line(bug.get("repro", ""), 140)
+            pub_lines.append(f"REVIEW_BUG({args.item}/優先:{prio}): {title}（{locator}：{repro}）")
+        for fname in ("state", "saved_pub"):
+            target = lane_dir / fname
+            if fname == "state":
+                if not target.is_file():
+                    continue
+                cur = target.read_text(encoding="utf-8", errors="replace")
+                if cur and not cur.endswith("\n"):
+                    cur += "\n"
+                atomic_write_text(target, cur + "\n".join(pub_lines) + "\n")
+            else:
+                cur = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+                if cur and not cur.endswith("\n"):
+                    cur += "\n"
+                atomic_write_text(target, cur + "\n".join(pub_lines) + "\n")
+        msg = f"別件バグ {len(selected)}件を handover へ記録"
+        if overflow > 0:
+            msg += f"（他 {overflow}件はログのみ）"
+        sys.stdout.write(msg + "\n")
+        return 0
+
+    return 0
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    parts: List[str] = []
+    if args.rounds:
+        parts.append(f"Codexレビュー {args.rounds}回")
+    n_notes = 0
+    first_blocking = ""
+    if args.json and pathlib.Path(args.json).is_file():
+        try:
+            d = json.loads(pathlib.Path(args.json).read_text(encoding="utf-8"))
+            n_notes = len(d.get("notes") or [])
+            blocking = d.get("blocking") or []
+            if blocking:
+                b0 = blocking[0]
+                first_blocking = sanitize_single_line(
+                    f"[{b0.get('id', '?')}] {b0.get('file', '')}: {b0.get('summary', '')}", 120
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
+    n_sep = 0
+    if args.acc and pathlib.Path(args.acc).is_file():
+        try:
+            acc = json.loads(pathlib.Path(args.acc).read_text(encoding="utf-8"))
+            if isinstance(acc, list):
+                n_sep = len(acc)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if args.mode == "blocking":
+        sys.stdout.write(first_blocking + ("\n" if first_blocking else ""))
+        return 0
+
+    details: List[str] = []
+    if n_sep:
+        details.append(f"別件バグ{n_sep}")
+    if n_notes:
+        details.append(f"メモ{n_notes}")
+    if details:
+        parts.append("（" + "・".join(details) + "）")
+    sys.stdout.write("".join(parts) + "\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="agent-relay Codex review helper")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pr = sub.add_parser("run")
+    pr.add_argument("--wt", required=True)
+    pr.add_argument("--base", required=True)
+    pr.add_argument("--head", required=True)
+    pr.add_argument("--item", required=True)
+    pr.add_argument("--line", required=True)
+    pr.add_argument("--round", type=int, required=True)
+    pr.add_argument("--out-json", required=True)
+    pr.add_argument("--out-jsonl", required=True)
+    pr.add_argument("--out-stderr", default="")
+    pr.add_argument("--code-paths", default="")
+    pr.add_argument("--prompt-file", default="")
+    pr.add_argument("--prev-json", default="")
+    pr.add_argument("--prev-head", default="")
+    pr.add_argument("--rebuttal-file", default="")
+    pr.add_argument("--scope", choices=("full", "fix_diff"), default="full")
+    pr.add_argument("--model", default="")
+    pr.add_argument("--effort", default="")
+    pr.add_argument("--timeout", type=float, default=600.0)
+    pr.add_argument("--usage-tsv", default="")
+    pr.add_argument("--lane", default="")
+    pr.add_argument("--retries", type=int, default=1)
+    pr.add_argument("--checkpoint", default="")
+    pr.add_argument("--total-rounds", type=int, default=0)
+    pr.set_defaults(func=cmd_run)
+
+    pf = sub.add_parser("format-fix-prompt")
+    pf.add_argument("--json", required=True)
+    pf.add_argument("--item", required=True)
+    pf.add_argument("--lane-dir", required=True)
+    pf.add_argument("--cycle", type=int, required=True)
+    pf.add_argument("--max-cycles", type=int, required=True)
+    pf.set_defaults(func=cmd_format_fix_prompt)
+
+    pc = sub.add_parser("collect-separate-bugs")
+    pc.add_argument("--acc", required=True)
+    pc.add_argument("--from-json", required=True)
+    pc.set_defaults(func=cmd_collect_separate_bugs)
+
+    pa = sub.add_parser("apply-separate-bugs")
+    pa.add_argument("--acc", required=True)
+    pa.add_argument("--mode", choices=("handover", "new_md", "log"), default="handover")
+    pa.add_argument("--max", type=int, default=2)
+    pa.add_argument("--lane-dir", required=True)
+    pa.add_argument("--item", required=True)
+    pa.set_defaults(func=cmd_apply_separate_bugs)
+
+    ps = sub.add_parser("summary")
+    ps.add_argument("--json", default="")
+    ps.add_argument("--acc", default="")
+    ps.add_argument("--rounds", type=int, default=0)
+    ps.add_argument("--mode", choices=("pass", "blocking"), default="pass")
+    ps.set_defaults(func=cmd_summary)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

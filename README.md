@@ -13,6 +13,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | 場所 | 中身 | git |
 |---|---|---|
 | `bin/agent-relay` | ループ本体 | 入れる |
+| `bin/relay-review` | 独立 Codex レビューの実行・JSON 判定・別件バグ起票ヘルパー（`REVIEW_BACKEND=codex` 時） | 入れる |
 | `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
 | `bin/memory-upkeep` | 区切りが終わるたびに本体が呼ぶ memory の手入れ（上の絞り込みと、決まった区切りの数ごとの棚卸しの項目） | 入れる |
 | `common.md`・`desk.md`・`desk.py` | どの案件にも渡す共通の指示・窓口 | 入れる |
@@ -60,6 +61,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 - 終わった項目は区切りの会話が「## 済んだもの」に移し、コミット・仮で決めたこと・人に聞くことの番号を書く（問いそのものは案件の置き場所と decisions.md）
 - 「## 触らないもの」：人の答えが要るので手を付けないもの。区切りの会話は暫定案で避けて進める
 - モデルを後から変える：`<案件>/models` に `Q12 opus` と1行（[Opus] より優先。Teams から `r Q12 opus` でも書ける）
+- レビューだけ Codex（`codex exec`）にする：`config` の `REVIEW_BACKEND=codex`、起動時の環境変数 `REVIEW_BACKEND=codex agent-relay <案件> 5`、または項目の `[レビュー:codex]` / `[レビュー:claude]` タグで切り替えられる（優先順位：項目タグ ＞ 環境変数 ＞ config ＞ 既定 `claude`）。Codex の生ログは `<案件>/review/`、計測は `<案件>/review-usage.tsv` に分かれる
 - 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[排他:All]`（`All` は予約名で `EXCLUSIVE_GROUPS` 不要。旧 `[仕切り]` も移行互換として同じ意味で読む）。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
 - 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn|All>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
 
