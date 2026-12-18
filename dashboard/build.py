@@ -15,6 +15,7 @@ import sys
 
 from cost import estimate
 import now as relay_now
+import queue_view
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -31,30 +32,15 @@ def config_repo(relay_dir):
 
 
 def queue_sections(relay_dir):
-    q = open(f'{relay_dir}/queue.md').read()
-
-    def section(name):
-        m = re.search(r'## ' + name + r'.*?\n(.*?)(?=\n## |\Z)', q, re.S)
-        return [l[2:] for l in (m.group(1) if m else '').splitlines() if re.match(r'- [A-Z]+\d+', l)]
-    return section('次にやる'), section('済んだもの'), section('止めたもの')
+    return queue_view.parse_sections(relay_dir)
 
 
 def running_items(relay_dir):
-    out = set()
-    for p in glob.glob(f'{relay_dir}/lanes/*/item'):
-        try:
-            with open(p, encoding='utf-8', errors='replace') as f:
-                s = f.read().strip()
-            if s:
-                out.add(s)
-        except OSError:
-            pass
-    return out
+    return queue_view.running_items(relay_dir)
 
 
 def item_id_of(line):
-    m = re.match(r'([A-Z]+\d+)\b', line)
-    return m.group(1) if m else None
+    return queue_view.item_id_of(line)
 
 
 def relay_usage(relay_dir):
@@ -158,7 +144,7 @@ def main(name):
     repo = config_repo(relay_dir)
     nxt, done, stopped = queue_sections(relay_dir)
     running = running_items(relay_dir)
-    nxt_waiting = [x for x in nxt if item_id_of(x) not in running]
+    nxt_waiting = queue_view.waiting_next(nxt, running)
     n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
     talk = estimate(relay_dir, cfg.get('claude_projects', []))
     code_paths = cfg.get('code_paths', 'src tests')
@@ -185,34 +171,7 @@ def main(name):
 
     def items(xs):
         # 長い行は切って出し、番号を押すと全文をモーダルで出す。排他・仕切り等の印は番号の横にバッジで出す
-        tag_re = re.compile(r'\[(?:排他:[^\]]+|仕切り|要承認|Opus|最後)\]')
-
-        def li(x):
-            m = re.match(r'([A-Z]+\d+)\s*(.*)', x, re.S)
-            if not m:
-                return f'<li>{e(x[:160])}</li>'
-            rest = m.group(2)
-            tags = tag_re.findall(rest)
-            badges = []
-            seen_badges = set()
-            for t in tags:
-                if t in ('[排他:All]', '[仕切り]'):
-                    label, cls = '[排他:All]', 'mid'
-                elif t.startswith('[排他:'):
-                    label, cls = t, 'excl'
-                elif t == '[要承認]':
-                    label, cls = t, 'mid'
-                else:
-                    label, cls = t, 'out'
-                key = (cls, label)
-                if key not in seen_badges:
-                    seen_badges.add(key)
-                    badges.append(f'<span class="t {cls}">{e(label)}</span>')
-            body = re.sub(r'\s+', ' ', tag_re.sub('', rest)).strip()
-            badge_html = (' ' + ' '.join(badges)) if badges else ''
-            return (f'<li data-item="{e(m.group(1))}"><a href="#" class="qid" data-full="{e(x)}">{e(m.group(1))}</a>{badge_html} '
-                    f'{e(body[:160])}{"…" if len(body) > 160 else ""}</li>')
-        return ''.join(li(x) for x in xs) or '<li class="empty-msg">なし</li>'
+        return queue_view.render_items_html([queue_view.format_item(x) for x in xs])
     days = sorted(set(talk["active_by_day"]) | set(talk["usd_by_day"]), reverse=True)
     day_rows = fold([f'<tr><td>{d}</td><td>{hm(talk["active_by_day"].get(d, 0))}</td><td>${talk["usd_by_day"].get(d, 0):.1f}</td></tr>'
                      for d in days], 7, '日')
@@ -233,11 +192,26 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 [hidden]{{display:none!important}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 </style></head><body>
-<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」は30秒ごと）</small>
+<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
 function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
+function renderQueueList(el,items){{
+  if(!el) return;
+  if(!items||!items.length){{el.innerHTML='<li class="empty-msg">なし</li>'; return;}}
+  el.innerHTML=items.map(it=>{{
+    const badges=(it.badges||[]).map(b=>'<span class="t '+esc(b.cls)+'">'+esc(b.label)+'</span>').join(' ');
+    if(it.id){{
+      return '<li data-item="'+esc(it.id)+'"><a href="#" class="qid" data-full="'+esc(it.full)+'">'+esc(it.id)+'</a>'+(badges?' '+badges:'')+' '+esc(it.body)+'</li>';
+    }}
+    return '<li>'+(badges?badges+' ':'')+esc(it.body)+'</li>';
+  }}).join('');
+}}
+function setKpi(id,val){{
+  const c=document.getElementById(id); if(!c) return;
+  const b=c.querySelector('b'); if(b) b.textContent=String(val);
+}}
 function renderNow(){{
   const d=window.RELAY_NOW; if(!d) return;
   const age=Math.floor(Date.now()/1000-d.at_epoch);
@@ -264,16 +238,24 @@ function renderNow(){{
   const nx=d.next&&d.next.length?'<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>':'';
   // 一番上と「queue：次にやる」の上の2か所に出す（queue を見ているときにも分かるように）。次にやるは一番上だけ（下はすぐ下が queue）
   document.querySelectorAll('.now').forEach(el=>el.innerHTML=el.dataset.next?h+nx:h);
-  // HTML 再生成前でも、レーンで実行中または直近で済んだ項目を「queue：次にやる」から隠す
+  // HTML 再生成前でも、dashboard-now.js の最新 queue（単一ソース）で「queue：次にやる」「止めたもの」・KPI を丸ごと同期する
   const qEl=document.getElementById('queue-next');
   if(qEl){{
-    const hideIds=new Set([...(d.lanes||[]).map(l=>l.item),...(d.done||[])].filter(Boolean));
-    let vis=0;
-    qEl.querySelectorAll('li[data-item]').forEach(li=>{{const hide=hideIds.has(li.dataset.item); li.hidden=hide; if(!hide) vis++;}});
-    let em=qEl.querySelector('li.empty-msg');
-    if(vis===0){{if(!em){{em=document.createElement('li'); em.className='empty-msg'; em.textContent='なし'; qEl.appendChild(em);}} em.hidden=false;}}
-    else if(em){{em.hidden=true;}}
+    if(Array.isArray(d.queue_next)){{
+      renderQueueList(qEl,d.queue_next);
+      setKpi('kpi-queue-next',d.queue_next.length);
+    }} else {{
+      // 旧形式 dashboard-now.js の後方互換フォールバック
+      const hideIds=new Set([...(d.lanes||[]).map(l=>l.item),...(d.done||[])].filter(Boolean));
+      let vis=0;
+      qEl.querySelectorAll('li[data-item]').forEach(li=>{{const hide=hideIds.has(li.dataset.item); li.hidden=hide; if(!hide) vis++;}});
+      let em=qEl.querySelector('li.empty-msg');
+      if(vis===0){{if(!em){{em=document.createElement('li'); em.className='empty-msg'; em.textContent='なし'; qEl.appendChild(em);}} em.hidden=false;}}
+      else if(em){{em.hidden=true;}}
+    }}
   }}
+  if(Array.isArray(d.queue_stopped)) renderQueueList(document.getElementById('queue-stopped'),d.queue_stopped);
+  if(typeof d.queue_done_count==='number') setKpi('kpi-queue-done',d.queue_done_count);
 }}
 function loadNow(){{
   const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
@@ -301,8 +283,8 @@ document.addEventListener('click',ev=>{{
 <div class="c"><b>{cnt["partial"]}</b><span>一部できた</span></div>
 <div class="c"><b>{cnt["todo"]}</b><span>未着手</span></div>
 {req_card}
-<div class="c"><b>{len(done)}</b><span>queue の済んだ区切り</span></div>
-<div class="c"><b>{len(nxt_waiting)}</b><span>queue の残り</span></div>
+<div class="c" id="kpi-queue-done"><b>{len(done)}</b><span>queue の済んだ区切り</span></div>
+<div class="c" id="kpi-queue-next"><b>{len(nxt_waiting)}</b><span>queue の残り</span></div>
 <div class="c"><b>{commits}</b><span>{e(code_paths)} のコミット</span></div>
 </div>
 <h2>画面・塊ごと</h2><table><tr><th></th><th>名前</th><th>状態</th><th>メモ</th></tr>{scope_rows}</table>
@@ -327,7 +309,7 @@ document.addEventListener('click',ev=>{{
 <h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items())).replace('<!--fold-->', '')}</div>
 <h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>
-<h2>止めたもの（人が見る）</h2><ul>{items(stopped)}</ul>
+<h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul>
 </body></html>'''
     out = f'{relay_dir}/dashboard.html'
     # ループが区切りごとに作り直すので、開いているページが書きかけを読まないよう、別名に書いて置き換える

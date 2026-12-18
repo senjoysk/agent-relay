@@ -279,14 +279,294 @@ class QueueEditDashboardTest(unittest.TestCase):
             self.assertIn("done", now_data)
             self.assertEqual(now_data["done"][:2], ["Q12", "Q01"])
 
-            # 3) 古い dashboard.html の renderNow() を node で実行し、Q12 が隠れたままになることを確かめる
+            # 3) 古い dashboard.html の renderNow() を node で実行し、Q12 が消え Q13 だけ表示されることを確かめる
             script = re.search(r"<script>(.*?)</script>", html_text, re.S).group(1)
             runner = td / "run_render.js"
             runner.write_text(
                 f"""
+const qEl = {{ innerHTML: '' }};
+const sEl = {{ innerHTML: '' }};
+const kNextB = {{ textContent: '2' }};
+const kDoneB = {{ textContent: '1' }};
+const byId = {{
+  'queue-next': qEl,
+  'queue-stopped': sEl,
+  'kpi-queue-next': {{ querySelector: (s) => (s === 'b' ? kNextB : null) }},
+  'kpi-queue-done': {{ querySelector: (s) => (s === 'b' ? kDoneB : null) }},
+}};
+global.window = {{ RELAY_NOW: {json.dumps(now_data, ensure_ascii=False)} }};
+global.document = {{
+  querySelectorAll: () => [],
+  getElementById: (id) => byId[id] || null,
+  createElement: () => ({{ className: '', textContent: '', hidden: false, remove() {{}} }}),
+  addEventListener: () => {{}},
+  body: {{ appendChild: () => {{}} }},
+}};
+global.setInterval = () => {{}};
+{script}
+renderNow();
+console.log(JSON.stringify({{
+  qHtml: qEl.innerHTML,
+  sHtml: sEl.innerHTML,
+  kpiNext: kNextB.textContent,
+  kpiDone: kDoneB.textContent,
+}}));
+""",
+                encoding="utf-8",
+            )
+            r = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            res_obj = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertNotIn('data-item="Q12"', res_obj["qHtml"], res_obj)
+            self.assertIn('data-item="Q13"', res_obj["qHtml"], res_obj)
+            self.assertNotIn("empty-msg", res_obj["qHtml"], res_obj)
+            self.assertEqual(res_obj["kpiNext"], "1")
+            self.assertEqual(res_obj["kpiDone"], "2")
+
+    def _run_render_now(self, td, html_text, now_data, extra_dom_setup=""):
+        script = re.search(r"<script>(.*?)</script>", html_text, re.S).group(1)
+        runner = td / "run_render_case.js"
+        runner.write_text(
+            f"""
+const qEl = {{ innerHTML: '' }};
+const sEl = {{ innerHTML: '' }};
+const kNextB = {{ textContent: '' }};
+const kDoneB = {{ textContent: '' }};
+const nowEls = [{{ dataset: {{ next: '1' }}, innerHTML: '' }}, {{ dataset: {{}}, innerHTML: '' }}];
+const byId = {{
+  'queue-next': qEl,
+  'queue-stopped': sEl,
+  'kpi-queue-next': {{ querySelector: (s) => (s === 'b' ? kNextB : null) }},
+  'kpi-queue-done': {{ querySelector: (s) => (s === 'b' ? kDoneB : null) }},
+}};
+{extra_dom_setup}
+global.window = {{ RELAY_NOW: {json.dumps(now_data, ensure_ascii=False)} }};
+global.document = {{
+  querySelectorAll: (sel) => (sel === '.now' ? nowEls : []),
+  getElementById: (id) => byId[id] || null,
+  createElement: () => ({{ className: '', textContent: '', hidden: false, remove() {{}} }}),
+  addEventListener: () => {{}},
+  body: {{ appendChild: () => {{}} }},
+}};
+global.setInterval = () => {{}};
+{script}
+renderNow();
+console.log(JSON.stringify({{
+  nowTopHtml: nowEls[0].innerHTML,
+  qHtml: qEl.innerHTML,
+  sHtml: sEl.innerHTML,
+  kpiNext: kNextB.textContent,
+  kpiDone: kDoneB.textContent,
+}}));
+""",
+            encoding="utf-8",
+        )
+        r = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def _read_now_data(self, proj):
+        now_js = (proj / "dashboard-now.js").read_text(encoding="utf-8")
+        prefix = "window.RELAY_NOW = "
+        self.assertTrue(now_js.startswith(prefix))
+        return json.loads(now_js[len(prefix):].rstrip(";\n"))
+
+    def test_dashboard_render_now_shows_newly_added_items_when_html_was_empty(self):
+        """dashboard.html 生成時に queue が空でも、後から追加された項目が renderNow() で下の queue に出ること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            # 1) build.py 時点では「次にやる」が空
+            (proj / "queue.md").write_text(
+                "次の番号：Q1169\n\n## 次にやる\n\n## 止めたもの（人が見る）\n\n## 済んだもの\n- Q1165 済み\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertIn('<li class="empty-msg">なし</li>', next_section)
+            self.assertIn("<b>0</b><span>queue の残り</span>", html_text)
+
+            # 2) dashboard.html を再生成せず、queue.md に Q1169(実行中) + Q1170〜Q1173 を積んで now.py のみ更新
+            (proj / "queue.md").write_text(
+                "次の番号：Q1174\n\n"
+                "## 次にやる\n"
+                "- Q1169 [Opus] 実行中の項目\n"
+                "- Q1170 [Opus] [レビュー:codex] 待機1\n"
+                "- Q1171 [Opus] 待機2\n"
+                "- Q1172 [Opus] 待機3\n"
+                "- Q1173 [Opus] 待機4\n\n"
+                "## 止めたもの（人が見る）\n\n"
+                "## 済んだもの\n"
+                "- Q1165 済み\n",
+                encoding="utf-8",
+            )
+            ld = proj / "lanes" / "1"
+            ld.mkdir(parents=True)
+            (ld / "item").write_text("Q1169\n", encoding="utf-8")
+            (ld / "phase").write_text("work\n", encoding="utf-8")
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "now.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            now_data = self._read_now_data(proj)
+            res = self._run_render_now(td, html_text, now_data)
+
+            # 上の「いま」にも下の「queue：次にやる」にも Q1170〜 が表示され、実行中 Q1169 は出ない
+            self.assertIn("Q1170", res["nowTopHtml"])
+            self.assertNotIn("Q1169", res["qHtml"])
+            for qid in ("Q1170", "Q1171", "Q1172", "Q1173"):
+                self.assertIn(f'data-item="{qid}"', res["qHtml"])
+            self.assertIn('<span class="t out">[Opus]</span>', res["qHtml"])
+            self.assertIn('<span class="t out">[レビュー:codex]</span>', res["qHtml"])
+            self.assertNotIn("empty-msg", res["qHtml"])
+            self.assertEqual(res["kpiNext"], "4")
+            self.assertEqual(res["kpiDone"], "1")
+
+    def test_now_and_build_share_exact_same_queue_population_and_order(self):
+        """不変条件：「いま」の次にやる（先頭3件）と「queue：次にやる」（全件）の母集団・順序・HTML が常に一致する。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            long_text = "長" * 180
+            (proj / "queue.md").write_text(
+                "# メモ：本文中に ## 次にやる という文字が混ざっていても誤認しない\n\n"
+                "## 次にやる\n"
+                "- Q10 レーン1実行中\n"
+                "- Q11 [排他:All] [レビュー:codex] 最初の待機\n"
+                "- 番号なしのメモ項目\n"
+                "- Q12の続きの作業\n"
+                f"- Q13 {long_text}\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q09 [要承認] 止めている項目\n\n"
+                "## 済んだもの\n"
+                "- Q01 済み\n",
+                encoding="utf-8",
+            )
+            ld = proj / "lanes" / "1"
+            ld.mkdir(parents=True)
+            (ld / "item").write_text("Q10\n", encoding="utf-8")
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            static_next = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            static_stopped = html_text.split('<ul id="queue-stopped">', 1)[1].split("</ul>", 1)[0]
+            now_data = self._read_now_data(proj)
+            res = self._run_render_now(td, html_text, now_data)
+
+            # build.py の静的 HTML と now.py → renderNow() の動的 HTML が完全一致する
+            self.assertEqual(res["qHtml"], static_next)
+            self.assertEqual(res["sHtml"], static_stopped)
+            # now.next の全3件が queue_next の先頭3件と一致（番号なし行やスペースなし Q12 も両方に出る）
+            self.assertEqual(len(now_data["next"]), 3)
+            self.assertEqual(len(now_data["queue_next"]), 4)
+            for idx in range(3):
+                self.assertEqual(now_data["queue_next"][idx]["full"][:40], now_data["next"][idx][:40])
+            self.assertNotIn("Q10", static_next)
+            self.assertIn("番号なしのメモ項目", static_next)
+            self.assertIn('data-item="Q12"', static_next)
+            self.assertIn('data-item="Q13"', static_next)
+
+    def test_dashboard_render_now_restores_item_returned_from_running_and_syncs_stopped(self):
+        """実行中から待ちに戻った項目が復活し、止めたもの・完了件数も renderNow() で同期されること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "queue.md").write_text(
+                "## 次にやる\n"
+                "- Q10 実行中から後で戻る項目\n"
+                "- Q11 後で完了する項目\n"
+                "- Q12 後で止めたものへ移る項目\n\n"
+                "## 止めたもの（人が見る）\n\n"
+                "## 済んだもの\n"
+                "- Q01 済み\n",
+                encoding="utf-8",
+            )
+            ld = proj / "lanes" / "1"
+            ld.mkdir(parents=True)
+            (ld / "item").write_text("Q10\n", encoding="utf-8")
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            # 生成時は Q10 が実行中なので静的 HTML に含まれない
+            static_next = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertNotIn('data-item="Q10"', static_next)
+
+            # レーンから Q10 が外れて待ちに戻り、Q11 は完了、Q12 は止めたものへ移動（HTML は再生成しない）
+            (ld / "item").unlink()
+            (proj / "queue.md").write_text(
+                "## 次にやる\n"
+                "- Q10 実行中から後で戻る項目\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q12 後で止めたものへ移る項目\n\n"
+                "## 済んだもの\n"
+                "- Q11 終わった\n"
+                "- Q01 済み\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "now.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            now_data = self._read_now_data(proj)
+            res = self._run_render_now(td, html_text, now_data)
+
+            self.assertIn('data-item="Q10"', res["qHtml"])
+            self.assertNotIn('data-item="Q11"', res["qHtml"])
+            self.assertNotIn('data-item="Q12"', res["qHtml"])
+            self.assertIn('data-item="Q12"', res["sHtml"])
+            self.assertEqual(res["kpiNext"], "1")
+            self.assertEqual(res["kpiDone"], "2")
+
+    def test_dashboard_render_now_legacy_now_js_fallback(self):
+        """queue_next を持たない旧形式 dashboard-now.js でもフォールバックで隠せること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            legacy_now = {
+                "at": "2026-12-18 19:00:00",
+                "at_epoch": 1797600000,
+                "running_pid": None,
+                "state": [],
+                "stop_requested": False,
+                "backoff_min": None,
+                "barrier_notice": None,
+                "lanes": [{"n": 1, "item": "Q01", "line": "Q01", "model": "sonnet", "start": "", "tag": "作業中"}],
+                "next": [],
+                "done": ["Q02"],
+            }
+            script = re.search(r"<script>(.*?)</script>", html_text, re.S).group(1)
+            runner = td / "run_legacy.js"
+            runner.write_text(
+                f"""
 const items = [
-  {{ dataset: {{ item: 'Q12' }}, hidden: false }},
-  {{ dataset: {{ item: 'Q13' }}, hidden: false }},
+  {{ dataset: {{ item: 'Q01' }}, hidden: false }},
+  {{ dataset: {{ item: 'Q02' }}, hidden: false }},
+  {{ dataset: {{ item: 'Q03' }}, hidden: false }},
 ];
 let emptyEl = null;
 const qEl = {{
@@ -294,7 +574,7 @@ const qEl = {{
   querySelector: (sel) => (sel === 'li.empty-msg' ? emptyEl : null),
   appendChild: (el) => {{ emptyEl = el; }},
 }};
-global.window = {{ RELAY_NOW: {json.dumps(now_data, ensure_ascii=False)} }};
+global.window = {{ RELAY_NOW: {json.dumps(legacy_now, ensure_ascii=False)} }};
 global.document = {{
   querySelectorAll: () => [],
   getElementById: (id) => (id === 'queue-next' ? qEl : null),
@@ -306,9 +586,9 @@ global.setInterval = () => {{}};
 {script}
 renderNow();
 console.log(JSON.stringify({{
-  q12Hidden: items[0].hidden,
-  q13Hidden: items[1].hidden,
-  emptyShown: !!(emptyEl && !emptyEl.hidden),
+  q01Hidden: items[0].hidden,
+  q02Hidden: items[1].hidden,
+  q03Hidden: items[2].hidden,
 }}));
 """,
                 encoding="utf-8",
@@ -316,9 +596,71 @@ console.log(JSON.stringify({{
             r = subprocess.run(["node", str(runner)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             res_obj = json.loads(r.stdout.strip().splitlines()[-1])
-            self.assertTrue(res_obj["q12Hidden"], res_obj)
-            self.assertFalse(res_obj["q13Hidden"], res_obj)
-            self.assertFalse(res_obj["emptyShown"], res_obj)
+            self.assertTrue(res_obj["q01Hidden"])
+            self.assertTrue(res_obj["q02Hidden"])
+            self.assertFalse(res_obj["q03Hidden"])
+
+    def test_relay_reap_continue_keeps_item_in_rebuilt_dashboard(self):
+        """CONTINUE（done.md なし）で終わった項目が clear_lane 後の dashboard.html に残ること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            home = proj.parent
+            (home / "common.md").write_text("レーンのフォルダ：{LANE}\n", encoding="utf-8")
+            # 古い空の dashboard.html を置いておく
+            (proj / "dashboard.html").write_text("stale", encoding="utf-8")
+
+            stub_bin = td / "stub-bin"
+            stub_bin.mkdir()
+            stub_claude = stub_bin / "claude"
+            stub_claude.write_text(
+                r"""#!/usr/bin/env python3
+import json, pathlib, re, sys
+args = sys.argv[1:]
+prompt = ""
+for i, a in enumerate(args):
+    if a == "-p" and i + 1 < len(args):
+        prompt = args[i + 1]
+        break
+m = re.search(r"レーンのフォルダ：([^\n（]+)", prompt)
+lane_dir = pathlib.Path(m.group(1).strip())
+(lane_dir / "state").write_text("CONTINUE\n途中の申し送り\n", encoding="utf-8")
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "duration_ms": 1000,
+    "total_cost_usd": 0.01,
+    "num_turns": 1,
+    "usage": {"input_tokens": 10, "output_tokens": 5},
+    "result": "ok",
+}, separators=(",", ":")))
+""",
+                encoding="utf-8",
+            )
+            stub_claude.chmod(0o755)
+            run_env = dict(env, PATH=f"{stub_bin}:{env.get('PATH', '')}", POLL_INTERVAL="1")
+            res = subprocess.run(
+                [str(RELAY), "proj", "1"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            html_path = proj / "dashboard.html"
+            wait_until(
+                lambda: html_path.is_file() and 'data-item="Q01"' in html_path.read_text(encoding="utf-8", errors="replace"),
+                msg="dashboard.html rebuilt after clear_lane includes CONTINUE item Q01",
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertIn('data-item="Q01"', next_section)
+            self.assertIn("<b>1</b><span>queue の残り</span>", html_text)
+            now_data = self._read_now_data(proj)
+            self.assertEqual([x["id"] for x in now_data["queue_next"]], ["Q01"])
 
 
 if __name__ == "__main__":

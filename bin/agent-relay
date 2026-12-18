@@ -1666,7 +1666,6 @@ append_usage_locked() {
     cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
     rm -f "$lane_dir/review_warn"
   fi
-  refresh_dashboard
 }
 
 # ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるときに呼ぶ。軽い（会話の記録は読まない）
@@ -1721,6 +1720,8 @@ reap_lane() {
   # すでに後始末済み（reaped）なら片付けだけ
   if [ "$ph" = "reaped" ]; then
     clear_lane "$n"
+    refresh_dashboard
+    refresh_now
     return 0
   fi
 
@@ -1858,6 +1859,9 @@ reap_lane() {
         echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
       fi ;;
   esac
+  # clear_lane 完了後にロック外で再生成する（CONTINUE で queue に残る項目を実行中扱いしないため）
+  refresh_dashboard
+  refresh_now
 }
 
 update_summary_state() {
@@ -1961,6 +1965,9 @@ for n in $(seq 1 "$LANES"); do
     esac
   fi
 done
+
+# 起動時点で前回の古い dashboard.html が残っていれば裏で最新化する
+refresh_dashboard
 
 active_count() {
   local cnt=0 n

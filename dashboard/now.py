@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 
+import queue_view
+
 HERE = os.path.dirname(os.path.realpath(__file__))
 OPS = os.path.join(os.path.dirname(HERE), 'bin', 'relay-ops')
 HOME_DIR = os.environ.get('AGENT_RELAY_HOME', os.path.expanduser('~/.agent-relay'))
@@ -193,26 +195,10 @@ def snapshot(relay_dir, now=None):
     if backoff.isdigit() and int(backoff) > now.timestamp():
         bo_min = int((int(backoff) - now.timestamp() + 59) // 60)
     running_items = {l['item'] for l in lanes if l['item']}
-    q = read(f'{relay_dir}/queue.md')
-    m = re.search(r'^## 次にやる\n(.*?)(?=^## |\Z)', q, re.S | re.M)
-    nxt = []
-    for l in (m.group(1) if m else '').splitlines():
-        if not l.startswith('- '):
-            continue
-        im = re.match(r'- ([A-Z]+\d+)\b', l)
-        if im and im.group(1) in running_items:
-            continue
-        nxt.append(short(l[2:], 200))
-        if len(nxt) >= 3:
-            break
-    md = re.search(r'^## 済んだもの\n(.*?)(?=^## |\Z)', q, re.S | re.M)
-    done_recent = []
-    for l in (md.group(1) if md else '').splitlines():
-        im = re.match(r'- ([A-Z]+\d+)\b', l)
-        if im:
-            done_recent.append(im.group(1))
-            if len(done_recent) >= 20:
-                break
+    todo, done, stopped = queue_view.parse_sections(relay_dir)
+    waiting = queue_view.waiting_next(todo, running_items)
+    nxt = [short(x, 200) for x in waiting[:3]]
+    done_recent = queue_view.done_recent_ids(done, limit=20)
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
         'at_epoch': int(now.timestamp()),
@@ -224,6 +210,9 @@ def snapshot(relay_dir, now=None):
         'lanes': lanes,
         'next': nxt,
         'done': done_recent,
+        'queue_next': [queue_view.format_item(x) for x in waiting],
+        'queue_stopped': [queue_view.format_item(x) for x in stopped],
+        'queue_done_count': len(done),
     }
 
 
