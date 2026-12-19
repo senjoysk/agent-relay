@@ -241,19 +241,25 @@ case "${1:-}" in
   stop)
     touch "$STOPFLAG"; echo "今の区切りが終わったら止める（$STOPFLAG）"; exit 0 ;;
   status)
+    st_running=0
     if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
       echo "取りまとめ：動いている（pid $(cat "$DIR/running.pid")）"
+      st_running=1
     else
       echo "取りまとめ：止まっている"
     fi
     echo "state：$(head -1 "$STATE" 2>/dev/null)"
     for n in $(seq 1 "$(lane_count)"); do
       ld=$DIR/lanes/$n; it=$(cat "$ld/item" 2>/dev/null)
-      if [ -f "$ld/HOLD" ]; then
+      ph=$(cat "$ld/phase" 2>/dev/null)
+      if [ -f "$ld/HOLD" ] || [ "$ph" = held ]; then
         echo "レーン$n：HOLD ${it}（$ld/HOLD を読む）"; continue
       fi
       [ -n "$it" ] || { echo "レーン$n：空き"; continue; }
-      ph=$(cat "$ld/phase" 2>/dev/null); tag=""
+      if [ "$ph" = reaped ]; then
+        echo "レーン$n：空き（${it} 後始末済み・次の起動で片付く）"; continue
+      fi
+      tag=""
       if [ -f "$ld/waiting_merge" ]; then tag="取り込み待ち"
       elif [ "$ph" = reviewing ]; then tag="レビュー中（Codex）"
       elif [ "$ph" = review_fixing ]; then tag="レビュー修正中"
@@ -261,8 +267,22 @@ case "${1:-}" in
       elif [ "$ph" = fixing ]; then tag="起こし直し"
       elif [ "$ph" = merged ]; then tag="取り込み済み・後始末"
       fi
+      lane_live=0
+      if [ "$st_running" -eq 1 ] && [ -s "$ld/pid" ] && is_relay_pid "$(cat "$ld/pid")"; then
+        lane_live=1
+      fi
       lg=$(newest_lane_log $n); age=""
-      [ -n "$lg" ] && age="・最後の動き $(( ($(date +%s) - $(stat -f %m "$lg")) / 60 ))分前"
+      if [ "$lane_live" -eq 1 ]; then
+        if [ -n "$lg" ]; then
+          age_m=$(( ($(date +%s) - $(stat -f %m "$lg")) / 60 ))
+          [ "$age_m" -lt 0 ] && age_m=0
+          age="・最後の動き ${age_m}分前"
+        fi
+      else
+        tag=${tag:+停止中・$tag}
+        tag=${tag:-停止中}
+        [ -n "$lg" ] && age="・最終更新 $(stat -f "%Sm" -t "%m/%d %H:%M" "$lg")"
+      fi
       md=$(cat "$ld/model" 2>/dev/null); st0=$(cat "$ld/start" 2>/dev/null)
       echo "レーン$n：${it}${tag:+（$tag）}${md:+・$md}${st0:+・開始 $st0}${age}"
     done

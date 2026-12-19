@@ -154,40 +154,62 @@ def barrier_notice_of(relay_dir, lanes):
 
 def snapshot(relay_dir, now=None):
     now = now or datetime.datetime.now()
+    running_pid = alive(f'{relay_dir}/running.pid')
+    todo, done, stopped = queue_view.parse_sections(relay_dir)
+    todo_ids = {queue_view.item_id_of(x) for x in todo} - {None}
     lanes = []
     for n in range(1, lane_count(relay_dir) + 1):
         ld = f'{relay_dir}/lanes/{n}'
         item = read(f'{ld}/item').strip()
         phase = read(f'{ld}/phase').strip()
+        hold = os.path.exists(f'{ld}/HOLD') or phase == 'held'
+        if not hold and phase == 'reaped':
+            lanes.append({'n': n, 'item': '', 'line': '', 'model': '', 'start': '', 'tag': '空き'})
+            continue
         lane = {'n': n, 'item': item, 'line': short(read(f'{ld}/line').strip().removeprefix('- '), 400),
                 'model': read(f'{ld}/model').strip(), 'start': read(f'{ld}/start').strip()}
-        if os.path.exists(f'{ld}/HOLD') or phase == 'held':
-            lane['tag'] = 'HOLD（人が見る）'
+        if hold:
+            base_tag = 'HOLD（人が見る）'
         elif not item:
-            lane['tag'] = '空き'
+            base_tag = '空き'
         elif os.path.exists(f'{ld}/waiting_merge'):
-            lane['tag'] = '取り込み待ち'
+            base_tag = '取り込み待ち'
         elif phase == 'reviewing':
-            lane['tag'] = 'レビュー中（Codex）'
+            base_tag = 'レビュー中（Codex）'
         elif phase == 'review_fixing':
-            lane['tag'] = 'レビュー修正中（Codex 指摘を直している）'
+            base_tag = 'レビュー修正中（Codex 指摘を直している）'
         elif phase == 'review_stopped':
-            lane['tag'] = 'レビュー停止・退避中'
+            base_tag = 'レビュー停止・退避中'
         elif phase == 'fixing':
-            lane['tag'] = '起こし直し（取り込みで衝突・テストの失敗を直している）'
+            base_tag = '起こし直し（取り込みで衝突・テストの失敗を直している）'
         elif phase == 'merging':
-            lane['tag'] = '取り込み中（rebase・確かめ）'
+            base_tag = '取り込み中（rebase・確かめ）'
         elif phase == 'merged':
-            lane['tag'] = '取り込み済み・後始末'
+            base_tag = '取り込み済み・後始末'
         else:
-            lane['tag'] = '作業中'
+            base_tag = '作業中'
         log = newest_log(relay_dir, n) if item else None
-        if item and not log and lane['tag'] == '作業中':
-            lane['tag'] = '作業の準備中（作業ツリーを整えている）'
+        if item and not log and base_tag == '作業中':
+            base_tag = '作業の準備中（作業ツリーを整えている）'
+        lane_running = bool(item and not hold and running_pid and alive(f'{ld}/pid'))
+        if hold or not item or lane_running:
+            lane['tag'] = base_tag
+        elif item != 'inbox' and item not in todo_ids:
+            lane['tag'] = '停止中（次にやるから外れた・次の起動で片付く）'
+        elif running_pid:
+            lane['tag'] = '再開待ち' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'再開待ち（{base_tag}）'
+        else:
+            lane['tag'] = '停止中（途中）' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'停止中（{base_tag}）'
         if log:
             st = started_at(log)
-            lane['elapsed_min'] = int((now - st).total_seconds() // 60) if st else None
-            lane['idle_min'] = int((now.timestamp() - os.path.getmtime(log)) // 60)
+            mtime = os.path.getmtime(log)
+            if lane_running:
+                lane['elapsed_min'] = max(0, int((now - st).total_seconds() // 60)) if st else None
+                lane['idle_min'] = max(0, int((now.timestamp() - mtime) // 60))
+            else:
+                lane['ran_min'] = max(0, int((mtime - st.timestamp()) // 60)) if st else None
+                lane['log_start'] = st.strftime('%m/%d %H:%M') if st else ''
+                lane['last_at'] = datetime.datetime.fromtimestamp(mtime).strftime('%m/%d %H:%M')
             lane['events'], lane['said'] = events(log)
         lanes.append(lane)
     backoff = read(f'{relay_dir}/backoff').strip()
@@ -195,14 +217,13 @@ def snapshot(relay_dir, now=None):
     if backoff.isdigit() and int(backoff) > now.timestamp():
         bo_min = int((int(backoff) - now.timestamp() + 59) // 60)
     running_items = {l['item'] for l in lanes if l['item']}
-    todo, done, stopped = queue_view.parse_sections(relay_dir)
     waiting = queue_view.waiting_next(todo, running_items)
     nxt = [short(x, 200) for x in waiting[:3]]
     done_recent = queue_view.done_recent_ids(done, limit=20)
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
         'at_epoch': int(now.timestamp()),
-        'running_pid': alive(f'{relay_dir}/running.pid'),
+        'running_pid': running_pid,
         'state': read(f'{relay_dir}/state').splitlines()[:1],
         'stop_requested': os.path.exists(f'{relay_dir}/stop'),
         'backoff_min': bo_min,

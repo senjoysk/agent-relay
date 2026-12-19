@@ -3,17 +3,22 @@
 
 python3 tests/test_queue_edit_dashboard.py で流す。
 """
+import datetime
 import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
+sys.path.insert(0, str(ROOT / "dashboard"))
+import now as relay_now  # noqa: E402
+import queue_view  # noqa: E402
 
 
 def run_git(repo, *args):
@@ -661,6 +666,177 @@ print(json.dumps({
             self.assertIn("<b>1</b><span>queue の残り</span>", html_text)
             now_data = self._read_now_data(proj)
             self.assertEqual([x["id"] for x in now_data["queue_next"]], ["Q01"])
+
+    def _make_lane_log(self, proj, lane_n, start_dt, end_dt):
+        log_dir = proj / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{start_dt.strftime('%Y%m%d-%H%M%S')}-L{lane_n}.jsonl"
+        log_path.write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "確認中"}]}}) + "\n",
+            encoding="utf-8",
+        )
+        end_ts = end_dt.timestamp()
+        os.utime(log_path, (end_ts, end_ts))
+        return log_path
+
+    def test_reaped_lane_is_treated_as_idle_and_has_no_stale_elapsed_time(self):
+        """phase=reaped の残骸レーンは空き扱いとなり、作業中や経過時間が出ないこと。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "queue.md").write_text(
+                "## 次にやる\n- Q1323 次の項目\n\n## 止めたもの（人が見る）\n- Q1317 止めた項目\n\n## 済んだもの\n",
+                encoding="utf-8",
+            )
+            start_dt = datetime.datetime(2026, 12, 19, 11, 51, 2)
+            end_dt = datetime.datetime(2026, 12, 19, 11, 51, 44)
+            now_dt = datetime.datetime(2026, 12, 19, 17, 14, 18)
+            log_path = self._make_lane_log(proj, 1, start_dt, end_dt)
+            ld = proj / "lanes" / "1"
+            ld.mkdir(parents=True)
+            (ld / "item").write_text("Q1317\n", encoding="utf-8")
+            (ld / "phase").write_text("reaped\n", encoding="utf-8")
+            (ld / "model").write_text("sonnet\n", encoding="utf-8")
+            (ld / "start").write_text("12/19 11:51\n", encoding="utf-8")
+            (ld / "logs").write_text(f"{log_path}\n", encoding="utf-8")
+
+            snap = relay_now.snapshot(str(proj), now=now_dt)
+            lane1 = snap["lanes"][0]
+            self.assertEqual(lane1["item"], "")
+            self.assertEqual(lane1["tag"], "空き")
+            self.assertNotIn("elapsed_min", lane1)
+            self.assertNotIn("idle_min", lane1)
+            self.assertEqual(queue_view.running_items(str(proj)), set())
+
+            st = subprocess.run(
+                [str(RELAY), "proj", "status"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("レーン1：空き（Q1317 後始末済み・次の起動で片付く）", st.stdout)
+            self.assertNotIn("分前", st.stdout)
+
+    def test_stopped_and_hold_lanes_do_not_grow_elapsed_or_idle_minutes(self):
+        """停止中・HOLD のレーンは『作業中・始めて323分』にならず、停止時点の実行時間を表示すること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "config").write_text(
+                (proj / "config").read_text(encoding="utf-8").replace("LANES=1", "LANES=3"),
+                encoding="utf-8",
+            )
+            (proj / "queue.md").write_text(
+                "## 次にやる\n"
+                "- Q10 途中停止の項目\n"
+                "- Q11 HOLDの項目\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q12 外された途中項目\n\n"
+                "## 済んだもの\n",
+                encoding="utf-8",
+            )
+            start_dt = datetime.datetime(2026, 12, 19, 11, 51, 2)
+            end_dt = datetime.datetime(2026, 12, 19, 11, 52, 44)
+            now_dt = datetime.datetime(2026, 12, 19, 17, 14, 18)
+
+            # レーン1: 次にやるに残っている途中停止
+            log1 = self._make_lane_log(proj, 1, start_dt, end_dt)
+            ld1 = proj / "lanes" / "1"
+            ld1.mkdir(parents=True)
+            (ld1 / "item").write_text("Q10\n", encoding="utf-8")
+            (ld1 / "phase").write_text("work\n", encoding="utf-8")
+            (ld1 / "model").write_text("sonnet\n", encoding="utf-8")
+            (ld1 / "start").write_text("12/19 11:51\n", encoding="utf-8")
+            (ld1 / "logs").write_text(f"{log1}\n", encoding="utf-8")
+
+            # レーン2: HOLD
+            log2 = self._make_lane_log(proj, 2, start_dt, end_dt)
+            ld2 = proj / "lanes" / "2"
+            ld2.mkdir(parents=True)
+            (ld2 / "item").write_text("Q11\n", encoding="utf-8")
+            (ld2 / "phase").write_text("held\n", encoding="utf-8")
+            (ld2 / "HOLD").write_text("reason\n", encoding="utf-8")
+            (ld2 / "model").write_text("sonnet\n", encoding="utf-8")
+            (ld2 / "start").write_text("12/19 11:51\n", encoding="utf-8")
+            (ld2 / "logs").write_text(f"{log2}\n", encoding="utf-8")
+
+            # レーン3: 次にやるから外れて止めたものへ移された項目（phase=work のまま）
+            log3 = self._make_lane_log(proj, 3, start_dt, end_dt)
+            ld3 = proj / "lanes" / "3"
+            ld3.mkdir(parents=True)
+            (ld3 / "item").write_text("Q12\n", encoding="utf-8")
+            (ld3 / "phase").write_text("work\n", encoding="utf-8")
+            (ld3 / "model").write_text("sonnet\n", encoding="utf-8")
+            (ld3 / "start").write_text("12/19 11:51\n", encoding="utf-8")
+            (ld3 / "logs").write_text(f"{log3}\n", encoding="utf-8")
+
+            snap = relay_now.snapshot(str(proj), now=now_dt)
+            l1, l2, l3 = snap["lanes"]
+            self.assertEqual(l1["tag"], "停止中（途中）")
+            self.assertEqual(l2["tag"], "HOLD（人が見る）")
+            self.assertEqual(l3["tag"], "停止中（次にやるから外れた・次の起動で片付く）")
+            for lane in (l1, l2, l3):
+                self.assertNotIn("elapsed_min", lane)
+                self.assertNotIn("idle_min", lane)
+                self.assertEqual(lane["ran_min"], 1)
+                self.assertEqual(lane["log_start"], "12/19 11:51")
+                self.assertEqual(lane["last_at"], "12/19 11:52")
+
+            subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            res = self._run_render_now(td, html_text, snap)
+            lanes_html = res["nowTopHtml"].split('<div class="c lane">', 1)[1]
+            self.assertNotIn("始めて", lanes_html)
+            self.assertNotIn("最後の動き", lanes_html)
+            self.assertNotIn("分前", lanes_html)
+            self.assertIn("最後の実行 12/19 11:51〜11:52（1分）", lanes_html)
+            self.assertIn('<span class="t out">停止中（途中）</span>', lanes_html)
+            self.assertIn('<span class="t ng">HOLD（人が見る）</span>', lanes_html)
+            self.assertIn('<span class="t out">停止中（次にやるから外れた・次の起動で片付く）</span>', lanes_html)
+
+            st = subprocess.run(
+                [str(RELAY), "proj", "status"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("レーン1：Q10（停止中）・sonnet・開始 12/19 11:51・最終更新 12/19 11:52", st.stdout)
+            self.assertIn("レーン2：HOLD Q11", st.stdout)
+            self.assertNotIn("分前", st.stdout)
+
+    def test_running_lane_reports_live_elapsed_and_idle_minutes(self):
+        """実際に動いているレーン（running.pid と lanes/1/pid が生存）では従来どおり経過時間が出る。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, _ = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "queue.md").write_text("## 次にやる\n- Q10 稼働中\n\n## 済んだもの\n", encoding="utf-8")
+            start_dt = datetime.datetime(2026, 12, 19, 12, 0, 0)
+            end_dt = datetime.datetime(2026, 12, 19, 12, 5, 0)
+            now_dt = datetime.datetime(2026, 12, 19, 12, 7, 30)
+            log1 = self._make_lane_log(proj, 1, start_dt, end_dt)
+            ld1 = proj / "lanes" / "1"
+            ld1.mkdir(parents=True)
+            (proj / "running.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (ld1 / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (ld1 / "item").write_text("Q10\n", encoding="utf-8")
+            (ld1 / "phase").write_text("work\n", encoding="utf-8")
+            (ld1 / "model").write_text("sonnet\n", encoding="utf-8")
+            (ld1 / "logs").write_text(f"{log1}\n", encoding="utf-8")
+
+            snap = relay_now.snapshot(str(proj), now=now_dt)
+            l1 = snap["lanes"][0]
+            self.assertEqual(l1["tag"], "作業中")
+            self.assertEqual(l1["elapsed_min"], 7)
+            self.assertEqual(l1["idle_min"], 2)
+            self.assertNotIn("ran_min", l1)
 
 
 if __name__ == "__main__":

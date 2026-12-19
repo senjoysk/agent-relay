@@ -6,6 +6,7 @@ dashboard/now.py と dashboard/build.py の両方からこれだけを使い、
 """
 import glob
 import html
+import os
 import re
 
 TAG_RE = re.compile(r'\[(?:排他:[^\]]+|仕切り|要承認|Opus|最後|レビュー:[^\]]+|Review:[^\]]+)\]')
@@ -58,8 +59,12 @@ def running_items(relay_dir):
     out = set()
     for p in glob.glob(f'{relay_dir}/lanes/*/item'):
         s = read_text(p).strip()
-        if s:
-            out.add(s)
+        if not s:
+            continue
+        lane_dir = os.path.dirname(p)
+        if not os.path.exists(f'{lane_dir}/HOLD') and read_text(f'{lane_dir}/phase').strip() == 'reaped':
+            continue
+        out.add(s)
     return out
 
 

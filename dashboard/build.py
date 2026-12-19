@@ -226,9 +226,14 @@ function renderNow(){{
   for(const l of d.lanes){{
     h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+esc(l.item||'空き')+'</b> ';
     if(l.item){{
-      h+='<span class="t '+(/HOLD/.test(l.tag)?'ng':/起こし直し/.test(l.tag)?'mid':'ok')+'">'+esc(l.tag)+'</span> <small>'+esc(l.model);
+      const cls=/HOLD/.test(l.tag)?'ng':/^停止中/.test(l.tag)?'out':/起こし直し|再開待ち|レビュー停止/.test(l.tag)?'mid':'ok';
+      h+='<span class="t '+cls+'">'+esc(l.tag)+'</span> <small>'+esc(l.model);
       if(l.elapsed_min!=null) h+='・始めて'+l.elapsed_min+'分';
       if(l.idle_min!=null) h+='・最後の動き'+l.idle_min+'分前';
+      else if(l.last_at){{
+        const span=l.log_start?(l.log_start.slice(0,5)===l.last_at.slice(0,5)?l.log_start+'〜'+l.last_at.slice(6):l.log_start+'〜'+l.last_at):l.last_at;
+        h+='・最後の実行 '+esc(span)+(l.ran_min!=null?'（'+l.ran_min+'分）':'');
+      }}
       h+='</small><div class="ln">'+esc(l.line)+'</div>';
       if(l.said) h+='<div class="said">💬 '+esc(l.said)+'</div>';
       if(l.events&&l.events.length) h+='<ul class="ev">'+l.events.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>';

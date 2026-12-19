@@ -196,6 +196,8 @@ def active_lanes(d):
             ph = read_text(p / "phase").strip()
             if (p / "HOLD").exists() or ph == "held":
                 tag = "HOLD"
+            elif ph == "reaped":
+                continue
             elif (p / "waiting_merge").exists():
                 tag = "取り込み待ち"
             elif ph == "fixing":
