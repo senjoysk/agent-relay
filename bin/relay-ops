@@ -8,6 +8,7 @@
   relay-ops allocate-nums     <DIR> <q_take> [name:prefix:take:repo_max ...]
   relay-ops take-num          <DIR> <name> <prefix> <count> <repo_max> [lane_num]
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
+  relay-ops item-in-todo      <DIR> <item_id>
   relay-ops write-state       <DIR> <summary_line>
   relay-ops migrate-handover  <DIR>
   relay-ops queue-edit        <DIR> <begin|end|insert [--top|--after <Qnn>] [--exclusive <名|Qnn>]... [--barrier] <line>>
@@ -581,14 +582,28 @@ def insert_done_lines(text, done_lines):
     return text + sep + "\n## 済んだもの\n" + block
 
 
-def insert_new_items(text, raw_new):
-    """new.md を取り込む。^Q(\\d+|\\?\\d+) の形だけ取り、外れた行は warnings/handover 用に返す。
-    [要承認] には [排他:All] を自動付与し、新しく [仕切り] が書かれた項目の ID リストも返す。"""
+def insert_stopped_lines(text, stopped_lines):
+    """「## 止めたもの（人が見る）」の先頭に項目行を差し込む。節がなければ「## 済んだもの」の前（または末尾）に作る。"""
+    if not stopped_lines:
+        return text
+    block = "".join(l.rstrip("\n") + "\n" for l in stopped_lines)
+    m = re.search(r"^## 止めたもの[^\n]*\n", text, re.M)
+    if m:
+        return text[:m.end()] + block + text[m.end():]
+    sec = "## 止めたもの（人が見る）\n"
+    m_done = re.search(r"^## 済んだもの", text, re.M)
+    if m_done:
+        return text[:m_done.start()] + sec + block + "\n" + text[m_done.start():]
+    sep = "" if text.endswith("\n") or not text else "\n"
+    return text + sep + "\n" + sec + block
+
+
+def _parse_new_items(raw_new):
+    """new.md を解析し (parsed, rejected, legacy_barrier_ids) を返す。
+    parsed: [(item_id, formatted_line, is_top), ...]
+    """
     lines = [l.strip() for l in raw_new.splitlines() if l.strip()]
-    if not lines:
-        return text, [], []
-    top_items = []
-    tail_items = []
+    parsed = []
     rejected = []
     legacy_barrier_ids = []
     for line in lines:
@@ -612,10 +627,18 @@ def insert_new_items(text, raw_new):
             formatted = _inject_tags_into_line(formatted, ["[排他:All]"])
         if "[仕切り]" in formatted:
             legacy_barrier_ids.append(m_id.group(1))
-        if is_top:
-            top_items.append(formatted)
-        else:
-            tail_items.append(formatted)
+        parsed.append((m_id.group(1), formatted, is_top))
+    return parsed, rejected, legacy_barrier_ids
+
+
+def insert_new_items(text, raw_new):
+    """new.md を取り込む。^Q(\\d+|\\?\\d+) の形だけ取り、外れた行は warnings/handover 用に返す。
+    [要承認] には [排他:All] を自動付与し、新しく [仕切り] が書かれた項目の ID リストも返す。"""
+    parsed, rejected, legacy_barrier_ids = _parse_new_items(raw_new)
+    if not parsed and not rejected:
+        return text, [], []
+    top_items = [formatted for _, formatted, is_top in parsed if is_top]
+    tail_items = [formatted for _, formatted, is_top in parsed if not is_top]
 
     start, end, _ = parse_todo_section(text)
     if start is None:
@@ -647,6 +670,20 @@ def insert_new_items(text, raw_new):
             body = "".join(body_lines)
 
     return text[:start] + body + text[end:], rejected, legacy_barrier_ids
+
+
+def insert_new_items_pending_approval(text, raw_new, origin_item):
+    """要承認の区切りが足した new.md を「次にやる」に入れず「止めたもの（人が見る）」へ入れる。
+    先頭: の付いた行も同じ扱い。行末に承認待ちの注記を付け、追加した項目 ID のリストも返す。"""
+    parsed, rejected, legacy_barrier_ids = _parse_new_items(raw_new)
+    if not parsed:
+        return text, rejected, legacy_barrier_ids, []
+    origin = origin_item or "要承認の区切り"
+    suffix = f" 【承認待ち：{origin}が足した。人が了承したら「次にやる」へ移す】"
+    held_ids = [item_id for item_id, _, _ in parsed]
+    pending_lines = [formatted + suffix for _, formatted, _ in parsed]
+    text = insert_stopped_lines(text, pending_lines)
+    return text, rejected, legacy_barrier_ids, held_ids
 
 
 def find_item_in_todo(text, item_id):
@@ -727,15 +764,8 @@ def skip_item_in_queue(text, item_id, reason):
     new_text, removed = remove_item_from_todo(text, item_id)
     if not removed:
         return text
-    sec = "## 止めたもの（人が見る）\n"
-    if sec not in new_text:
-        if "## 済んだもの" in new_text:
-            new_text = new_text.replace("## 済んだもの", f"{sec}\n## 済んだもの", 1)
-        else:
-            sep = "" if new_text.endswith("\n") or not new_text else "\n"
-            new_text = new_text + sep + "\n" + sec
-    entry = removed.rstrip("\n") + f" 【止めた理由：{reason}】\n"
-    return new_text.replace(sec, sec + entry, 1)
+    entry = removed.rstrip("\n") + f" 【止めた理由：{reason}】"
+    return insert_stopped_lines(new_text, [entry])
 
 
 def append_decisions(d, raw_decisions):
@@ -813,7 +843,16 @@ def cmd_finish_lane(argv):
             q_text = insert_done_lines(q_text, formatted_done)
 
         if raw_new.strip():
-            q_text, rejected_new, legacy_barrier_ids = insert_new_items(q_text, raw_new)
+            if kind in ("approve_halt", "approve_skip"):
+                q_text, rejected_new, legacy_barrier_ids, held_ids = insert_new_items_pending_approval(
+                    q_text, raw_new, item
+                )
+                if held_ids:
+                    joined_ids = "・".join(held_ids)
+                    prefix = f"要承認 {item} が足した" if item else "要承認が足した"
+                    warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
+            else:
+                q_text, rejected_new, legacy_barrier_ids = insert_new_items(q_text, raw_new)
             for rej in rejected_new:
                 append_handover_lines(d, [f"NEW（形式外）：{rej}"])
                 warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
@@ -860,6 +899,25 @@ def cmd_finish_lane(argv):
             print(w, file=sys.stderr)
 
     return 0
+
+
+def cmd_item_in_todo(argv):
+    """指定の項目が queue.md の「## 次にやる」にあれば 0、なければ 1 を返す。
+    queue.md または「## 次にやる」が存在しない場合・inbox の場合は安全側で 0 を返す。"""
+    if len(argv) < 2:
+        sys.exit(2)
+    d = pathlib.Path(argv[0])
+    item_id = argv[1].strip()
+    if not item_id or item_id == "inbox":
+        return 0
+    q_path = d / "queue.md"
+    if not q_path.is_file():
+        return 0
+    q_text = read_text(q_path)
+    start, _, _ = parse_todo_section(q_text)
+    if start is None:
+        return 0
+    return 0 if find_item_in_todo(q_text, item_id) is not None else 1
 
 
 def cmd_write_state(argv):
@@ -1332,6 +1390,7 @@ def main(argv):
         "allocate-nums": cmd_allocate_nums,
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
+        "item-in-todo": cmd_item_in_todo,
         "write-state": cmd_write_state,
         "migrate-handover": cmd_migrate_handover,
         "queue-edit": cmd_queue_edit,

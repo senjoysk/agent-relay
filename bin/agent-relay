@@ -1447,7 +1447,7 @@ run_lane_worker() {
   local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n" work_tmp="$DIR/lanes/$n/work"
   local CPID="" WPID="" TEMP_STASH=""
   trap - EXIT
-  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; exit 143' INT TERM
+  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; echo 143 > "$lane_dir/rc"; exit 143' INT TERM
 
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   local line=$(cat "$lane_dir/line" 2>/dev/null)
@@ -1474,7 +1474,7 @@ run_lane_worker() {
     save_state_meta "$lane_dir"
     rm -f "$lane_dir/state" "$lane_dir/extra" "$lane_dir/review_warn" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind" \
           "$lane_dir/leftover_ref" "$lane_dir/leftover_kind" "$lane_dir/save_failed" "$lane_dir/waiting_merge" \
-          "$lane_dir/warnings" "$lane_dir/fix_priority"
+          "$lane_dir/warnings" "$lane_dir/fix_priority" "$lane_dir/rc"
   fi
   echo work > "$lane_dir/phase"
 
@@ -1844,19 +1844,26 @@ reap_lane() {
         clear_lane "$n"
       fi ;;
     *)
-      FAILS=$((FAILS + 1))
-      [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
-      with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
-      rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
-      if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
-        STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
-        STOP_EXIT=3
-        DRAINING=1
-        notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）。ログを見て"
+      if [ -e "$STOPFLAG" ] && [ "${rc:-}" = "143" ]; then
+        [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+        with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "STOP(TERM)" "$lane_dir"
+        rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
+        echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
       else
-        local bo_until=$(( $(date +%s) + BACKOFF_SEC ))
-        echo "$bo_until" > "$DIR/backoff"
-        echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+        FAILS=$((FAILS + 1))
+        [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+        with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
+        rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
+        if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
+          STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
+          STOP_EXIT=3
+          DRAINING=1
+          notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）。ログを見て"
+        else
+          local bo_until=$(( $(date +%s) + BACKOFF_SEC ))
+          echo "$bo_until" > "$DIR/backoff"
+          echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+        fi
       fi ;;
   esac
   # clear_lane 完了後にロック外で再生成する（CONTINUE で queue に残る項目を実行中扱いしないため）
@@ -1931,6 +1938,44 @@ for n in $(seq 1 "$LANES"); do
   ensure_worktree "$n" || exit 1
 done
 
+# lanes/N/item がすでに queue.md の「次にやる」から外れている場合（人が止めたものへ移した等）は
+# 引き継がずに片付ける。作業ツリーに変更・コミットがあれば relay/stopped に退避する。
+# 戻り値：0 = 片付けた（または退避失敗で HOLD にした）、1 = まだ「次にやる」にある（引き継ぐ）
+discard_removed_lane_item() {
+  local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" TEMP_STASH=""
+  local rem_item=$(cat "$lane_dir/item" 2>/dev/null)
+  [ -n "$rem_item" ] || return 1
+  [ "$rem_item" = "inbox" ] && return 1
+  if with_lock "$DIR/lock" "$OPS" item-in-todo "$DIR" "$rem_item"; then
+    return 1
+  fi
+
+  abort_rebase_if_any "$wt"
+  if ! restore_temp_stash "$n" "$rem_item"; then
+    echo held > "$lane_dir/phase"
+    notify "$NAME" "[レーン$n] ${rem_item} は queue.md の「次にやる」にないが、temp_stash を戻せず HOLD にした（$lane_dir/HOLD を確認）"
+    return 0
+  fi
+  rm -f "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"
+  if ! save_to_branch "$wt" "relay/stopped" "$rem_item" "relay: $rem_item (removed from todo)" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+    write_hold "$n" "$rem_item" "queue.md の「次にやる」にない項目を片付ける際の退避ブランチ作成に失敗した（作業ツリーはそのまま残した）"
+    echo held > "$lane_dir/phase"
+    notify "$NAME" "[レーン$n] ${rem_item} は queue.md の「次にやる」にないが、退避ブランチを作れず HOLD にした（$lane_dir/HOLD を確認）"
+    return 0
+  fi
+  local sref=$(cat "$lane_dir/stopped_ref" 2>/dev/null)
+  local skind=$(cat "$lane_dir/stopped_kind" 2>/dev/null)
+  if [ -n "$sref" ]; then
+    notify "$NAME" "[レーン$n] ${rem_item} はもう「次にやる」にないため引き継がず片付けた（作業ツリーの変更を ${sref} に退避：$(restore_hint "$sref" "$skind" "$rem_item" stopped)）"
+  else
+    echo "[レーン$n] ${rem_item} はもう「次にやる」にないため引き継がず片付けた（作業ツリーに変更なし）"
+  fi
+  clear_lane "$n"
+  refresh_dashboard
+  refresh_now
+  return 0
+}
+
 # 起動時の残り（lanes/N/item がある）を phase で分ける
 for n in $(seq 1 "$LANES"); do
   lane_dir="$DIR/lanes/$n"
@@ -1945,7 +1990,9 @@ for n in $(seq 1 "$LANES"); do
         echo "[レーン$n] 前の回の終わった項目を後始末する（$(cat "$lane_dir/item")）"
         reap_lane "$n" ;;
       merging|reviewing|review_fixing|review_stopped)
-        if [ -e "$STOPFLAG" ]; then
+        if discard_removed_lane_item "$n"; then
+          :
+        elif [ -e "$STOPFLAG" ]; then
           echo "[レーン$n] stop の印があるので、前の回の${ph}再開は見送る（$(cat "$lane_dir/item")）"
         elif [ -s "$DIR/backoff" ] && [ "$(date +%s)" -lt "$(cat "$DIR/backoff" 2>/dev/null || echo 0)" ]; then
           echo "[レーン$n] backoff 中のため、前の回の${ph}再開は backoff 明けに行う（$(cat "$lane_dir/item")）"
@@ -1958,9 +2005,13 @@ for n in $(seq 1 "$LANES"); do
         fi ;;
       *)
         # work / fixing / 空 → ここでは即起こさず、ループ内で stop 印・backoff・MAX を見てから resume する
-        echo "[レーン$n] 前の回の途中項目を引き継ぐ（$(cat "$lane_dir/item")）"
-        if [ ! -s "$lane_dir/newnums" ]; then
-          with_lock "$DIR/lock" allocate_for_lane > "$lane_dir/newnums"
+        if discard_removed_lane_item "$n"; then
+          :
+        else
+          echo "[レーン$n] 前の回の途中項目を引き継ぐ（$(cat "$lane_dir/item")）"
+          if [ ! -s "$lane_dir/newnums" ]; then
+            with_lock "$DIR/lock" allocate_for_lane > "$lane_dir/newnums"
+          fi
         fi ;;
     esac
   fi
@@ -2095,18 +2146,28 @@ while true; do
 
       # 起動時の引き継ぎ／backoff 待ちだった途中項目があれば、そのまま続きから再開
       if [ -s "$lane_dir/item" ]; then
-        LAST_BARRIER_KEY=""
-        resume_ph=$(cat "$lane_dir/phase" 2>/dev/null)
-        resume_mode=resume
-        if [ "$resume_ph" = "reviewing" ] || [ "$resume_ph" = "review_fixing" ] || [ "$resume_ph" = "review_stopped" ] || [ "$resume_ph" = "merging" ]; then
-          resume_mode=merge_only
+        if discard_removed_lane_item "$n"; then
+          if [ -f "$lane_dir/HOLD" ] || [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
+            STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+            STOP_EXIT=2
+            DRAINING=1
+            notify "$NAME" "$STOP_REASON"
+            break
+          fi
+        else
+          LAST_BARRIER_KEY=""
+          resume_ph=$(cat "$lane_dir/phase" 2>/dev/null)
+          resume_mode=resume
+          if [ "$resume_ph" = "reviewing" ] || [ "$resume_ph" = "review_fixing" ] || [ "$resume_ph" = "review_stopped" ] || [ "$resume_ph" = "merging" ]; then
+            resume_mode=merge_only
+          fi
+          DISPATCHED=$((DISPATCHED + 1))
+          run_lane_worker "$n" "$resume_mode" &
+          w_pid=$!
+          LANE_PID[$n]=$w_pid
+          echo "$w_pid" > "$lane_dir/pid"
+          continue
         fi
-        DISPATCHED=$((DISPATCHED + 1))
-        run_lane_worker "$n" "$resume_mode" &
-        w_pid=$!
-        LANE_PID[$n]=$w_pid
-        echo "$w_pid" > "$lane_dir/pid"
-        continue
       fi
 
       sel_json=$(with_lock "$DIR/lock" dispatch_lane_locked "$n")

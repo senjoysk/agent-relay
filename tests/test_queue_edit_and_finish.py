@@ -539,5 +539,356 @@ class FinishLaneExclusiveAllTest(unittest.TestCase):
             self.assertIn("[排他:All]", top)
 
 
+class ApprovalPendingNewItemsTest(unittest.TestCase):
+    def _run_finish(self, td, kind, new_md, *, item="Q1316", done_md="- Q1316 計画を書いた\n"):
+        d = pathlib.Path(td)
+        (d / "queue.md").write_text(
+            "次の番号：Q1319\n\n"
+            "## 次にやる\n"
+            f"- {item} [要承認] [排他:All] 起動後の温めの計画を書く\n"
+            "- Q1320 ほかの独立した項目\n\n"
+            "## 済んだもの\n"
+            "- Q1315 前の済み\n",
+            encoding="utf-8",
+        )
+        lane = d / "lanes" / "1"
+        lane.mkdir(parents=True)
+        (lane / "item").write_text(f"{item}\n", encoding="utf-8")
+        (lane / "phase").write_text("finished\n", encoding="utf-8")
+        if kind in ("approve_skip", "approve_halt"):
+            (lane / "state").write_text(f"STOP: 要承認 {item} 計画を見てほしい\n", encoding="utf-8")
+        else:
+            (lane / "state").write_text("CONTINUE\n", encoding="utf-8")
+        if done_md:
+            (lane / "done.md").write_text(done_md, encoding="utf-8")
+        (lane / "new.md").write_text(new_md, encoding="utf-8")
+
+        res = subprocess.run(
+            ["python3", str(RELAY_OPS), "finish-lane", str(d), str(lane), kind],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        secs = parse_sections((d / "queue.md").read_text(encoding="utf-8"))
+        warnings_path = lane / "warnings"
+        warnings_text = warnings_path.read_text(encoding="utf-8") if warnings_path.is_file() else ""
+        return secs, warnings_text, res
+
+    def test_approve_skip_puts_new_items_in_stopped_with_pending_note_and_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            secs, warnings_text, res = self._run_finish(
+                td,
+                "approve_skip",
+                "- Q1317 実装する\n- Q1318 測り直し（Q1317 のあと）\n",
+            )
+            self.assertEqual(secs["次にやる"], ["- Q1320 ほかの独立した項目"])
+            self.assertEqual(
+                secs["止めたもの（人が見る）"],
+                [
+                    "- Q1317 実装する 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】",
+                    "- Q1318 測り直し（Q1317 のあと） 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】",
+                ],
+            )
+            expected_notice = "要承認 Q1316 が足した Q1317・Q1318 を承認待ちにした"
+            self.assertIn(expected_notice, warnings_text)
+            self.assertIn(expected_notice, res.stderr)
+
+    def test_approve_halt_puts_new_items_and_top_prefixed_line_in_stopped(self):
+        with tempfile.TemporaryDirectory() as td:
+            secs, warnings_text, res = self._run_finish(
+                td,
+                "approve_halt",
+                "先頭: - Q1317 先頭に置こうとした実装\n- Q?1 測り直し（Q1317 のあと）\n",
+            )
+            self.assertEqual(secs["次にやる"], ["- Q1320 ほかの独立した項目"])
+            self.assertEqual(
+                secs["止めたもの（人が見る）"],
+                [
+                    "- Q1317 先頭に置こうとした実装 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】",
+                    "- Q1319 測り直し（Q1317 のあと） 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】",
+                ],
+            )
+            expected_notice = "要承認 Q1316 が足した Q1317・Q1319 を承認待ちにした"
+            self.assertIn(expected_notice, warnings_text)
+            self.assertIn(expected_notice, res.stderr)
+
+    def test_approve_skip_top_prefixed_line_also_goes_to_stopped(self):
+        with tempfile.TemporaryDirectory() as td:
+            secs, warnings_text, _ = self._run_finish(
+                td,
+                "approve_skip",
+                "先頭：- Q1317 全角コロンの先頭指定\n",
+            )
+            self.assertEqual(secs["次にやる"], ["- Q1320 ほかの独立した項目"])
+            self.assertEqual(
+                secs["止めたもの（人が見る）"],
+                [
+                    "- Q1317 全角コロンの先頭指定 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】",
+                ],
+            )
+            self.assertIn("要承認 Q1316 が足した Q1317 を承認待ちにした", warnings_text)
+
+    def test_continue_still_inserts_new_items_into_todo(self):
+        with tempfile.TemporaryDirectory() as td:
+            secs, warnings_text, _ = self._run_finish(
+                td,
+                "continue",
+                "先頭: - Q1317 先頭の新項目\n- Q1318 末尾の新項目\n",
+            )
+            self.assertEqual(
+                secs["次にやる"],
+                [
+                    "- Q1317 先頭の新項目",
+                    "- Q1320 ほかの独立した項目",
+                    "- Q1318 末尾の新項目",
+                ],
+            )
+            self.assertNotIn("止めたもの（人が見る）", secs)
+            self.assertEqual(warnings_text, "")
+
+
+class ApprovalLoopAndStopHandlingTest(unittest.TestCase):
+    def _make_project(self, base, queue_text, stub_src, extra_env=None):
+        home = base / "relay-home"
+        repo = base / "repo"
+        init_repo(repo)
+        proj = home / "proj"
+        proj.mkdir(parents=True)
+        (proj / "config").write_text(
+            f'REPO="{repo}"\nMODEL=sonnet\nLANES=1\n',
+            encoding="utf-8",
+        )
+        (proj / "queue.md").write_text(queue_text, encoding="utf-8")
+        stub = base / "fake-claude"
+        stub.write_text(stub_src, encoding="utf-8")
+        stub.chmod(0o755)
+        env = dict(
+            os.environ,
+            AGENT_RELAY_HOME=str(home),
+            CLAUDE_BIN=str(stub),
+            POLL_INTERVAL="1",
+            BACKOFF_SEC="60",
+            MAX_FAILS="2",
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+        if extra_env:
+            env.update(extra_env)
+        return proj, repo, env
+
+    def test_skip_on_stop_approval_does_not_dispatch_added_new_item(self):
+        """要承認（SKIP_ON_STOP=1）が new.md に1行足しても、止めたものに入り次の区切りで配られないこと。"""
+        stub = """#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+lane_dir = pathlib.Path(re.search(r"レーンのフォルダ：([^（\\n]+)", prompt).group(1).strip())
+item = re.search(r"^- 項目：(?:-\\s+)?([A-Z]+\\d+)", prompt, re.M).group(1)
+ran_file = pathlib.Path(os.environ["TEST_RAN_FILE"])
+with ran_file.open("a", encoding="utf-8") as f:
+    f.write(item + "\\n")
+(lane_dir / "done.md").write_text(f"- {item} 計画だけ書いた\\n", encoding="utf-8")
+(lane_dir / "new.md").write_text("- Q1317 実装する\\n", encoding="utf-8")
+(lane_dir / "state").write_text(f"STOP: 要承認 {item} 計画を確認してほしい\\n", encoding="utf-8")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"sess-{item}"}))
+print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 50, "total_cost_usd": 0.01, "usage": {"input_tokens": 10, "output_tokens": 5}, "num_turns": 1, "result": "ok"}))
+"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ran_file = base / "ran.txt"
+            queue_text = (
+                "次の番号：Q1318\n\n"
+                "## 次にやる\n"
+                "- Q1316 [要承認] [排他:All] 計画を書くだけ\n\n"
+                "## 済んだもの\n"
+            )
+            proj, _, env = self._make_project(
+                base,
+                queue_text,
+                stub,
+                extra_env={"SKIP_ON_STOP": "1", "TEST_RAN_FILE": str(ran_file)},
+            )
+            res = subprocess.run(
+                [str(RELAY), "proj", "3"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(ran_file.read_text(encoding="utf-8").splitlines(), ["Q1316"])
+            self.assertIn("要承認 Q1316 が足した Q1317 を承認待ちにした", res.stdout + res.stderr)
+            secs = parse_sections((proj / "queue.md").read_text(encoding="utf-8"))
+            self.assertEqual(secs["次にやる"], [])
+            self.assertEqual(
+                secs["止めたもの（人が見る）"],
+                ["- Q1317 実装する 【承認待ち：Q1316が足した。人が了承したら「次にやる」へ移す】"],
+            )
+
+    def test_stop_flag_with_exit_143_does_not_write_backoff(self):
+        """止めの印があるときに区切りが 143（SIGTERM）で止まっても backoff を書かず exit 4 で止まること。"""
+        stub = """#!/usr/bin/env python3
+import os, pathlib, signal, time
+sync_dir = pathlib.Path(os.environ["TEST_SYNC_DIR"])
+(sync_dir / "claude_pid").write_text(str(os.getpid()), encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+time.sleep(30)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            sync_dir = base / "sync"
+            sync_dir.mkdir()
+            queue_text = "次の番号：Q10\n\n## 次にやる\n- Q01 実行中項目\n\n## 済んだもの\n"
+            proj, _, env = self._make_project(
+                base, queue_text, stub, extra_env={"TEST_SYNC_DIR": str(sync_dir)}
+            )
+            out_path = base / "relay.out"
+            with out_path.open("w+", encoding="utf-8") as fo:
+                p = subprocess.Popen(
+                    [str(RELAY), "proj", "2"], env=env, stdout=fo, stderr=subprocess.STDOUT
+                )
+                try:
+                    pid_file = sync_dir / "claude_pid"
+                    wait_file(pid_file)
+                    cpid = int(pid_file.read_text(encoding="utf-8").strip())
+                    (proj / "stop").write_text("", encoding="utf-8")
+                    os.kill(cpid, 15)
+                    rc = p.wait(timeout=20)
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+
+            out = out_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(rc, 4, out)
+            self.assertFalse((proj / "backoff").exists(), f"backoff should not be written:\n{out}")
+            self.assertIn("backoff は書かない", out)
+
+    def test_exit_143_without_stop_flag_still_writes_backoff(self):
+        """止めの印がないときの 143 では従来どおり backoff を書くこと。"""
+        stub = """#!/usr/bin/env python3
+import os, pathlib, sys
+sync_dir = pathlib.Path(os.environ["TEST_SYNC_DIR"])
+(sync_dir / "exited").write_text("1", encoding="utf-8")
+sys.exit(143)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            sync_dir = base / "sync"
+            sync_dir.mkdir()
+            queue_text = "次の番号：Q10\n\n## 次にやる\n- Q01 落ちる項目\n\n## 済んだもの\n"
+            proj, _, env = self._make_project(
+                base,
+                queue_text,
+                stub,
+                extra_env={"TEST_SYNC_DIR": str(sync_dir), "BACKOFF_SEC": "600"},
+            )
+            out_path = base / "relay.out"
+            with out_path.open("w+", encoding="utf-8") as fo:
+                p = subprocess.Popen(
+                    [str(RELAY), "proj", "2"], env=env, stdout=fo, stderr=subprocess.STDOUT
+                )
+                try:
+                    wait_file(proj / "backoff")
+                    (proj / "stop").write_text("", encoding="utf-8")
+                    rc = p.wait(timeout=20)
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+            self.assertEqual(rc, 4)
+            self.assertTrue((proj / "backoff").is_file())
+
+    def test_startup_discards_stopped_lane_item_and_saves_dirty_worktree(self):
+        """人が queue.md で止めたものへ移した途中項目（phase=work）は引き継がず、作業ツリー変更を relay/stopped に退避して片付けること。"""
+        stub = """#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+lane_dir = pathlib.Path(re.search(r"レーンのフォルダ：([^（\\n]+)", prompt).group(1).strip())
+item = re.search(r"^- 項目：(?:-\\s+)?([A-Z]+\\d+)", prompt, re.M).group(1)
+ran_file = pathlib.Path(os.environ["TEST_RAN_FILE"])
+with ran_file.open("a", encoding="utf-8") as f:
+    f.write(item + "\\n")
+(lane_dir / "done.md").write_text(f"- {item} 済んだ\\n", encoding="utf-8")
+(lane_dir / "state").write_text("CONTINUE\\n", encoding="utf-8")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"sess-{item}"}))
+print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 50, "total_cost_usd": 0.01, "usage": {"input_tokens": 10, "output_tokens": 5}, "num_turns": 1, "result": "ok"}))
+"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ran_file = base / "ran.txt"
+            queue_text = (
+                "次の番号：Q1320\n\n"
+                "## 次にやる\n"
+                "- Q1319 次の別項目\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q1317 人が止めた項目\n\n"
+                "## 済んだもの\n"
+            )
+            proj, repo, env = self._make_project(
+                base, queue_text, stub, extra_env={"TEST_RAN_FILE": str(ran_file)}
+            )
+            wt = pathlib.Path(f"{repo}-lanes") / "1"
+            run_git(repo, "worktree", "add", "-B", "relay/lane1", str(wt), "main")
+            (wt / "wip.txt").write_text("unsaved work\n", encoding="utf-8")
+
+            lane = proj / "lanes" / "1"
+            lane.mkdir(parents=True)
+            (lane / "item").write_text("Q1317\n", encoding="utf-8")
+            (lane / "line").write_text("- Q1317 人が止めた項目\n", encoding="utf-8")
+            (lane / "phase").write_text("work\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [str(RELAY), "proj", "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(ran_file.read_text(encoding="utf-8").splitlines(), ["Q1319"])
+            branches = run_git(repo, "branch", "--list", "relay/stopped/Q1317-*").stdout.strip()
+            self.assertTrue(branches, f"expected relay/stopped/Q1317-* branch, output:\n{res.stdout + res.stderr}")
+            self.assertFalse((wt / "wip.txt").exists())
+
+    def test_startup_discards_stopped_lane_item_clean_worktree_without_branch(self):
+        """作業ツリーに変更がない途中項目が「次にやる」から消えていれば、退避ブランチを作らずに片付けること。"""
+        stub = """#!/usr/bin/env python3
+import sys
+sys.exit(99)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            queue_text = (
+                "次の番号：Q1320\n\n"
+                "## 次にやる\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q1317 人が止めた項目\n\n"
+                "## 済んだもの\n"
+            )
+            proj, repo, env = self._make_project(base, queue_text, stub)
+            wt = pathlib.Path(f"{repo}-lanes") / "1"
+            run_git(repo, "worktree", "add", "-B", "relay/lane1", str(wt), "main")
+
+            lane = proj / "lanes" / "1"
+            lane.mkdir(parents=True)
+            (lane / "item").write_text("Q1317\n", encoding="utf-8")
+            (lane / "line").write_text("- Q1317 人が止めた項目\n", encoding="utf-8")
+            (lane / "phase").write_text("work\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [str(RELAY), "proj", "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((lane / "item").exists())
+            branches = run_git(repo, "branch", "--list", "relay/stopped/*").stdout.strip()
+            self.assertEqual(branches, "")
+
+
 if __name__ == "__main__":
     unittest.main()
