@@ -73,13 +73,22 @@ def entries(ctx):
 
 def write_meta(d, m):
     tmpf = d/'meta.json.tmp'
-    fd = os.open(tmpf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # 既存の .tmp（シンボリックリンク含む）は辿らず、作り直す（O_EXCL は既存リンクも拒否する）
+    try:
+        os.replace(tmpf, d/'meta.json.stale')   # 既存名を退避。リンクならリンク自体が動くだけで先は不変
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmpf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     with os.fdopen(fd, 'w') as f:
         json.dump(m, f, sort_keys=True)
     os.replace(tmpf, d/'meta.json')
 
 def new_run_dir(store):
+    if os.path.islink(store):
+        die('保存先 relay-check がシンボリックリンクのため拒否しました')
     os.makedirs(store, mode=0o700, exist_ok=True)
+    if os.path.islink(store) or not os.path.isdir(store):
+        die('保存先 relay-check が通常のフォルダではないため拒否しました')
     os.chmod(store, 0o700)
     for _ in range(20):
         rid = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)

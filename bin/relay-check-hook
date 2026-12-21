@@ -42,7 +42,7 @@ def tokenize(s):
                 else: part.append(s[j]); j += 1
             buf.append(''.join(part)); has = True; i = j + 1; continue
         if c in ' \t': flush(); i += 1; continue
-        if c == '#' and not has: 
+        if c == '#' and not has:
             j = s.find('\n', i); i = n if j < 0 else j; continue
         if c == '\n':
             flush(); out.append(('op', '\n')); i += 1

@@ -117,5 +117,27 @@ class Check(unittest.TestCase):
         (d/'l2').symlink_to(secret); os.replace(d/'l2', d/'log')
         self.assertEqual(self.rc('show', rid).returncode, 2)
 
+    def test_store_symlink_rejected_before_chmod_write_launch(self):
+        # 保存ルート relay-check がリンクなら、chmod・書き込み・子起動の前に拒否し、リンク先は不変
+        target = self.root/'elsewhere'; target.mkdir(); os.chmod(target, 0o755)
+        (self.tmp/'relay-check').symlink_to(target)
+        r = self.run_stub(mode='ok')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(os.listdir(target), [])
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+
+    def test_meta_tmp_symlink_not_followed(self):
+        # 既存の meta.json.tmp がリンクでも、リンク先へ書かない
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader('rc_mod', BIN)
+        spec = importlib.util.spec_from_loader('rc_mod', loader); mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
+        d = self.root/'rundir'; d.mkdir()
+        victim = self.root/'victim'; victim.write_text('KEEP')
+        (d/'meta.json.tmp').symlink_to(victim)
+        mod.write_meta(d, {'id': 'x'})
+        self.assertEqual(victim.read_text(), 'KEEP')
+        self.assertIn('"id"', (d/'meta.json').read_text())
+
 if __name__ == '__main__':
     unittest.main()
