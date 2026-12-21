@@ -16,6 +16,12 @@ import tempfile
 import time
 import unittest
 
+# レーン内（agent-relay 配下）で流すと、親の AGENT_RELAY_*（MANAGED・RUN_ID・MAX_COUNT など）と
+# RELAY_NAME/LANE/TMP/REVIEW_EXTERNAL が子の agent-relay に漏れ、件数上限なしの管理起動になって失敗する（Q32）。
+# テストは必要な値を自分で与えるので、読み込み時に取り除く。
+for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL")]:
+    del os.environ[_k]
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
 SERVICE = ROOT / "bin" / "relay-service"
@@ -734,6 +740,13 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             (proj / "desk" / "login_session").write_text("old-login-session\n", encoding="utf-8")
             (proj / "desk" / "resume").write_text("2\n", encoding="utf-8")
 
+            la_before = []
+            try:
+                la_real = pathlib.Path.home() / "Library" / "LaunchAgents"
+                if la_real.is_dir():
+                    la_before = sorted(la_real.glob("*agent-relay*"))
+            except PermissionError:
+                pass
             stub = make_stub_claude(base / "fake-claude", STANDARD_CLAUDE_BODY)
             new_env = self._base_env(home, stub, extra={"AGENT_RELAY_LOGIN_SESSION": "new-login-session"})
 
@@ -754,10 +767,12 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             fake_home = base / "fake-user-home"
             (fake_home / "Library" / "LaunchAgents").mkdir(parents=True)
             new_env_fh = dict(new_env, HOME=str(fake_home))
+            # 実ホームの LaunchAgents には、本物のダッシュボード用 plist が元からある場合がある（Q32）。
+            # 「この操作で増えていないこと」を、操作前の一覧との比較で確かめる。
             try:
                 la_dir = pathlib.Path.home() / "Library" / "LaunchAgents"
                 if la_dir.is_dir():
-                    self.assertEqual(list(la_dir.glob("*agent-relay*")), [])
+                    self.assertEqual(sorted(la_dir.glob("*agent-relay*")), la_before)
             except PermissionError:
                 pass
 

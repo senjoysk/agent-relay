@@ -14,6 +14,12 @@ import tempfile
 import time
 import unittest
 
+# レーン内（agent-relay 配下）で流すと、親の AGENT_RELAY_*（MANAGED・RUN_ID・MAX_COUNT など）と
+# RELAY_NAME/LANE/TMP/REVIEW_EXTERNAL が子の agent-relay に漏れ、件数上限なしの管理起動になって失敗する（Q32）。
+# テストは必要な値を自分で与えるので、読み込み時に取り除く。
+for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL")]:
+    del os.environ[_k]
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
 sys.path.insert(0, str(ROOT / "dashboard"))
