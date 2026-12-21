@@ -26,6 +26,11 @@ DENY = [
     'bash -c "python3 tests/test_a.py 2>&1 | tail -3"',
     'bin/relay-check run python3 -I tests/test_a.py 2>&1 | tail -5',            # run の切り捨て
     './bin/relay-check run dotnet test | head',
+    'npm run lint 2>&1 | tail -4',                                              # Q37 の実例
+    'cd /x/demo && npm run lint 2>&1 | grep -B3 warning', 'npm run-script lint | tail', 'npm run lint |& head -20',
+    'pnpm lint | tail', 'pnpm run lint 2>&1 | grep warning', 'yarn lint | tail', 'yarn run lint | tail',
+    'npx vitest run 2>&1 | tail -15', 'vitest run | grep FAIL', 'npx --no-install vitest run --reporter=dot | tail',
+    'pnpm vitest run | tail', 'pnpm exec vitest run | tail', 'yarn vitest run | head', 'bash -c "npm run lint 2>&1 | tail -4"',
     'python3 bin/relay-check run pytest | grep FAIL', 'python3 -I bin/relay-check run pytest | tail', 'bin/relay-check run x |& tail',
 ]
 ALLOW = [
@@ -39,6 +44,10 @@ ALLOW = [
     'cat <<EOF\npython3 tests/test_a.py | tail\nEOF', 'cat tests/test_a.py | grep def',
     'python3 -I -c "print(1)" | tail', 'grep -r "npm test" . | head', '# python3 tests/test_a.py | tail',
     'npm install | tail', 'dotnet restore | tail', 'bash -c "ls | tail"',
+    'bin/relay-check run npm run lint', 'bin/relay-check run npx vitest run', 'bin/relay-check show --grep warning',
+    'npm run lint', 'npm run lint > lint.log 2>&1', 'tail -4 lint.log', 'grep -B3 warning lint.log', 'npx vitest run',
+    'npm run dev | tail', 'npm run lint:fix', 'npx vitest | tail', 'vitest --watch | tail', 'npx prettier --check . | tail',
+    'echo "npm run lint | tail"', "git commit -m 'npm run lint | tail は拒否'", 'grep -rn "vitest run" . | head',
     '',
 ]
 
@@ -75,6 +84,45 @@ class Hook(unittest.TestCase):
         self.assertEqual(list(s), ['hooks']); self.assertEqual(list(s['hooks']), ['PreToolUse'])
         h = s['hooks']['PreToolUse'][0]
         self.assertEqual(h['matcher'], 'Bash'); self.assertIn('relay-check-hook', h['hooks'][0]['command'])
+
+FAKE_NPM = '''#!/usr/bin/env python3
+import os, sys
+open(os.environ["COUNT_FILE"], "a").write("x")
+print("> lint"); print("/src/a.ts"); print("  3:1  warning  Unexpected any  @typescript-eslint/no-explicit-any")
+print("noise"); print("✖ 1 problem (0 errors, 1 warning)")
+sys.exit(int(os.environ.get("NPM_EXIT", "0")))
+'''
+
+class Measure(unittest.TestCase):
+    """小さな偽 npm で Q37 の実例（lint を tail → grep の2回起動）を、run＋show の1回起動と比べる。"""
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.root = Path(t.name)
+        (self.root/'bin').mkdir(); (self.root/'tmp').mkdir(); (self.root/'wt').mkdir()
+        npm = self.root/'bin/npm'; npm.write_text(FAKE_NPM); npm.chmod(0o755)
+        self.count = self.root/'count'
+        subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'init', '-q'], cwd=self.root/'wt', check=True, capture_output=True)
+        self.env = {**os.environ, 'PATH': f"{self.root/'bin'}:{os.environ['PATH']}", 'COUNT_FILE': str(self.count),
+                    'RELAY_TMP': str(self.root/'tmp'), 'RELAY_NAME': 'p', 'RELAY_LANE': '1'}
+
+    def sh(self, *a, **env):
+        return subprocess.run(list(a), cwd=self.root/'wt', env={**self.env, **env}, capture_output=True, text=True)
+
+    def launches(self):
+        return len(self.count.read_text()) if self.count.exists() else 0
+
+    def test_lint_warning_recovered_from_log_with_one_launch(self):
+        # 従来: tail -4 のあと警告確認で grep -B3 warning → 起動2回（hook が実例の形を拒否することも確認済み）
+        for _ in range(2): self.sh('npm', 'run', 'lint')
+        direct = self.launches(); self.count.write_text('')
+        rc = str(ROOT/'bin/relay-check')
+        r = self.sh(sys.executable, rc, 'run', 'npm', 'run', 'lint')
+        self.assertEqual(r.returncode, 0)                                     # 成功時（警告のみ）の終了値
+        g = self.sh(sys.executable, rc, 'show', '--grep', 'warning')
+        self.assertEqual(g.returncode, 0); self.assertIn('no-explicit-any', g.stdout); self.assertIn('1 warning', g.stdout)
+        self.assertEqual((direct, self.launches()), (2, 1))
+        f = self.sh(sys.executable, rc, 'run', 'npm', 'run', 'lint', NPM_EXIT='2')   # 失敗コードを保つ
+        self.assertEqual(f.returncode, 2)
+        self.assertEqual(self.launches(), 2)                                  # 修正後（再実行）は必ず起動する
 
 class Launch(unittest.TestCase):
     """agent-relay の relay_check_prepare / prompt_note を関数だけ取り出して確かめる（claude も案件も起動しない）。"""

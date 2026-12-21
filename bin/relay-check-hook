@@ -6,6 +6,7 @@
 
 拒否するもの（パイプの前段が対象で、後段が tail/head/grep 等の絞り込み）:
   ・テスト・ビルドの直接実行: python/python3 の tests/test_*.py・-m unittest/pytest、pytest、dotnet build/test、npm test/run build 等
+  ・npm run lint（run-script・pnpm/yarn の lint 含む）、npx/pnpm/yarn の vitest run、vitest run
   ・relay-check run の出力の切り捨て
 許すもの: relay-check show（ログ検索）、無関係なコマンド、引用符の中の文字列、ヒアドキュメントの本文、パイプ無しの実行、
   `2>&1` やファイルへのリダイレクトだけの実行、修正後の `relay-check run` の再実行。
@@ -101,8 +102,11 @@ def head(words):
         else: break
     return (os.path.basename(w[0]), w[1:]) if w else ('', [])
 
+def _vitest_run(pos):
+    return pos[:2] == ['vitest', 'run']
+
 def classify(words):
-    """段を 'run' / 'show' / 'test' / 'filter' / 'shell:<引数>' / 'other' に分ける。"""
+    """段を 'run' / 'show' / 'test' / 'lint'（lint・vitest。文言を分けるための種別）/ 'filter' / 'shell:<引数>' / 'other' に分ける。"""
     h, a = head(words)
     pa = [x for x in a if not x.startswith('-')]
     if h == 'relay-check' or (h in PY and pa and os.path.basename(pa[0]) == 'relay-check'):
@@ -117,14 +121,21 @@ def classify(words):
         return 'other'
     if h in ('pytest', 'py.test'): return 'test'
     if h == 'dotnet': return 'test' if a and a[0] in ('build', 'test') else 'other'
-    if h in ('npm', 'pnpm', 'yarn'):
+    if h in ('npm', 'pnpm', 'yarn', 'npx', 'pnpx', 'bunx'):
         pos = [x for x in a if not x.startswith('-')]
+        if h in ('npx', 'pnpx', 'bunx'): return 'lint' if _vitest_run(pos) else 'other'
         if pos[:1] in (['test'], ['t']) or (pos[:1] == ['run'] and pos[1:2] in (['build'], ['test'])): return 'test'
+        if pos[:1] in (['run-script'],) and pos[1:2] in (['build'], ['test'], ['lint']): return 'lint' if pos[1:2] == ['lint'] else 'test'
         if h == 'yarn' and pos[:1] == ['build']: return 'test'
+        if pos[:1] == ['lint'] and h != 'npm' or pos[:1] in (['run'], ['run-script']) and pos[1:2] == ['lint']: return 'lint'
+        if h in ('pnpm', 'yarn') and (_vitest_run(pos) or (pos[:1] in (['exec'], ['dlx']) and _vitest_run(pos[1:]))): return 'lint'
+    if h == 'vitest' and 'run' in [x for x in a if not x.startswith('-')][:1]: return 'lint'
     return 'other'
 
 MSG_TEST = ('テスト・ビルドの出力を直接パイプで絞り込む呼び出しは拒否します（結果の確認のたびに再実行になるため）。'
             'relay-check run <コマンド> を1回だけ実行し、出力は relay-check show [ID] --tail N / --grep PATTERN で読んでください。')
+MSG_LINT = ('npm run lint・vitest run 等の出力を直接パイプで絞り込む呼び出しは拒否します（警告行だけ見たくて同じ実行を2回起動することになるため）。'
+            'relay-check run <コマンド> を1回だけ実行し、成功時の eslint 警告も含めて保存ログから relay-check show [ID] --grep warning（または --tail N）で読んでください。')
 MSG_RUN = ('relay-check run の出力を tail/head/grep 等で切り捨てる呼び出しは拒否します。'
            'run は失敗箇所とIDを短く表示します。全文は relay-check show [ID] --tail N / --grep PATTERN で読んでください。')
 
@@ -139,8 +150,8 @@ def check(cmd, depth=0):
                 r = check(k[6:], depth + 1)
                 if r: return r
         for i, k in enumerate(kinds):
-            if k in ('run', 'test') and any(x == 'filter' for x in kinds[i+1:]):
-                return MSG_RUN if k == 'run' else MSG_TEST
+            if k in ('run', 'test', 'lint') and any(x == 'filter' for x in kinds[i+1:]):
+                return {'run': MSG_RUN, 'test': MSG_TEST, 'lint': MSG_LINT}[k]
     return None
 
 def settings():
