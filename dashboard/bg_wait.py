@@ -129,7 +129,7 @@ def main(argv):
         return 0
 
     if not rows:
-        print("裏のエージェントの完了→受け取りの記録なし")
+        print("サブエージェントの完了→受け取りの記録なし")
         return 0
 
     for r in rows:

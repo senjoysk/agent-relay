@@ -248,8 +248,8 @@ def short(s, n=160):
 
 
 def events(log):
-    """ログの終わりから、会話の動き（話した・道具を使った・裏のエージェント・終わり）を新しい順に EVENTS 個と、
-    本体の会話（裏のエージェントでない）が最後に話したこと"""
+    """ログの終わりから、会話の動き（話した・ツール実行・サブエージェント・終了）を新しい順に EVENTS 個と、
+    本体の会話（サブエージェントでない）が最後に話したこと"""
     size = os.path.getsize(log)
     with open(log, 'rb') as f:
         f.seek(max(0, size - TAIL_BYTES))
@@ -282,9 +282,12 @@ def events(log):
                     what = i.get('description') or i.get('command') or i.get('file_path') or i.get('pattern') or ''
                     out.append(sub + '🔧 ' + c.get('name', '') + ' ' + short(what, 120))
         elif t == 'system' and d.get('subtype') == 'task_progress' and len(out) < EVENTS:
-            out.append('🤖 裏のエージェント（' + str(d.get('subagent_type', '')) + '）：' + short(d.get('description', ''), 120))
+            st_type = str(d.get('subagent_type') or '').strip()
+            prefix = f'🤖 サブエージェント（{st_type}）：' if st_type else '🤖 サブエージェント：'
+            out.append(prefix + short(d.get('description', ''), 120))
         elif t == 'result' and len(out) < EVENTS:
-            out.append('✅ 会話が終わった（' + str(d.get('subtype', '')) + '）')
+            res_sub = str(d.get('subtype') or '').strip()
+            out.append(f'✅ セッション終了（{res_sub}）' if res_sub else '✅ セッション終了')
         if len(out) >= EVENTS and said:
             break
     return out[:EVENTS], said
@@ -534,7 +537,7 @@ def snapshot(relay_dir, now=None):
         elif phase == 'fixing':
             base_tag = '起こし直し（取り込みで衝突・テストの失敗を直している）'
         elif phase == 'merging':
-            base_tag = '取り込み中（rebase・確かめ）'
+            base_tag = '取り込み中（rebase・検証）'
         elif phase == 'merged':
             base_tag = '取り込み済み・後始末'
         else:

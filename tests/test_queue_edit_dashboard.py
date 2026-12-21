@@ -793,8 +793,8 @@ print(json.dumps({
             html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
             res = self._run_render_now(td, html_text, snap)
             lanes_html = res["nowTopHtml"].split('<div class="c lane">', 1)[1]
-            self.assertNotIn("始めて", lanes_html)
-            self.assertNotIn("最後の動き", lanes_html)
+            self.assertNotIn("開始から", lanes_html)
+            self.assertNotIn("最終更新", lanes_html)
             self.assertNotIn("分前", lanes_html)
             self.assertIn("最後の実行 12/19 11:51〜11:52（1分）", lanes_html)
             self.assertIn('<span class="t out">停止中（途中）</span>', lanes_html)
@@ -1012,6 +1012,28 @@ console.log(JSON.stringify({{ shown, prevented, text: bodyEl.textContent }}));
             # 静的 HTML と renderNow() の queue：次にやるが完全一致する
             static_next = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
             self.assertEqual(rendered["qHtml"], static_next)
+
+    def test_now_events_formats_subagent_and_result_labels_naturally(self):
+        """サブエージェント進捗と終了イベントが自然な日本語で整形され、空型名で空括弧にならないこと。"""
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "20261221-120000-L1.jsonl"
+            rows = [
+                {"type": "system", "subtype": "task_progress", "subagent_type": "Explore", "description": "コード調査"},
+                {"type": "system", "subtype": "task_progress", "subagent_type": "", "description": "型名なしの進捗"},
+                {"type": "result", "subtype": "success"},
+                {"type": "result"},
+            ]
+            log.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            evs, _ = relay_now.events(str(log))
+            self.assertEqual(
+                evs,
+                [
+                    "✅ セッション終了",
+                    "✅ セッション終了（success）",
+                    "🤖 サブエージェント：型名なしの進捗",
+                    "🤖 サブエージェント（Explore）：コード調査",
+                ],
+            )
 
 
 if __name__ == "__main__":

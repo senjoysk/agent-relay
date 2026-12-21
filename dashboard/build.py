@@ -196,7 +196,7 @@ def main(name):
         req_note = ('<p><small>例のテストがまだない：'
                     + e('、'.join(f'{k} 例{"・".join(v)}（{titles[k][:24]}…）' for k, v in untested.items()) or 'なし')
                     + f'<br>例がなく数えられない要件（{len(no_example)}/{n_req}）：{e("、".join(no_example))}'
-                    + '<br>例のテストは API・計算の確かめが多く、画面ができたかは上の表で見る。</small></p>')
+                    + '<br>例のテストは API・計算の検証が多く、画面ができたかは上の表で確認する。</small></p>')
 
     def items(xs):
         # 長い行は切って出し、番号を押すと全文をモーダルで出す。排他・仕切り等の印は番号の横にバッジで出す
@@ -265,7 +265,7 @@ function renderNow(){{
   else if(!stale&&d.stop_requested&&isActive) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
   if(!stale&&d.backoff_min&&st!=='DONE'&&st!=='STOPPED') h+=' <span class="t mid">待機：あと'+d.backoff_min+'分</span>';
   if(d.coordinator_alive!=null){{
-    h+=' <small>取りまとめ：'+(stale?'確認不能':(d.coordinator_alive?'生存（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
+    h+=' <small>取りまとめ：'+(stale?'確認不能':(d.coordinator_alive?'稼働中（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
   }}
   h+='</p>';
   const meta=[];
@@ -288,8 +288,8 @@ function renderNow(){{
       const cls=/HOLD/.test(l.tag)?'ng':/^停止中/.test(l.tag)?'out':/起こし直し|再開待ち|レビュー停止/.test(l.tag)?'mid':'ok';
       const badges=renderBadges(l.badges);
       h+='<span class="t '+cls+'">'+esc(l.tag)+'</span>'+(badges?' '+badges:'')+' <small>'+esc(l.model);
-      if(l.elapsed_min!=null) h+='・始めて'+l.elapsed_min+'分';
-      if(l.idle_min!=null) h+='・最後の動き'+l.idle_min+'分前';
+      if(l.elapsed_min!=null) h+='・開始から'+l.elapsed_min+'分';
+      if(l.idle_min!=null) h+='・最終更新 '+l.idle_min+'分前';
       else if(l.last_at){{
         const span=l.log_start?(l.log_start.slice(0,5)===l.last_at.slice(0,5)?l.log_start+'〜'+l.last_at.slice(6):l.log_start+'〜'+l.last_at):l.last_at;
         h+='・最後の実行 '+esc(span)+(l.ran_min!=null?'（'+l.ran_min+'分）':'');
@@ -369,21 +369,21 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <h2>画面・塊ごと</h2><table><tr><th></th><th>名前</th><th>状態</th><th>メモ</th></tr>{scope_rows}</table>
 {req_note}
 <h2>時間</h2><div class="k">
-<div class="c"><b>{hm(talk["active_min"])}</b><span>対話の会話の稼働（5分を超える間は除く）</span></div>
+<div class="c"><b>{hm(talk["active_min"])}</b><span>対話セッションの稼働（5分を超える間隔は除く）</span></div>
 <div class="c"><b>{hm(relay_min)}</b><span>放置ループ {n_runs} 回（人は見ていない）</span></div>
 </div>
-<p><small><b>対話の会話の稼働の数え方</b>：この案件の対話の会話の記録（ループの会話を除く）から、人の発言とモデルの応答（ツールの実行結果を含む）の時刻を取り出し、会話をまたいで時刻順に並べ、隣り合う時刻の間が5分以内ならその長さを足す（5分を超えたら足さない）。
+<p><small><b>対話セッションの稼働の数え方</b>：この案件の対話セッションの記録（ループの会話を除く）から、人の発言とモデルの応答（ツールの実行結果を含む）の時刻を取り出し、会話をまたいで時刻順に並べ、隣り合う時刻の間隔が5分以内ならその長さを足す（5分を超えたら足さない）。
 人とモデルが会話でやり取りしていた時間の目安で、人の稼働時間そのものでも、モデルの計算時間そのものでもない。
 入るもの：モデルが考える・ツールを動かす時間、人が返答を読んで次を打つまでの時間（5分以内）。会話を並べて開いていても重ねて数えない。
-入らないもの：5分を超えた間（席を外した時間、5分以上かかった1回のビルドや待ち）、Claude Code の外での作業（ブラウザでの確認・打ち合わせ・資料を読む）。<br>
-<b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューを待つ間が入らず短い）。2本で回したときは、区切りの始まりと分から時刻を並べ、重なった時間を1回だけ数える。ループが動いていた時間で、人の稼働ではない。</small></p>
+入らないもの：5分を超えた間隔（席を外した時間、5分以上かかった1回のビルドや待ち）、Claude Code の外での作業（ブラウザでの確認・打ち合わせ・資料を読む）。<br>
+<b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューの待ち時間が含まれないため短い）。2本で回したときは、区切りの始まりと分から時刻を並べ、重なった時間を1回だけ数える。ループが動いていた時間で、人の稼働ではない。</small></p>
 <h2>費用（USD）</h2><div class="k">
 <div class="c"><b>${relay_usd:.0f}</b><span>放置ループ（実額）</span></div>
-<div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話の会話（推定 ±15%）</span></div>
+<div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話セッション（推定 ±15%）</span></div>
 <div class="c"><b>≈${relay_usd + talk["usd"]:.0f}</b><span>合計</span></div>
 </div>
-<p><small>対話の会話は、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
-<h3 style="font-size:14px">日ごと（対話の会話の稼働・推定費用）</h3>
+<p><small>対話セッションは、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
+<h3 style="font-size:14px">日ごと（対話セッションの稼働・推定費用）</h3>
 <div class="fold"><table><tr><th>日（新しい順）</th><th>稼働</th><th>費用</th></tr>{day_rows.split('<!--fold-->')[0]}</table>{"".join(day_rows.split('<!--fold-->')[1:])}</div>
 <h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
 <h2>いま</h2><div class="now"></div>
