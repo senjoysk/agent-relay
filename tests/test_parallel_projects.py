@@ -337,7 +337,16 @@ prompt = args[args.index("-p") + 1]
 lane_dir = pathlib.Path(re.search(r"レーンのフォルダ：([^（\\n]+)", prompt).group(1).strip())
 item = re.search(r"^- 項目：(?:-\\s+)?([A-Z]+\\d+)", prompt, re.M).group(1)
 sync_dir = pathlib.Path(os.environ["TEST_SYNC_DIR"])
+if item == "Q01":
+    # Q02 のレーンが main（Q01 前）から作られたと確定してから Q01 を進める。
+    # 待たないと、Q01 が先に取り込まれたあとで Q02 のレーンが作られ、rebase も VERIFY_CMD も起きない（Q50）
+    deadline = time.time() + 15
+    while not (sync_dir / "q02_started").exists():
+        if time.time() > deadline:
+            raise RuntimeError("timeout waiting q02")
+        time.sleep(0.05)
 if item == "Q02":
+    (sync_dir / "q02_started").write_text("1", encoding="utf-8")
     # Wait until Q01 finishes and advances main so Q02 triggers rebase + VERIFY_CMD
     deadline = time.time() + 15
     while not (sync_dir / "q01_committed").exists():
