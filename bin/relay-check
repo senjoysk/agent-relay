@@ -151,7 +151,7 @@ def read_meta(d):
         if d.is_symlink() or (d/'meta.json').is_symlink() or (d/'log').is_symlink():
             return None
         return json.loads((d/'meta.json').read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):   # 深すぎる入れ子も読めない扱い
         return None
 
 def entries(ctx):
@@ -601,6 +601,21 @@ def hist_ok(k, v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e12
 META_MAX = 65536
 
+def store_rows(store, item, skip=()):
+    """保存先の完了済み実行を履歴の行にする（読むだけ）。archive と relay-efficiency（未保存の分）が使う。"""
+    rows = []
+    for d in sorted(store.iterdir())[:HIST_MAX_RUNS]:
+        if not (ID_RE.match(d.name) and d.is_dir()) or d.name in skip: continue
+        try:
+            if d.is_symlink() or (d/'meta.json').is_symlink() or (d/'meta.json').stat().st_size > META_MAX: continue
+        except OSError: continue
+        m = read_meta(d)
+        if not isinstance(m, dict) or m.get('status') not in ('done', 'aborted'): continue   # 未完了は数えない
+        r = {k: m[k] for k in HIST_FIELDS if k in m and hist_ok(k, m[k])}
+        r['id'] = d.name; r['item'] = item; r['schema'] = 2 if 'kind' in m else 1   # 1 = 旧版（計測項目なし）
+        rows.append(r)
+    return rows
+
 def cmd_archive(argv):
     """RELAY_TMP/relay-check の完了済み実行の軽いメタだけを DEST/<ITEM>.jsonl に追記する（ID重複は除外）。
     ホワイトリストの項目だけ。旧版の記録は欠けた項目を持たないまま写す。失敗しても呼び出し側は止めない前提で 0/1 を返す。"""
@@ -625,17 +640,7 @@ def cmd_archive(argv):
         for l in out.read_text(errors='replace').splitlines():
             try: seen.add(json.loads(l).get('id'))
             except (ValueError, AttributeError, TypeError): pass
-    rows = []
-    for d in sorted(store.iterdir())[:HIST_MAX_RUNS]:
-        if not (ID_RE.match(d.name) and d.is_dir()) or d.name in seen: continue
-        try:
-            if d.is_symlink() or (d/'meta.json').is_symlink() or (d/'meta.json').stat().st_size > META_MAX: continue
-        except OSError: continue
-        m = read_meta(d)
-        if not isinstance(m, dict) or m.get('status') not in ('done', 'aborted'): continue   # 未完了は数えない
-        r = {k: m[k] for k in HIST_FIELDS if k in m and hist_ok(k, m[k])}
-        r['id'] = d.name; r['item'] = item; r['schema'] = 2 if 'kind' in m else 1   # 1 = 旧版（計測項目なし）
-        rows.append(r)
+    rows = store_rows(store, item, seen)
     if rows:
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         with os.fdopen(fd, 'a') as f:

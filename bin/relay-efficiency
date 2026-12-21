@@ -5,12 +5,13 @@
 
 入力（どちらも既存の記録だけ。生のコマンド・環境変数・パスは読まない／出さない）:
   <log>/relay-check-history/<Q>.jsonl   relay-check run の項目別メタ（Q71。schema=1 旧版・2 新版）
+  <log>/../lanes/<N>/work/relay-check   まだ履歴に保存していない実行（各レーンの最新項目。項目名は lanes/<N>/relay_item。読むだけ・保存しない）
   <log>/verify-L*/*.meta                検証（VERIFY_CMD）の試行ごとの記録（item= のある記録だけ項目に結ぶ。無ければ項目「?」）
-出力: <log>/efficiency/summary.json（0600・フォルダ0700。数と秒だけ。ダイジェスト・パスは書かない）。dashboard が読む。
+出力: <log>/efficiency/summary.json（0600・フォルダ0700。数と秒と差分判定用の印だけ。meta のダイジェスト値やパスは書かない）。dashboard が読む。
 
 新規分だけの集計:
-  - 履歴は項目ファイルごとに (サイズ, 更新時刻) が前回と同じなら読まない。変わった項目だけ、そのファイル全体から数え直して置き換える
-    （足し込まないので二重集計にならない。ID重複も除く）。
+  - 履歴は項目ごとに、ファイルの (サイズ, 更新時刻) と未保存の実行（毎回読む）が前回と同じならファイルを読まない。変わった項目だけ、
+    その項目全体から数え直して置き換える（足し込まないので二重集計にならない。保存済みと未保存の両方にある実行は ID で1回）。
   - 検証の記録は1試行1ファイルで書き換わらないので、前回までに数えた印（フォルダ名/ファイル名）にないものだけ読んで足す。
   - 同時に動いても、flock で直列にし、一時ファイル→置き換えで書く（読む側は常に完全なファイルを見る）。
 
@@ -22,7 +23,7 @@
                        双方とも未コミット変更なし、または双方とも入力IDが一致のときだけ候補。それ以外は判定不能。
 起動を省いた回（lint の再利用・reused_from のある記録）は実行に数えず、件数と判定秒を別に持つ。「節約」の秒は測らない。再実行にかかった秒と節約は別の値で、節約は常に未測定。
 """
-import fcntl, json, math, os, re, stat, sys, time
+import fcntl, hashlib, importlib.machinery, importlib.util, json, math, os, re, stat, sys, time
 from pathlib import Path
 
 SCHEMA = 1
@@ -75,6 +76,40 @@ def hist_rows(text, stem):
         seen.add(r['id'])
         rows.append(r)
     return rows, bad
+
+def relay_check():
+    """同じフォルダの relay-check（履歴へ写す項目と値の検査を共通にする）。bin/ にキャッシュは書かない。"""
+    loader = importlib.machinery.SourceFileLoader('relay_check', str(Path(__file__).resolve().parent/'relay-check'))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('relay_check', loader))
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try: loader.exec_module(mod)
+    finally: sys.dont_write_bytecode = keep
+    return mod
+
+def lane_item(lane):
+    return (read_small(lane/'relay_item', 64) or '').strip()
+
+def live_rows(lanes):
+    """項目→レーンの work に残る完了済み実行。次の項目が始まるまで履歴にない分。"""
+    out = {}
+    if lanes.is_symlink() or not lanes.is_dir():
+        return out
+    rc = relay_check()
+    for lane in sorted(lanes.iterdir()):
+        store = lane/'work/relay-check'
+        if not lane.name.isdigit() or lane.is_symlink() or (lane/'work').is_symlink() or store.is_symlink() or not store.is_dir():
+            continue
+        item = lane_item(lane)
+        if not ITEM_RE.match(item):
+            continue
+        try:
+            rows = rc.store_rows(store, item)
+        except OSError:
+            continue
+        # 読んでいる間に次の項目へ切り替わったら、項目を取り違えないよう今回は使わない
+        if rows and lane_item(lane) == item:
+            out.setdefault(item, []).extend(rows)
+    return out
 
 def full(r):
     """新版（schema=2）で、同一条件を判定できるだけの項目が揃っているか。"""
@@ -221,23 +256,34 @@ def update(logdir):
     try:
         state = load_state(out/'summary.json')
         stats = dict(hist_read=0, hist_cached=0, verify_new=0, verify_cached=0)
-        # 履歴: 項目ファイルごと。サイズ・更新時刻が同じなら読まない
+        # 履歴: 項目ごと。保存済みファイルと、レーンの work に残る未保存の実行を合わせる。
+        # work を先に読む（agent-relay は履歴へ保存してから work を空にするので、この順なら取りこぼさない）
+        live = live_rows(logdir.parent/'lanes')
         hd = logdir/'relay-check-history'
-        cur = {}
+        cur, too_big = {}, set()
         if hd.is_dir() and not hd.is_symlink():
             for p in hd.glob('*.jsonl'):
                 if not ITEM_RE.match(p.stem) or p.is_symlink(): continue
                 try: st = p.stat()
                 except OSError: continue
                 if st.st_size <= MAX_HIST_BYTES: cur[p.stem] = (p, [st.st_size, st.st_mtime_ns])
+                else: too_big.add(p.stem)
         hist = {}
-        for stem, (p, sig) in cur.items():
+        for stem in (set(cur) | set(live)) - too_big:
+            p, sig = cur.get(stem, (None, []))
+            extra = live.get(stem, [])
+            if extra:
+                sig = sig + [hashlib.sha256(json.dumps(extra, sort_keys=True).encode()).hexdigest()]
             prev = state['hist'].get(stem)
             if isinstance(prev, dict) and prev.get('sig') == sig:
                 hist[stem] = prev; stats['hist_cached'] += 1; continue
-            t = read_small(p, MAX_HIST_BYTES)
+            t = read_small(p, MAX_HIST_BYTES) if p else ''
             if t is None: continue
             rows, bad = hist_rows(t, stem)
+            seen_ids = {r['id'] for r in rows}
+            for r in extra:
+                if r['id'] not in seen_ids:
+                    seen_ids.add(r['id']); rows.append(r)
             a = agg_hist(rows, bad); a['sig'] = sig
             hist[stem] = a; stats['hist_read'] += 1
         # 検証: 1試行1ファイル。数えた印にないものだけ足す

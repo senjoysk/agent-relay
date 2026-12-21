@@ -19,7 +19,7 @@ _n = [0]
 def row(item='Q1', t=1000.0, sec=10.0, exit=0, kind='test', wt=W1, argv=A1, cwd=C1, commit='abc1234', dirty=False,
         iid='i1', state=None, schema=2, status='done', **kw):
     _n[0] += 1
-    r = dict(id=f'20261222T0000{_n[0]:02d}Z-{_n[0]:06x}', item=item, status=status, schema=schema, worktree=wt,
+    r = dict(id=f'20261222T{_n[0]:06d}Z-{_n[0]:06x}', item=item, status=status, schema=schema, worktree=wt,
              argv_digest=argv, cwd_id=cwd, commit=commit, dirty=dirty, kind=kind, exit=exit, seconds=sec,
              started=t, finished=t + sec, input_state=state or ('match' if iid else 'unset'))
     if iid and (state or 'match') == 'match': r['input_id'] = iid
@@ -177,6 +177,52 @@ class Eff(unittest.TestCase):
         os.rename(self.log/'efficiency', self.log/'efficiency.real'); os.symlink(self.log/'efficiency.real', self.log/'efficiency')
         with self.assertRaises(SystemExit): eff.update(self.log)
         self.assertIsNone(eff.update(self.log/'nope'))
+
+    def work(self, lane, item, rows, running=0):
+        d = self.log.parent/'lanes'/str(lane); (d/'work/relay-check').mkdir(parents=True, exist_ok=True)
+        (d/'relay_item').write_text(item + '\n')
+        for i, r in enumerate(rows):
+            m = {k: v for k, v in r.items() if k not in ('item', 'schema')}
+            if i >= len(rows) - running: m['status'] = 'running'
+            m['command'] = 'secret-command'
+            (d/'work/relay-check'/r['id']).mkdir(exist_ok=True)
+            (d/'work/relay-check'/r['id']/'meta.json').write_text(json.dumps(m))
+        return d
+
+    def test_unsaved_latest_item_is_read_from_lane_work(self):
+        saved = [row('Q7', t=1000, sec=10)]
+        fresh = [row('Q7', t=1100, sec=12), row('Q7', t=1200, sec=14)]
+        self.hist('Q7', saved)
+        self.work(1, 'Q7', saved + fresh)                                          # 保存済みと重なる1回は二重に数えない
+        self.work(2, 'Q8', [row('Q8', sec=3), row('Q8', sec=3)], running=1)        # 履歴のない項目も出る。実行中は数えない
+        self.run_update()
+        s = self.summ()['hist']
+        self.assertEqual((s['Q7']['runs'], s['Q7']['repeat_runs'], s['Q8']['runs']), (3, 2, 1))
+        self.assertAlmostEqual(s['Q7']['seconds'], 36.0)
+        self.assertNotIn('secret-command', (self.log/'efficiency/summary.json').read_text())
+        self.assertEqual(os.listdir(self.log/'relay-check-history'), ['Q7.jsonl'])  # 履歴は書き換えない
+        self.assertEqual(len((self.log/'relay-check-history/Q7.jsonl').read_text().splitlines()), 1)
+        b = self.run_update(); self.assertEqual((b['hist_read'], b['hist_cached']), (0, 2))
+        self.work(1, 'Q7', fresh + [row('Q7', t=1300, sec=1)])                     # work の増加は次の更新で反映
+        c = self.run_update(); self.assertEqual((c['hist_read'], self.summ()['hist']['Q7']['runs']), (1, 4))
+
+    def test_saved_then_cleared_work_gives_same_result(self):
+        rows = [row('Q7', t=1000), row('Q7', t=1100)]
+        d = self.work(1, 'Q7', rows); self.run_update()
+        before = self.summ()['hist']['Q7']; before.pop('sig')
+        r = subprocess.run([sys.executable, '-I', str(ROOT/'bin/relay-check'), 'archive', 'Q7', str(self.log/'relay-check-history')],
+                           env=dict(os.environ, RELAY_TMP=str(d/'work')))
+        self.assertEqual(r.returncode, 0)
+        os.rename(d/'work', d/'work.old'); self.run_update()
+        after = self.summ()['hist']['Q7']; after.pop('sig')
+        self.assertEqual(before, after)
+
+    def test_lane_work_without_item_or_symlink_is_ignored(self):
+        a = self.work(1, '../x', [row()]); b = self.work(2, 'Q1', [row()])
+        os.rename(b/'work', b/'real'); os.symlink(b/'real', b/'work')
+        self.run_update()
+        self.assertEqual(self.summ()['hist'], {})
+        self.assertTrue(a.is_dir())
 
     def test_cost_cached_run_reads_no_history(self):
         for i in range(150): self.hist(f'Q{i}', [row(f'Q{i}', t=j, sec=1) for j in range(60)])
