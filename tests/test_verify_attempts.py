@@ -172,3 +172,6 @@ sys.exit(run_steps([
         self.assertEqual(self.run_check('python3 "$DIR/verify.py"', 'transient'), 0)
         self.assertEqual((self.root/'count').read_text().split(), ['db', 'backend', 'front', 'db', 'front'])
         self.assertEqual(self.git('log', '-1', '--format=%s'), 'candidate')
+
+if __name__ == "__main__":
+    unittest.main()

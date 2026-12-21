@@ -292,3 +292,6 @@ class Reuse(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_steps(steps)
         self.assertEqual(self.calls.read_text(), '')
+
+if __name__ == "__main__":
+    unittest.main()
