@@ -265,7 +265,7 @@ function renderNow(){{
   else if(!stale&&d.stop_requested&&isActive) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
   if(!stale&&d.backoff_min&&st!=='DONE'&&st!=='STOPPED') h+=' <span class="t mid">待機：あと'+d.backoff_min+'分</span>';
   if(d.coordinator_alive!=null){{
-    h+=' <small>取りまとめ：'+(stale?'確認不能':(d.coordinator_alive?'稼働中（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
+    h+=' <small>実行管理：'+(stale?'確認不能':(d.coordinator_alive?'稼働中（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
   }}
   h+='</p>';
   const meta=[];

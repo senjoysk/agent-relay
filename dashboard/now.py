@@ -480,7 +480,7 @@ def snapshot(relay_dir, now=None):
             stop_reason = '完了'
         elif state_first.startswith('RUNNING'):
             status = 'UNKNOWN'
-            stop_reason = 'state が RUNNING だが取りまとめプロセスが確認できない'
+            stop_reason = 'state が RUNNING だが実行管理プロセスが確認できない'
         elif state_first.startswith('STOP'):
             status = 'STOPPED'
             stop_reason = state_first[5:].strip() or state_first
