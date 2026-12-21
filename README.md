@@ -160,6 +160,13 @@ agent-relay demo unregister
 - `blocking` が出たら `--resume` で Claude に直させて確認レビューを行う（2回目以降は前回 `blocking` の解消と修正の回帰のみ確認し、後出しループを抑える）。上限回数まで直しても残れば `main` には入れず **STOP**（`relay/stopped` に退避）
 - `rebase` 衝突や `VERIFY_CMD` 失敗の起こし直しでコードが変わった場合も、直した差分を自動で Codex 再レビューする
 - 対象 repo に「コミット前に Claude のレビュー Agent を必須にする hook」がある場合、Codex 対象の項目では環境変数 `RELAY_REVIEW_EXTERNAL=1` が渡されるため、hook 側でスキップ条件にしておくと衝突しない（`prompt.md` は書き換えなくてもプロンプト末尾に案内が自動挿入される）
+- `VERIFY_CMD` の再試行は `VERIFY_RETRY` で選ぶ。未設定または `legacy` は従来どおり失敗なら1回流し直す。`transient` は終了値 75（一時障害）のときだけ最大2回まで流し、ビルド・テスト失敗（1 など）は流し直さず取り込まない。各試行のログとメタ情報は `<案件>/log/verify-L<レーン>.*/` に残る。ログの記録に失敗したときは過去の `verify.out` を使わず、流し直さず、取り込まない
+  ```sh
+  # <案件>/config の例：コンパイルとテストの失敗は1、ネットワーク等の一時障害だけ75にするラッパー
+  VERIFY_RETRY=transient
+  VERIFY_CMD="./scripts/verify-wrapper.sh"
+  ```
+  段階ごと（ビルド→対象テスト→全体）に検証し入力・成果物の変化も検出する例は `templates/verify_steps.py`
 - 生ログと判定 JSON は `<案件>/review/`、時間・トークン計測は `<案件>/review-usage.tsv` に分かれる（`usage.tsv`・ダッシュボード・Teams 窓口の通知とは干渉しない）
 
 | config 項目 | 既定値 | 役割 |

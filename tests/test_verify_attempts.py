@@ -1,0 +1,107 @@
+"""実際の取り込み関数を一時リポジトリで動かす。外部サービスは使わない。"""
+import os, subprocess as sp, tempfile, unittest
+from pathlib import Path
+
+class Verify(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.lane = self.root/'lanes/1'
+        self.lane.mkdir(parents=True)
+        (self.root/'log').mkdir()
+        (self.lane/'need_verify').touch()
+        (self.lane/'item').write_text('Q01\n')
+        self.git('init','-q','-b','main','.')
+        self.git('commit','--allow-empty','-qm','base')
+        self.git('worktree','add','-qb','relay/lane1','wt/1')
+        self.git('-C','wt/1','commit','--allow-empty','-qm','candidate')
+        s=(Path(__file__).resolve().parents[1]/'bin/agent-relay').read_text()
+        self.script = """set -u
+zmodload zsh/system
+NAME=trial DIR=$PWD REPO=$PWD LANE_ROOT=$PWD/wt STOPFLAG=$PWD/stop
+other_lane_has_fix_priority() { return 1; }
+""" + s[s.index('verify_attempt() {') if 'verify_attempt() {' in s else s.index('merge_lane_once() {'):s.index('\n}\n',s.index('merge_lane_once() {'))+3] + '\nmerge_lane_once 1\n'
+
+    def git(self,*args):
+        return sp.check_output(['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args],cwd=self.root,text=True).strip()
+
+    def run_check(self,cmd,policy='legacy'):
+        return sp.run(['zsh','-f','-c',self.script],cwd=self.root,timeout=6,
+                      env=dict(os.environ,VERIFY_CMD=cmd,VERIFY_RETRY=policy)).returncode
+
+    def test_first_failure(self):
+        self.assertEqual(self.run_check('if [[ -e $DIR/once ]]; then echo ok; else touch "$DIR/once"; echo first; exit 1; fi'),0)
+        folder,=(self.root/'log').iterdir()
+        self.assertEqual((folder/'1.log').read_text(),'first\n')
+        self.assertEqual((folder/'2.log').read_text(),'ok\n')
+        self.assertEqual((self.lane/'verify.out').read_text(),'ok\n')
+        self.assertIn('exit=1',(folder/'1.meta').read_text())
+        self.assertIn('revision='+self.git('rev-parse','main'),(folder/'2.meta').read_text())
+
+    def test_separate(self):
+        for item in ['Q01','Q02']:
+            (self.lane/'item').write_text(item+'\n')
+            self.assertEqual(self.run_check('echo "$task-$attempt"; exit 1'),11)
+            self.assertEqual((self.lane/'merge_fail_tail').read_text(),item+'-2\n')
+            self.assertEqual(self.git('log','-1','--format=%s'),'base')
+        self.assertEqual(sorted(f.read_text().strip() for f in (self.root/'log').glob('*/1.log')),['Q01-1','Q02-1'])
+
+    def test_transient_policy(self):
+        for code in (1,2,125,75):
+            cmd = 'echo run >> "$DIR/count"; exit '+str(code)
+            before = len(list((self.root/'log').glob('*/*.log')))
+            self.assertEqual(self.run_check(cmd,'transient'),11)
+            self.assertEqual(self.git('log','-1','--format=%s'),'base')
+            self.assertEqual(len(list((self.root/'log').glob('*/*.log')))-before,2 if code==75 else 1)
+        self.assertEqual((self.root/'count').read_text().splitlines(),['run']*5)
+        self.git('-C','wt/1','commit','--allow-empty','-qm','fixed')
+        self.assertEqual(self.run_check('echo checked','transient'),0)
+        self.assertEqual(self.git('log','-1','--format=%s'),'fixed')
+        self.assertEqual((self.lane/'verify.out').read_text(),'checked\n')
+
+    def test_transient_recovers(self):
+        self.assertEqual(self.run_check('if [[ $attempt == 1 ]]; then exit 75; fi; echo ok','transient'),0)
+        self.assertEqual((self.lane/'verify.out').read_text(),'ok\n')
+        self.assertEqual(len(list((self.root/'log').glob('*/*.log'))),2)
+
+    def count_runs(self):
+        path = self.root/'count'
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def test_same_compile_failure_runs_fewer_times(self):
+        """同じ模擬コンパイル失敗：未設定相当(legacy)は2回、transient は1回。どちらも取り込まない。"""
+        cmd = 'echo run >> "$DIR/count"; echo "compile error" >&2; exit 1'
+        runs = {}
+        for policy in ('legacy', 'transient'):
+            (self.root/'count').unlink(missing_ok=True)
+            self.assertEqual(self.run_check(cmd, policy), 11)
+            runs[policy] = self.count_runs()
+            self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
+            self.assertIn('compile error', (self.lane/'merge_fail_tail').read_text())
+        self.assertEqual(runs, {'legacy': 2, 'transient': 1})
+
+    def test_transient_max_two_runs(self):
+        self.assertEqual(self.run_check('echo run >> "$DIR/count"; exit 75', 'transient'), 11)
+        self.assertEqual(self.count_runs(), 2)
+
+    def test_no_stale_verify_out_when_not_recorded(self):
+        """記録前に失敗したとき、過去の verify.out を今回の失敗として渡さず、検証も流さない。"""
+        (self.lane/'verify.out').write_text('OLD FAILURE\n')
+        (self.lane/'item').unlink()
+        for policy in ('legacy', 'transient'):
+            self.assertEqual(self.run_check('echo run >> "$DIR/count"', policy), 11)
+            self.assertFalse((self.lane/'verify.out').exists())
+            self.assertNotIn('OLD', (self.lane/'merge_fail_tail').read_text())
+            self.assertEqual(self.count_runs(), 0)
+            self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
+
+    def test_log_copy_failure_does_not_rerun(self):
+        """検証後の verify.out 保存に失敗しても、成功扱い・流し直しをしない。"""
+        cmd = 'echo run >> "$DIR/count"; ln -s /nonexistent/x "$DIR/lanes/1/verify.out"'
+        for policy in ('legacy', 'transient'):
+            (self.root/'count').unlink(missing_ok=True)
+            (self.lane/'verify.out').unlink(missing_ok=True)
+            self.assertEqual(self.run_check(cmd, policy), 11)
+            self.assertEqual(self.count_runs(), 1)
+            self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')

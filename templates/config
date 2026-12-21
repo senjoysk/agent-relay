@@ -8,6 +8,9 @@ LANE_ROOT="${REPO}-lanes" # worktree の親フォルダ
 # 注意：フォルダを symlink するときは git がファイル扱いするため、.git/info/exclude に末尾の / なしで足す（例：foo/ ではなく foo）
 LANE_LINK=""
 LANE_SETUP=""           # worktree を作ったとき1回だけ流すコマンド
+# legacy は全失敗を1回再試行。transient は一時障害だけを終了値75に変換する
+# ラッパーと組み合わせる。ビルド・テスト・原因不明の失敗は1に変換する。
+VERIFY_RETRY=legacy
 VERIFY_CMD=""           # rebase 後にレーンで流す検証コマンド（CHANGED に変わったファイル一覧を渡す。0 で通る）
 EXCLUSIVE_GROUPS=""     # [排他:名前] に使える名前の一覧（空白区切り。例："マイグレーション 画面の枠"。All は予約名のため不要）
 COUNTERS=""             # 配るときに番号を払い出すカウンタ名（空白区切り。例："hear"）
