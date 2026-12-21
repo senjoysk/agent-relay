@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""テスト・ビルドを1回だけ実行し、全文ログを保存して後から読む軽量CLI（言語非依存）。
+
+  relay-check run COMMAND [ARGS...]   シェルを通さず1回だけ実行。毎回実行する（結果の再利用はしない）。
+                                      全文ログ（標準出力・エラー）と完了メタデータを $RELAY_TMP/relay-check/<ID>/ に非公開で保存し、
+                                      失敗箇所とIDを短く表示して、元の終了値を返す。
+  relay-check show [ID] [--tail N] [--grep PATTERN]
+                                      保存ログを読むだけ（何も実行しない）。IDを省くと、この worktree の最新の完了済みの実行。
+
+保存範囲は RELAY_TMP（項目ごとに空になる）。別 worktree・別案件/レーンの実行・未完了の実行・範囲外のIDは読ませない。
+メタデータにコマンド・引数・パスの平文は残さず、識別用ダイジェストだけを残す。
+"""
+import hashlib, json, os, re, resource, secrets, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6,}$')
+PREFIX_RE = re.compile(r'^[0-9A-Za-z-]{4,40}$')
+TAIL_DEFAULT = 40
+GREP_CAP = 200
+FAIL_PAT = re.compile(r'(FAIL|ERROR|Error|error:|Traceback|AssertionError|Exception|failed|panic)')
+
+def die(msg, code=2):
+    print(f'relay-check: {msg}', file=sys.stderr); sys.exit(code)
+
+def sh(args, cwd=None):
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+def digest(s):
+    return hashlib.sha256(s.encode('utf-8', 'replace')).hexdigest()
+
+def context():
+    tmp = os.environ.get('RELAY_TMP', '')
+    if not tmp or not os.path.isabs(tmp):
+        die('RELAY_TMP（絶対パス）が未設定です。agent-relay の区切りの中で使ってください')
+    base = Path(tmp)
+    if not base.is_dir():
+        die('RELAY_TMP がフォルダではありません')
+    top = sh(['git', 'rev-parse', '--show-toplevel']) or os.getcwd()
+    return dict(store=base/'relay-check', project=os.environ.get('RELAY_NAME', ''),
+                lane=os.environ.get('RELAY_LANE', ''), worktree=digest(os.path.realpath(top))[:16],
+                top=top)
+
+def in_scope(ctx, m):
+    return (m.get('project') == ctx['project'] and m.get('lane') == ctx['lane']
+            and m.get('worktree') == ctx['worktree'])
+
+def read_meta(d):
+    try:
+        if d.is_symlink() or (d/'meta.json').is_symlink() or (d/'log').is_symlink():
+            return None
+        return json.loads((d/'meta.json').read_text())
+    except (OSError, ValueError):
+        return None
+
+def entries(ctx):
+    """保存先の実行を新しい順に返す: [(id, dir, meta)]。範囲外・読めないものは除く。"""
+    st = ctx['store']
+    if not st.is_dir() or st.is_symlink():
+        return []
+    out = []
+    for d in sorted(st.iterdir(), reverse=True):
+        if ID_RE.match(d.name) and d.is_dir():
+            m = read_meta(d)
+            if m is not None and in_scope(ctx, m):
+                out.append((d.name, d, m))
+    out.sort(key=lambda e: (e[2].get('started', 0), e[0]), reverse=True)
+    return out
+
+def write_meta(d, m):
+    tmpf = d/'meta.json.tmp'
+    fd = os.open(tmpf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(m, f, sort_keys=True)
+    os.replace(tmpf, d/'meta.json')
+
+def new_run_dir(store):
+    os.makedirs(store, mode=0o700, exist_ok=True)
+    os.chmod(store, 0o700)
+    for _ in range(20):
+        rid = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
+        try:
+            os.mkdir(store/rid, 0o700)
+            return rid, store/rid
+        except FileExistsError:
+            continue
+    die('実行IDを作れませんでした')
+
+def failure_excerpt(logp, limit=8):
+    try:
+        lines = logp.read_text(errors='replace').splitlines()
+    except OSError:
+        return []
+    hit = [l for l in lines if FAIL_PAT.search(l)]
+    pick = hit[:limit] if hit else lines[-limit:]
+    return [l[:200] for l in pick]
+
+def cmd_run(argv):
+    if not argv:
+        die('使い方: relay-check run COMMAND [ARGS...]')
+    ctx = context()
+    os.umask(0o077)
+    rid, d = new_run_dir(ctx['store'])
+    logp = d/'log'
+    commit = sh(['git', 'rev-parse', '--short', 'HEAD'])
+    dirty = bool(sh(['git', 'status', '--porcelain']))
+    meta = dict(id=rid, status='running', project=ctx['project'], lane=ctx['lane'], worktree=ctx['worktree'],
+                commit=commit, dirty=dirty, argc=len(argv), argv_digest=digest('\0'.join(argv))[:16],
+                started=time.time())
+    write_meta(d, meta)
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t0 = time.monotonic()
+    code = None
+    p = None
+    try:
+        fd = os.open(logp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as lf:
+            try:
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+                rc = p.wait()
+                code = 128 - rc if rc < 0 else rc
+            except FileNotFoundError:
+                lf.write(b'relay-check: command not found\n'); code = 127
+            except PermissionError:
+                lf.write(b'relay-check: command not executable\n'); code = 126
+            except KeyboardInterrupt:
+                if p is not None: p.send_signal(signal.SIGINT); p.wait()
+                code = 130
+    finally:
+        secs = time.monotonic() - t0
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
+        meta.update(status='done' if code is not None else 'aborted', exit=code,
+                    seconds=round(secs, 3), child_cpu_seconds=round(cpu, 3), finished=time.time())
+        write_meta(d, meta)
+    if code == 0:
+        print(f'relay-check: OK id={rid} exit=0 {secs:.1f}s（全文: relay-check show {rid} --tail N / --grep PATTERN）')
+    else:
+        print(f'relay-check: FAIL id={rid} exit={code} {secs:.1f}s')
+        for l in failure_excerpt(logp):
+            print(f'  | {l}')
+        print(f'  全文: relay-check show {rid} --tail N / --grep PATTERN（再実行せずに読めます）')
+    return code
+
+def pick(ctx, rid):
+    ents = entries(ctx)
+    if rid is None:
+        if not ents:
+            die('この worktree の実行記録がありません（先に relay-check run）')
+        return ents[0], len(ents)
+    if not PREFIX_RE.match(rid):
+        die('IDの形式が不正です')
+    hit = [e for e in ents if e[0] == rid] or [e for e in ents if e[0].startswith(rid)]
+    if not hit:
+        die('そのIDはこの worktree・案件・項目の実行記録にありません')
+    if len(hit) > 1:
+        die('IDが曖昧です。候補: ' + ', '.join(e[0] for e in hit[:5]))
+    return hit[0], len(ents)
+
+def cmd_show(argv):
+    rid, tail, pat = None, None, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ('--tail', '--grep'):
+            if i + 1 >= len(argv): die(f'{a} に値がありません')
+            v = argv[i + 1]; i += 2
+            if a == '--tail':
+                if not v.isdigit() or int(v) < 1: die('--tail は1以上の整数です')
+                tail = int(v)
+            else:
+                pat = v
+        elif a.startswith('-') or rid is not None:
+            die('使い方: relay-check show [ID] [--tail N] [--grep PATTERN]')
+        else:
+            rid = a; i += 1
+    rx = None
+    if pat is not None:
+        try: rx = re.compile(pat)
+        except re.error: die('--grep の正規表現が不正です')
+    ctx = context()
+    if rid is None:
+        ents = entries(ctx)
+        if ents and ents[0][2].get('status') != 'done':
+            die(f'最新の実行 {ents[0][0]} は未完了です。完了後に読むか、完了済みのIDを指定してください')
+    (eid, d, m), n = pick(ctx, rid)
+    if m.get('status') != 'done':
+        die(f'実行 {eid} は未完了（{m.get("status")}）です')
+    try:
+        lines = (d/'log').read_text(errors='replace').splitlines()
+    except OSError:
+        die('ログを読めません')
+    print(f'relay-check: id={eid} exit={m.get("exit")} {m.get("seconds")}s commit={m.get("commit") or "-"}'
+          + (' (未コミット変更あり)' if m.get('dirty') else '')
+          + (f' [この worktree の最新。ほか{n-1}件]' if rid is None and n > 1 else ''))
+    if rx is not None:
+        lines = [l for l in lines if rx.search(l)]
+        if not lines:
+            print('一致なし'); return 1
+    cap = tail if tail is not None else (GREP_CAP if rx is not None else TAIL_DEFAULT)
+    if len(lines) > cap:
+        print(f'… 先頭{len(lines)-cap}行を省略（{len(lines)}行中、末尾{cap}行）')
+        lines = lines[-cap:]
+    for l in lines:
+        print(l)
+    return 0
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__); return 0 if a else 2
+    if a[0] == 'run': return cmd_run(a[1:])
+    if a[0] == 'show': return cmd_show(a[1:])
+    die('サブコマンドは run / show です')
+
+if __name__ == '__main__':
+    sys.exit(main())
