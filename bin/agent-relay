@@ -247,10 +247,11 @@ STOPFLAG=$DIR/stop
 mkdir -p "$DIR/log"
 
 # ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
-# ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す
+# ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す。
+# 先に処理効率の集計（relay-efficiency・新規分だけ・失敗しても続ける）を更新してから描く
 refresh_dashboard() {
   [ -f "$DIR/dashboard.json" ] || return 0
-  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 -I "$SCRIPT_DIR/relay-efficiency" update "$DIR/log" >/dev/null 2>&1; python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
   return 0
 }
 

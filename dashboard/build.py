@@ -18,6 +18,7 @@ import now as relay_now
 import loop_usage
 import queue_view
 import verify_view
+import efficiency_view
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -416,6 +417,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <div class="fold"><table><tr><th>日（新しい順）</th><th>稼働</th><th>費用</th></tr>{day_rows.split('<!--fold-->')[0]}</table>{"".join(day_rows.split('<!--fold-->')[1:])}</div>
 <h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold" id="loop-usage-list" data-sig="{e(usage_sig(by_item))}">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
 {verify_view.render(relay_dir)}
+{efficiency_view.render(relay_dir)}
 <h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>
 <h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul>
