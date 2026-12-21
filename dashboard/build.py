@@ -15,6 +15,7 @@ import sys
 
 from cost import estimate
 import now as relay_now
+import loop_usage
 import queue_view
 import verify_view
 
@@ -45,58 +46,10 @@ def item_id_of(line):
 
 
 def relay_usage(relay_dir):
-    p = f'{relay_dir}/usage.tsv'
-    # 区切りの行だけ（レビューを呼ばなかった印「。⚠ …」はタブのない行で足される）
-    if os.path.exists(p):
-        with open(p, encoding='utf-8', errors='replace') as f:
-            raw_lines = f.read().splitlines()[1:]
-        rows = [r for r in (l.split('\t') for l in raw_lines) if len(r) >= 9]
-    else:
-        rows = []
-    by_item = {}
-    for r in rows:
-        by_item[r[1]] = by_item.get(r[1], 0) + float(r[4])
-    # 最後に回した順（usage.tsv は足した順なので、行の位置で新しさが分かる。開始の列は年がない）
-    last = {r[1]: i for i, r in enumerate(rows)}
-    by_item = dict(sorted(by_item.items(), key=lambda x: -last[x[0]]))
-    return len(rows), sum(float(r[4]) for r in rows), busy_minutes(rows), by_item
+    return loop_usage.summary(relay_dir)
 
 
-def busy_minutes(rows, today=None):
-    """区切りの [開始, 開始+分] を並べ、重なりを1回だけ数えた長さ（分）。2本で回すと区切りの分の和は長く出る。
-    開始は「12/13 21:45」で年がない。行は終えた順に足されるので、月が大きく戻ったら年が変わったと見て、
-    最後の行を今日から見た直近のその月日の年に置き、さかのぼって年を当てる（2/29 があるので本当の年にする）"""
-    parsed, k, prev_month = [], 0, None
-    for r in rows:
-        m = re.match(r'(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{2})$', r[0].strip())
-        if not m or not r[3].strip().isdigit():
-            continue
-        mo, d, h, mi = map(int, m.groups())
-        if prev_month is not None and mo < prev_month - 6:
-            k += 1
-        prev_month = mo
-        parsed.append((k, mo, d, h, mi, int(r[3])))
-    if not parsed:
-        return 0
-    today = today or datetime.date.today()
-    last = parsed[-1]
-    last_year = today.year if (last[1], last[2]) <= (today.month, today.day) else today.year - 1
-    spans = []
-    for k, mo, d, h, mi, mins in parsed:
-        try:
-            t = datetime.datetime(last_year - (parsed[-1][0] - k), mo, d, h, mi)
-        except ValueError:
-            continue
-        spans.append((t, t + datetime.timedelta(minutes=mins)))
-    total, end = 0, None
-    for a, b in sorted(spans):
-        if end is None or a > end:
-            total += (b - a).total_seconds()
-            end = b
-        elif b > end:
-            total += (b - end).total_seconds()
-            end = b
-    return int(total // 60)
+busy_minutes = loop_usage.busy_minutes
 
 
 def requirement_coverage(repo, spec, code_paths):
@@ -146,6 +99,11 @@ def fold(parts, n, unit):
     hide = [re.sub(r'^<(\w+)', r'<\1 hidden data-fold', x, count=1) for x in parts[n:]]
     return (''.join(parts[:n]) + ''.join(hide)
             + f'<!--fold--><button class="more" data-label="前の{rest}{unit}も出す" onclick="unfold(this)">前の{rest}{unit}も出す</button>')
+
+
+def usage_sig(by_item):
+    """区切り一覧の中身の印（dashboard-now.js の loop_usage と同じ並びで作る。同じなら描き直さない）"""
+    return ','.join(f'{k}:{v:.2f}' for k, v in by_item.items())
 
 
 def hm(m):
@@ -269,6 +227,53 @@ function renderCondition(d,live){{
   const title=live?'いまの実行条件':'前回の実行条件';
   return '<div class="cond'+(live?' live':'')+'"><b>'+title+'</b><ul>'+rows.map(r=>'<li>'+esc(r)+'</li>').join('')+'</ul></div>';
 }}
+function hmText(m){{return Math.floor(m/60)+'時間'+(m%60)+'分'}}
+// 初期 DOM の .qid[data-full] を id→全文で覚える（dashboard-now.js が全文を持たない古い行のモーダルを保つ）
+const fullCache=new Map();
+let fullCached=false;
+function cacheFulls(){{
+  if(fullCached) return; fullCached=true;
+  document.querySelectorAll('.qid[data-full]').forEach(a=>{{
+    const id=String(a.textContent||'').trim(); if(id&&!fullCache.has(id)) fullCache.set(id,a.dataset.full);
+  }});
+}}
+function renderLoopUsage(d){{
+  const lu=d.loop_usage; if(!lu||typeof lu!=='object') return;
+  cacheFulls();
+  const items=Array.isArray(lu.items)?lu.items:[];
+  items.forEach(it=>{{if(it.full) fullCache.set(it.id,it.full);}});
+  if(typeof lu.minutes==='number') setKpi('kpi-loop-min',hmText(lu.minutes));
+  if(typeof lu.usd==='number'){{
+    setKpi('kpi-loop-usd','$'+lu.usd.toFixed(0));
+    const t=document.getElementById('kpi-total-usd');
+    if(t&&t.dataset&&t.dataset.talkUsd!=null) setKpi('kpi-total-usd','≈$'+(lu.usd+Number(t.dataset.talkUsd)).toFixed(0));
+  }}
+  const runs=document.getElementById('kpi-loop-runs');
+  if(runs&&typeof lu.runs==='number') runs.textContent=String(lu.runs);
+  const el=document.getElementById('loop-usage-list'); if(!el) return;
+  const sig=items.map(it=>it.id+':'+Number(it.usd).toFixed(2)).join(',');
+  if(el.dataset.sig!==sig){{
+    const old=el.querySelectorAll('[data-fold]');
+    const wasOpen=old.length>0&&!old[0].hidden;
+    const mx=Math.max(0,...items.map(it=>it.usd))||1;
+    const rows=items.map((it,i)=>{{
+      const full=fullCache.get(it.id);
+      const label=full?'<a href="#" class="qid" data-full="'+esc(full)+'">'+esc(it.id)+'</a>':esc(it.id);
+      const hide=i>=15?' hidden data-fold':'';
+      return '<div class="b"'+hide+'><span class="l">'+label+'</span><span class="r" style="width:'+Math.round(it.usd/mx*560)+'px"></span><span class="v">$'+Number(it.usd).toFixed(2)+'</span></div>';
+    }});
+    const rest=rows.length-15;
+    el.innerHTML=rows.join('')+(rest>0?'<button class="more" data-label="前の'+rest+'件も出す" onclick="unfold(this)">前の'+rest+'件も出す</button>':'');
+    el.dataset.sig=sig;
+    if(wasOpen&&rest>0){{
+      el.querySelectorAll('[data-fold]').forEach(x=>x.hidden=false);
+      const b=el.querySelector('button.more'); if(b) b.textContent='前の行を閉じる';
+    }}
+  }} else {{
+    // 並びが同じでも、全文が変わっていればモーダルの中身だけ差し替える（DOM は作り直さない）
+    el.querySelectorAll('.qid').forEach(a=>{{const id=String(a.textContent||'').trim(); const f=fullCache.get(id); if(f&&a.dataset.full!==f) a.dataset.full=f;}});
+  }}
+}}
 function renderNow(){{
   const d=window.RELAY_NOW; if(!d) return;
   const age=Math.floor(Date.now()/1000-d.at_epoch);
@@ -348,6 +353,7 @@ function renderNow(){{
   if(Array.isArray(d.queue_stopped)) renderQueueList(document.getElementById('queue-stopped'),d.queue_stopped);
   if(typeof d.queue_done_count==='number') setKpi('kpi-queue-done',d.queue_done_count);
   if(typeof d.inbox_count==='number') setKpi('kpi-inbox',d.inbox_count);
+  renderLoopUsage(d);
 }}
 function loadNow(){{
   const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
@@ -392,7 +398,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 {req_note}
 <h2>時間</h2><div class="k">
 <div class="c"><b>{hm(talk["active_min"])}</b><span>対話セッションの稼働（5分を超える間隔は除く）</span></div>
-<div class="c"><b>{hm(relay_min)}</b><span>放置ループ {n_runs} 回（人は見ていない）</span></div>
+<div class="c" id="kpi-loop-min"><b>{hm(relay_min)}</b><span>放置ループ <i id="kpi-loop-runs" style="font-style:normal">{n_runs}</i> 回（人は見ていない）</span></div>
 </div>
 <p><small><b>対話セッションの稼働の数え方</b>：この案件の対話セッションの記録（ループの会話を除く）から、人の発言とモデルの応答（ツールの実行結果を含む）の時刻を取り出し、会話をまたいで時刻順に並べ、隣り合う時刻の間隔が5分以内ならその長さを足す（5分を超えたら足さない）。
 人とモデルが会話でやり取りしていた時間の目安で、人の稼働時間そのものでも、モデルの計算時間そのものでもない。
@@ -400,14 +406,14 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 入らないもの：5分を超えた間隔（席を外した時間、5分以上かかった1回のビルドや待ち）、Claude Code の外での作業（ブラウザでの確認・打ち合わせ・資料を読む）。<br>
 <b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューの待ち時間が含まれないため短い）。2本で回したときは、区切りの始まりと分から時刻を並べ、重なった時間を1回だけ数える。ループが動いていた時間で、人の稼働ではない。</small></p>
 <h2>費用（USD）</h2><div class="k">
-<div class="c"><b>${relay_usd:.0f}</b><span>放置ループ（実額）</span></div>
+<div class="c" id="kpi-loop-usd"><b>${int(relay_usd + 0.5)}</b><span>放置ループ（実額）</span></div>
 <div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話セッション（推定 ±15%）</span></div>
-<div class="c"><b>≈${relay_usd + talk["usd"]:.0f}</b><span>合計</span></div>
+<div class="c" id="kpi-total-usd" data-talk-usd="{talk["usd"]:.4f}"><b>≈${int(relay_usd + talk["usd"] + 0.5)}</b><span>合計</span></div>
 </div>
 <p><small>対話セッションは、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
 <h3 style="font-size:14px">日ごと（対話セッションの稼働・推定費用）</h3>
 <div class="fold"><table><tr><th>日（新しい順）</th><th>稼働</th><th>費用</th></tr>{day_rows.split('<!--fold-->')[0]}</table>{"".join(day_rows.split('<!--fold-->')[1:])}</div>
-<h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
+<h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold" id="loop-usage-list" data-sig="{e(usage_sig(by_item))}">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
 {verify_view.render(relay_dir)}
 <h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>

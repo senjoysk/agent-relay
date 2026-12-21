@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 
+import loop_usage
 import queue_view
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -432,6 +433,35 @@ def inbox_summary_of(relay_dir, lanes, status):
     }
 
 
+LOOP_USAGE_FULL_MAX = 30
+
+
+def loop_usage_of(relay_dir, todo, done, stopped):
+    """放置ループの集計（回数・分・実額）と、区切りごとの実額（最後に回した順）。直近の項目だけ全文つき。
+    会話の記録は読まない（usage.tsv だけ）。build.py と同じ loop_usage を使う。"""
+    runs, usd, minutes, by_item = loop_usage.summary(relay_dir)
+    lane_lines = [
+        queue_view.read_text(p).strip().removeprefix('- ')
+        for p in sorted(glob.glob(f'{relay_dir}/lanes/*/line'))
+    ]
+    details = queue_view.item_lines_by_id(todo, done, stopped, extra_lines=lane_lines)
+    items = []
+    for i, (k, v) in enumerate(by_item.items()):
+        it = {'id': k, 'usd': round(v, 4)}
+        if i < LOOP_USAGE_FULL_MAX and k in details:
+            it['full'] = details[k]
+        items.append(it)
+    return {'runs': runs, 'usd': round(usd, 4), 'minutes': minutes, 'items': items}
+
+
+def _loop_usage_field(relay_dir, todo, done, stopped):
+    # usage.tsv の読み取り失敗で「いま」の更新まで止めない（キーなし＝旧形式として表示側が飛ばす）
+    try:
+        return {'loop_usage': loop_usage_of(relay_dir, todo, done, stopped)}
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
 def snapshot(relay_dir, now=None):
     now = now or clock_now()
     now_ep = int(now.timestamp())
@@ -696,6 +726,7 @@ def snapshot(relay_dir, now=None):
         'queue_stopped': [queue_view.format_item(x) for x in stopped],
         'queue_stopped_count': len(stopped),
         'queue_done_count': len(done),
+        **_loop_usage_field(relay_dir, todo, done, stopped),
         **inbox_info,
     }
 
