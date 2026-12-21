@@ -10,6 +10,11 @@ import subprocess
 import tempfile
 import unittest
 
+# レーン内（agent-relay 配下）で流すと親の AGENT_RELAY_*・RELAY_NAME/LANE/TMP/REVIEW_EXTERNAL が子の agent-relay に漏れる（Q32・Q44）。
+# テストは必要な値を自分で与えるので、読み込み時に取り除く。
+for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL")]:
+    del os.environ[_k]
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
 RELAY_OPS = ROOT / "bin" / "relay-ops"

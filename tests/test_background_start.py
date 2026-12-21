@@ -284,6 +284,8 @@ class BackgroundStartAcceptanceTests(RelayTestBase):
             self.assertEqual(len(calls), 8)
 
     def test_T01b_over_200_items_does_not_hit_count_cap(self):
+        # 1項目あたり約2.2〜3.3秒（12/21 実測：48項目=105秒、201項目=661秒、6レーン。レーン数を変えての比較は未測定）。
+        # 時間切れは 1500 秒。項目数を減らすと「200件を超えても件数上限に当たらない」検証が成り立たないので減らさない（Q44）。
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             items = [f"Q{i:03d} item {i}" for i in range(1, 202)]
@@ -304,7 +306,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
                 r = subprocess.run([str(RELAY), "demo201", "start"], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-                meta = wait_run_settled(proj, "DONE", timeout=180, msg="201 items DONE")
+                meta = wait_run_settled(proj, "DONE", timeout=1500, msg="201 items DONE")
                 self.assertEqual(meta["status"], "DONE")
                 self.assertEqual(meta["dispatched"], 201)
             finally:
