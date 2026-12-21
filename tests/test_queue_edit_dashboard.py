@@ -428,7 +428,7 @@ console.log(JSON.stringify({{
             self.assertNotIn("Q1169", res["qHtml"])
             for qid in ("Q1170", "Q1171", "Q1172", "Q1173"):
                 self.assertIn(f'data-item="{qid}"', res["qHtml"])
-            self.assertIn('<span class="t out">[Opus]</span>', res["qHtml"])
+            self.assertIn('<span class="t opus">[Opus]</span>', res["qHtml"])
             self.assertIn('<span class="t out">[レビュー:codex]</span>', res["qHtml"])
             self.assertNotIn("empty-msg", res["qHtml"])
             self.assertEqual(res["kpiNext"], "4")
@@ -837,6 +837,181 @@ print(json.dumps({
             self.assertEqual(l1["elapsed_min"], 7)
             self.assertEqual(l1["idle_min"], 2)
             self.assertNotIn("ran_min", l1)
+
+    def test_dashboard_usage_bars_link_q_numbers_to_full_modal(self):
+        """「ループの区切りごと（最後に回した順）」の Q 番号もクリックで詳細モーダルを開けること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            done_lines = [f"- Q{i:02d} 済んだ作業{i}（詳細メモ）" for i in range(1, 18)]
+            (proj / "queue.md").write_text(
+                "次の番号：Q50\n\n"
+                "## 次にやる\n"
+                "- Q20 [Opus] 次にやる作業の詳細\n\n"
+                "## 止めたもの（人が見る）\n"
+                "- Q19 [要承認] 止めた作業の詳細\n\n"
+                "## 済んだもの\n" + "\n".join(done_lines) + "\n",
+                encoding="utf-8",
+            )
+            usage_rows = ["開始\t項目\tモデル\t分\tUSD\t回数\t入力\t出力\t終了"]
+            for i in range(1, 18):
+                usage_rows.append(f"12/20 10:{i:02d}\tQ{i:02d}\tsonnet\t5\t0.50\t3\t100\t50\tdone")
+            usage_rows.append("12/20 11:00\tQ19\tsonnet\t4\t0.40\t2\t100\t50\tstop")
+            usage_rows.append("12/20 11:10\tQ20\topus\t8\t1.20\t4\t200\t80\tcontinue")
+            usage_rows.append("12/20 11:20\tinbox\tsonnet\t2\t0.10\t1\t50\t20\tdone")
+            usage_rows.append("12/20 11:30\tQ99\tsonnet\t3\t0.30\t2\t50\t20\tdone")
+            (proj / "usage.tsv").write_text("\n".join(usage_rows) + "\n", encoding="utf-8")
+
+            res = subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            section = html_text.split("ループの区切りごと（最後に回した順）</h3>", 1)[1].split("<h2>いま</h2>", 1)[0]
+
+            # 次にやる・止めたもの・済んだもの（先頭15件内 & 折りたたみ内）の Q 番号が .qid リンクになる
+            self.assertIn('<a href="#" class="qid" data-full="Q20 [Opus] 次にやる作業の詳細">Q20</a>', section)
+            self.assertIn('<a href="#" class="qid" data-full="Q19 [要承認] 止めた作業の詳細">Q19</a>', section)
+            self.assertIn('<a href="#" class="qid" data-full="Q17 済んだ作業17（詳細メモ）">Q17</a>', section)
+            # 15件より後ろの折りたたみ行（Q01）も .qid リンクになっている
+            self.assertIn('<a href="#" class="qid" data-full="Q01 済んだ作業1（詳細メモ）">Q01</a>', section)
+            # queue.md に存在しない inbox・Q99 はリンクにならない
+            self.assertIn('<span class="l">inbox</span>', section)
+            self.assertIn('<span class="l">Q99</span>', section)
+
+            # クリックイベントで #full モーダルが開き、全文が入ることを node で確認
+            script = re.search(r"<script>(.*?)</script>", html_text, re.S).group(1)
+            runner = td / "run_click_modal.js"
+            runner.write_text(
+                f"""
+let clickHandler = null;
+const bodyEl = {{ textContent: '' }};
+let shown = false;
+const dlg = {{ querySelector: (s) => (s === '.body' ? bodyEl : null), showModal: () => {{ shown = true; }} }};
+global.window = {{ RELAY_NOW: null }};
+global.document = {{
+  querySelectorAll: () => [],
+  getElementById: (id) => (id === 'full' ? dlg : null),
+  createElement: () => ({{ remove() {{}} }}),
+  addEventListener: (ev, fn) => {{ if (ev === 'click') clickHandler = fn; }},
+  body: {{ appendChild: () => {{}} }},
+}};
+global.setInterval = () => {{}};
+{script}
+let prevented = false;
+clickHandler({{
+  target: {{ closest: (sel) => (sel === '.qid' ? {{ dataset: {{ full: 'Q17 済んだ作業17（詳細メモ）' }} }} : null) }},
+  preventDefault: () => {{ prevented = true; }},
+}});
+console.log(JSON.stringify({{ shown, prevented, text: bodyEl.textContent }}));
+""",
+                encoding="utf-8",
+            )
+            r = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertTrue(out["shown"])
+            self.assertTrue(out["prevented"])
+            self.assertEqual(out["text"], "Q17 済んだ作業17（詳細メモ）")
+
+    def test_dashboard_now_lane_and_queue_share_emphasis_badges(self):
+        """「いま」のレーン表示・次にやる・「queue：次にやる」で Opus・排他・Q~~のあと 等が共通処理で強調表示されること。"""
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            proj, env = self._setup(
+                td,
+                dashboard_json=json.dumps({"title": "demo", "goal": "g", "scope": []}),
+            )
+            (proj / "config").write_text(
+                (proj / "config").read_text(encoding="utf-8").replace("LANES=1", "LANES=3"),
+                encoding="utf-8",
+            )
+            (proj / "queue.md").write_text(
+                "次の番号：Q20\n\n"
+                "## 次にやる\n"
+                "- Q10 [Opus] [排他:マイグレーション] Q01・Q02 のあと 本体の修正\n"
+                "- Q11 [排他:Q10] [最後] Q05のあと 仕上げ作業\n"
+                "- Q12 [排他:画面の枠] モデル設定でOpusの項目\n"
+                "- Q13 [Opus] [排他:All] Q10 と Q11 のあと 待機タスク\n\n"
+                "## 済んだもの\n"
+                "- Q01 済み1\n"
+                "- Q02 済み2\n"
+                "- Q05 済み5\n",
+                encoding="utf-8",
+            )
+            lanes_setup = [
+                (1, "Q10", "- Q10 [Opus] [排他:マイグレーション] Q01・Q02 のあと 本体の修正\n", "opus"),
+                (2, "Q11", "- Q11 [排他:Q10] [最後] Q05のあと 仕上げ作業\n", "sonnet"),
+                # レーン3 は line 側に [Opus] も [排他:画面の枠] もないが、model=opus かつ queue.md に排他追記あり
+                (3, "Q12", "- Q12 モデル設定でOpusの項目\n", "opus"),
+            ]
+            for n, item, line_text, model in lanes_setup:
+                ld = proj / "lanes" / str(n)
+                ld.mkdir(parents=True)
+                (ld / "item").write_text(f"{item}\n", encoding="utf-8")
+                (ld / "phase").write_text("work\n", encoding="utf-8")
+                (ld / "line").write_text(line_text, encoding="utf-8")
+                (ld / "model").write_text(f"{model}\n", encoding="utf-8")
+
+            res = subprocess.run(
+                ["python3", str(ROOT / "dashboard" / "build.py"), "proj"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            now_data = self._read_now_data(proj)
+
+            # now_data の各レーンに共通の badges が入っていること
+            l1, l2, l3 = now_data["lanes"]
+            self.assertEqual(
+                l1["badges"],
+                [
+                    {"label": "[Opus]", "cls": "opus"},
+                    {"label": "[排他:マイグレーション]", "cls": "excl"},
+                    {"label": "Q01・Q02 のあと", "cls": "dep"},
+                ],
+            )
+            self.assertEqual(
+                l2["badges"],
+                [
+                    {"label": "[排他:Q10]", "cls": "excl"},
+                    {"label": "[最後]", "cls": "dep"},
+                    {"label": "Q05 のあと", "cls": "dep"},
+                ],
+            )
+            self.assertEqual(
+                l3["badges"],
+                [
+                    {"label": "[Opus]", "cls": "opus"},
+                    {"label": "[排他:画面の枠]", "cls": "excl"},
+                ],
+            )
+
+            # renderNow() の出力を確認（レーン・いまの次にやる・下の queue：次にやる）
+            rendered = self._run_render_now(td, html_text, now_data)
+            top = rendered["nowTopHtml"]
+            self.assertIn('<span class="t opus">[Opus]</span>', top)
+            self.assertIn('<span class="t excl">[排他:マイグレーション]</span>', top)
+            self.assertIn('<span class="t dep">Q01・Q02 のあと</span>', top)
+            self.assertIn('<span class="t excl">[排他:Q10]</span>', top)
+            self.assertIn('<span class="t dep">[最後]</span>', top)
+            self.assertIn('<span class="t dep">Q05 のあと</span>', top)
+            self.assertIn('<span class="t excl">[排他:画面の枠]</span>', top)
+            # レーン見出しの Q10 もクリック詳細リンクになっている
+            self.assertIn('<a href="#" class="qid" data-full="Q10 [Opus] [排他:マイグレーション] Q01・Q02 のあと 本体の修正">Q10</a>', top)
+            # 待機タスク Q13 も「いま」の次にやる・下の queue：次にやるの両方で同じ強調バッジが出る
+            self.assertIn('<span class="t dep">Q10・Q11 のあと</span>', top)
+            self.assertIn('<span class="t mid">[排他:All]</span>', rendered["qHtml"])
+            self.assertIn('<span class="t opus">[Opus]</span>', rendered["qHtml"])
+            self.assertIn('<span class="t dep">Q10・Q11 のあと</span>', rendered["qHtml"])
+
+            # 静的 HTML と renderNow() の queue：次にやるが完全一致する
+            static_next = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
+            self.assertEqual(rendered["qHtml"], static_next)
 
 
 if __name__ == "__main__":

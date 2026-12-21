@@ -121,12 +121,20 @@ def requirement_coverage(repo, spec, code_paths):
     return len(examples), n_ex, n_hit, untested, no_example, titles
 
 
-def bars(items, w=560):
+def bars(items, w=560, item_details=None):
     if not items:
         return ''
     mx = max(v for _, v in items) or 1
-    return fold([f'<div class="b"><span class="l">{e(k)}</span><span class="r" style="width:{v / mx * w:.0f}px"></span>'
-                 f'<span class="v">${v:.2f}</span></div>' for k, v in items], 15, '件')
+    details = item_details or {}
+    rows = []
+    for k, v in items:
+        label = queue_view.render_qid_link(k, details[k]) if k in details else e(k)
+        rows.append(
+            f'<div class="b"><span class="l">{label}</span>'
+            f'<span class="r" style="width:{v / mx * w:.0f}px"></span>'
+            f'<span class="v">${v:.2f}</span></div>'
+        )
+    return fold(rows, 15, '件')
 
 
 def fold(parts, n, unit):
@@ -143,6 +151,16 @@ def hm(m):
     return f'{m // 60}時間{m % 60}分'
 
 
+def dashboard_index_url():
+    url = os.environ.get('AGENT_RELAY_DASHBOARD_URL', '').strip()
+    if url:
+        return url.rstrip('/') + '/'
+    port = os.environ.get('AGENT_RELAY_DASHBOARD_PORT', '18790').strip()
+    if not port.isdigit():
+        port = '18790'
+    return f'http://127.0.0.1:{port}/'
+
+
 def main(name):
     relay_dir = f'{HOME_DIR}/{name}'
     cfg = json.load(open(f'{relay_dir}/dashboard.json'))
@@ -150,6 +168,11 @@ def main(name):
     nxt, done, stopped = queue_sections(relay_dir)
     running = running_items(relay_dir)
     nxt_waiting = queue_view.waiting_next(nxt, running)
+    lane_lines = [
+        queue_view.read_text(p).strip().removeprefix('- ')
+        for p in sorted(glob.glob(f'{relay_dir}/lanes/*/line'))
+    ]
+    item_details = queue_view.item_lines_by_id(nxt, done, stopped, extra_lines=lane_lines)
     inbox_pending = sorted(glob.glob(f'{relay_dir}/inbox/*.md'))
     n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
     talk = estimate(relay_dir, cfg.get('claude_projects', []))
@@ -183,6 +206,7 @@ def main(name):
                      for d in days], 7, '日')
     unpriced = '、'.join(f'{m} {v:,}' for m, v in talk['unpriced_tokens'].items() if m != '<synthetic>')
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
+    home_url = dashboard_index_url()
 
     page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta http-equiv="refresh" content="300"><title>{e(cfg.get("title", name))}</title><style>
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1100px;color:#1f2328;background:#fff;padding:0 16px}}
@@ -190,29 +214,34 @@ h1{{font-size:22px}} h2{{font-size:17px;margin-top:32px;border-bottom:1px solid 
 .k{{display:flex;gap:12px;flex-wrap:wrap}} .c{{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:150px}}
 .c b{{display:block;font-size:26px}} .c span{{color:#59636e;font-size:12px}}
 table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{border-bottom:1px solid #eaeef2;padding:6px;text-align:left;vertical-align:top}}
-.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}} .excl{{background:#ddf4ff;color:#0969da}}
-.b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap;color:#1f2328}} .t.ok{{background:#dafbe1;color:#1f2328}} .t.mid{{background:#fff8c5;color:#1f2328}} .t.ng{{background:#ffebe9;color:#1f2328}} .t.out{{background:#eaeef2;color:#1f2328}} .t.excl{{background:#ddf4ff;color:#0969da}} .t.opus{{background:#fbefff;color:#8250df;font-weight:600}} .t.dep{{background:#fff1e5;color:#bc4c00;font-weight:600}}
+.b{{display:flex;align-items:center;font-size:12px;margin:2px 0}} .l{{width:60px;flex-shrink:0}} .r{{height:12px;background:#4f6bed;display:inline-block;margin-right:6px}}
 li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 dialog{{max-width:760px;width:90%;border:1px solid #d0d7de;border-radius:8px;padding:16px 20px}} dialog::backdrop{{background:rgba(0,0,0,.35)}}
 dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:12px}} .qid{{font-weight:600}} button.more{{margin:6px 0;font-size:12px}}
 [hidden]{{display:none!important}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 </style></head><body>
+<div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
 function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
+function renderBadges(badges){{
+  return (badges||[]).map(b=>'<span class="t '+esc(b.cls)+'">'+esc(b.label)+'</span>').join(' ');
+}}
+function renderItemInline(it){{
+  const badges=renderBadges(it.badges);
+  if(it.id){{
+    return '<a href="#" class="qid" data-full="'+esc(it.full)+'">'+esc(it.id)+'</a>'+(badges?' '+badges:'')+' '+esc(it.body);
+  }}
+  return (badges?badges+' ':'')+esc(it.body);
+}}
 function renderQueueList(el,items){{
   if(!el) return;
   if(!items||!items.length){{el.innerHTML='<li class="empty-msg">なし</li>'; return;}}
-  el.innerHTML=items.map(it=>{{
-    const badges=(it.badges||[]).map(b=>'<span class="t '+esc(b.cls)+'">'+esc(b.label)+'</span>').join(' ');
-    if(it.id){{
-      return '<li data-item="'+esc(it.id)+'"><a href="#" class="qid" data-full="'+esc(it.full)+'">'+esc(it.id)+'</a>'+(badges?' '+badges:'')+' '+esc(it.body)+'</li>';
-    }}
-    return '<li>'+(badges?badges+' ':'')+esc(it.body)+'</li>';
-  }}).join('');
+  el.innerHTML=items.map(it=>it.id?'<li data-item="'+esc(it.id)+'">'+renderItemInline(it)+'</li>':'<li>'+renderItemInline(it)+'</li>').join('');
 }}
 function setKpi(id,val){{
   const c=document.getElementById(id); if(!c) return;
@@ -253,23 +282,29 @@ function renderNow(){{
   if(d.state&&d.state[0]&&d.state[0]!=='RUNNING'&&st!=='DONE') h+='<p><small>state：'+esc(d.state[0])+'</small></p>';
   if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
   for(const l of d.lanes){{
-    h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+esc(l.item||'空き')+'</b> ';
+    const itemLabel=l.item?(l.full?'<a href="#" class="qid" data-full="'+esc(l.full)+'">'+esc(l.item)+'</a>':esc(l.item)):'空き';
+    h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+itemLabel+'</b> ';
     if(l.item){{
       const cls=/HOLD/.test(l.tag)?'ng':/^停止中/.test(l.tag)?'out':/起こし直し|再開待ち|レビュー停止/.test(l.tag)?'mid':'ok';
-      h+='<span class="t '+cls+'">'+esc(l.tag)+'</span> <small>'+esc(l.model);
+      const badges=renderBadges(l.badges);
+      h+='<span class="t '+cls+'">'+esc(l.tag)+'</span>'+(badges?' '+badges:'')+' <small>'+esc(l.model);
       if(l.elapsed_min!=null) h+='・始めて'+l.elapsed_min+'分';
       if(l.idle_min!=null) h+='・最後の動き'+l.idle_min+'分前';
       else if(l.last_at){{
         const span=l.log_start?(l.log_start.slice(0,5)===l.last_at.slice(0,5)?l.log_start+'〜'+l.last_at.slice(6):l.log_start+'〜'+l.last_at):l.last_at;
         h+='・最後の実行 '+esc(span)+(l.ran_min!=null?'（'+l.ran_min+'分）':'');
       }}
-      h+='</small><div class="ln">'+esc(l.line)+'</div>';
+      const desc=l.body!=null?l.body:(l.line||'');
+      h+='</small><div class="ln">'+esc(desc)+'</div>';
       if(l.said) h+='<div class="said">💬 '+esc(l.said)+'</div>';
       if(l.events&&l.events.length) h+='<ul class="ev">'+l.events.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>';
     }} else if(/HOLD/.test(l.tag)) h+='<span class="t ng">'+esc(l.tag)+'</span>';
     h+='</div>';
   }}
-  const nx=d.next&&d.next.length?'<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>':'';
+  const nxItems=Array.isArray(d.queue_next)?d.queue_next.slice(0,3):null;
+  const nx=nxItems&&nxItems.length
+    ?'<p><small>次にやる：'+nxItems.map(renderItemInline).join('<br>')+'</small></p>'
+    :(d.next&&d.next.length?'<p><small>次にやる：'+d.next.map(esc).join('<br>')+'</small></p>':'');
   // 一番上と「queue：次にやる」の上の2か所に出す（queue を見ているときにも分かるように）。次にやるは一番上だけ（下はすぐ下が queue）
   document.querySelectorAll('.now').forEach(el=>el.innerHTML=el.dataset.next?h+nx:h);
   // HTML 再生成前でも、dashboard-now.js の最新 queue（単一ソース）で「queue：次にやる」「止めたもの」・KPI を丸ごと同期する
@@ -310,6 +345,14 @@ document.addEventListener('click',ev=>{{
   const a=ev.target.closest('.qid'); if(!a) return; ev.preventDefault();
   const dlg=document.getElementById('full'); dlg.querySelector('.body').textContent=a.dataset.full; dlg.showModal();
 }});
+if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protocol==='https:')){{
+  const nl=document.getElementById('nav-home-link');
+  if(nl){{
+    nl.setAttribute('href','/');
+    const dup=Array.from(document.querySelectorAll('a[href="/"]')).some(a=>a!==nl&&a.textContent.includes('全案件一覧'));
+    if(dup&&nl.parentElement) nl.parentElement.hidden=true;
+  }}
+}}
 </script>
 <dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
@@ -342,7 +385,7 @@ document.addEventListener('click',ev=>{{
 <p><small>対話の会話は、残っている記録のトークン数に、ループの記録から推定した単価を当てた見積もり。単価の分からないモデル（{e(unpriced or "なし")} トークン）は入れていない。{e(cfg.get("records_note", ""))}</small></p>
 <h3 style="font-size:14px">日ごと（対話の会話の稼働・推定費用）</h3>
 <div class="fold"><table><tr><th>日（新しい順）</th><th>稼働</th><th>費用</th></tr>{day_rows.split('<!--fold-->')[0]}</table>{"".join(day_rows.split('<!--fold-->')[1:])}</div>
-<h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items())).replace('<!--fold-->', '')}</div>
+<h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
 <h2>いま</h2><div class="now"></div>
 <h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>
 <h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul>

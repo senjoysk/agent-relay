@@ -17,6 +17,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import socketserver
 import sys
 import urllib.parse
@@ -243,9 +244,12 @@ def dispatch_request(norm_home, method, raw_path):
             html_path = os.path.join(pdir, "dashboard.html")
             if os.path.isfile(html_path):
                 raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="replace")
-                nav = '<div style="margin-bottom:10px;font-size:12px"><a href="/">← Agent Relay 全案件一覧</a></div>'
-                if "<body>" in raw:
-                    raw = raw.replace("<body>", "<body>\n" + nav, 1)
+                if 'id="nav-home-link"' in raw:
+                    raw = re.sub(r'(<a\s+id="nav-home-link"\s+href=")[^"]*(")', r"\1/\2", raw, count=1)
+                else:
+                    nav = '<div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="/">← Agent Relay 全案件一覧</a></div>'
+                    if "<body>" in raw:
+                        raw = raw.replace("<body>", "<body>\n" + nav, 1)
                 return 200, "text/html; charset=utf-8", raw.encode("utf-8"), {}
             # 読み取り専用サーバーのため GET/HEAD で build.py 実行やファイル生成は行わず簡易表示を返す
             snap = relay_now.snapshot(pdir)

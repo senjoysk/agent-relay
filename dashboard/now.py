@@ -486,7 +486,8 @@ def snapshot(relay_dir, now=None):
             stop_reason = '停止済み' if state_first else '未起動'
 
     todo, done, stopped = queue_view.parse_sections(relay_dir)
-    todo_ids = {queue_view.item_id_of(x) for x in todo} - {None}
+    todo_by_id = {queue_view.item_id_of(x): x for x in todo if queue_view.item_id_of(x)}
+    todo_ids = set(todo_by_id)
     lanes = []
     for n in range(1, lane_count(relay_dir) + 1):
         ld = f'{relay_dir}/lanes/{n}'
@@ -494,10 +495,30 @@ def snapshot(relay_dir, now=None):
         phase = read(f'{ld}/phase').strip()
         hold = os.path.exists(f'{ld}/HOLD') or phase == 'held'
         if not hold and phase == 'reaped':
-            lanes.append({'n': n, 'item': '', 'line': '', 'model': '', 'start': '', 'tag': '空き'})
+            lanes.append({
+                'n': n, 'item': '', 'line': '', 'body': '', 'full': '',
+                'badges': [], 'model': '', 'start': '', 'tag': '空き',
+            })
             continue
-        lane = {'n': n, 'item': item, 'line': short(read(f'{ld}/line').strip().removeprefix('- '), 400),
-                'model': read(f'{ld}/model').strip(), 'start': read(f'{ld}/start').strip()}
+        raw_line = read(f'{ld}/line').strip().removeprefix('- ')
+        queue_line = todo_by_id.get(item, '') if item else ''
+        effective_line = raw_line or queue_line
+        lane_model = read(f'{ld}/model').strip()
+        if item:
+            extra = [queue_line] if raw_line and queue_line and queue_line != raw_line else None
+            fmt = queue_view.format_item(effective_line, max_len=400, model=lane_model, extra_lines=extra)
+        else:
+            fmt = {'id': '', 'badges': [], 'body': '', 'full': ''}
+        lane = {
+            'n': n,
+            'item': item,
+            'line': short(effective_line, 400),
+            'body': fmt['body'],
+            'full': fmt['full'],
+            'badges': fmt['badges'],
+            'model': lane_model,
+            'start': read(f'{ld}/start').strip(),
+        }
         if hold:
             base_tag = 'HOLD（人が見る）'
         elif not item:

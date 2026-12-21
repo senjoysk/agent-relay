@@ -210,6 +210,43 @@ class DashboardServerTests(unittest.TestCase):
             self.assertFalse((proj / "dashboard.html").exists())
             self.assertFalse((proj / "dashboard-now.js").exists())
 
+    def test_built_dashboard_has_home_link_and_no_duplicate_when_served(self):
+        """build.py が生成した dashboard.html は file:// でも全案件一覧リンクを持ち、serve.py 経由で二重にならないこと。"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            home = base / "relay-home"
+            repo = base / "repo"
+            repo.mkdir(parents=True)
+            proj = home / "delta"
+            proj.mkdir(parents=True)
+            (proj / "config").write_text(f'REPO="{repo}"\nMODEL=sonnet\nLANES=1\n', encoding="utf-8")
+            (proj / "queue.md").write_text("## 次にやる\n- Q01 delta task\n\n## 済んだもの\n", encoding="utf-8")
+            (proj / "dashboard.json").write_text(
+                json.dumps({"title": "Delta", "goal": "g", "scope": []}),
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                AGENT_RELAY_HOME=str(home),
+                AGENT_RELAY_DASHBOARD_PORT="18795",
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+            subprocess.run(
+                [sys.executable, str(ROOT / "dashboard" / "build.py"), "delta"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            raw_html = (proj / "dashboard.html").read_text(encoding="utf-8")
+            self.assertIn('<a id="nav-home-link" href="http://127.0.0.1:18795/">← Agent Relay 全案件一覧</a>', raw_html)
+
+            code, _, body, _ = dash_serve.dispatch_request(
+                os.path.realpath(str(home)), "GET", "/project/delta/dashboard.html"
+            )
+            self.assertEqual(code, 200)
+            served_html = body.decode("utf-8")
+            self.assertIn('<a id="nav-home-link" href="/">← Agent Relay 全案件一覧</a>', served_html)
+            self.assertEqual(served_html.count("← Agent Relay 全案件一覧"), 1)
+
     def test_dashboard_server_rejects_non_loopback_and_bad_port(self):
         r = subprocess.run(
             [sys.executable, str(ROOT / "dashboard" / "serve.py"), "--host", "0.0.0.0", "--port", "18790"],
