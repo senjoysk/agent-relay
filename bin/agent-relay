@@ -2715,7 +2715,7 @@ while true; do
             if [ -n "$b_item" ] && [ "${b_cnt:-0}" -gt 0 ]; then
               b_key="barrier:${b_item}:${idle_str}"
               if [ "$b_key" != "$LAST_BARRIER_KEY" ]; then
-                notify "$NAME" "[排他:All] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。[排他:All] を下げるか、監督が見る"
+                notify "$NAME" "[排他:All] ${b_item} の下に配れる区切りが ${b_cnt} 件ある。レーン${idle_str}が空いている。実行順を調整できる可能性がある"
                 LAST_BARRIER_KEY="$b_key"
               fi
             else

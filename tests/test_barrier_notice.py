@@ -185,7 +185,7 @@ class BarrierNoticeUnitTest(unittest.TestCase):
                     snap = relay_now.snapshot(str(d))
                     self.assertEqual(
                         snap.get("barrier_notice"),
-                        "[排他:All] Q653 の下に配れる区切りが 2 件ある。レーン2が空いている。[排他:All] を下げるか、監督が見る",
+                        "[排他:All] Q653 の下に配れる区切りが 2 件ある。レーン2が空いている。実行順を調整できる可能性がある",
                     )
 
                     # When lane 2 is also busy, no idle lane -> no barrier_notice
@@ -291,7 +291,7 @@ class BarrierNoticeIntegrationTest(unittest.TestCase):
                     )
 
                     (sync_dir / "hold_Q01").write_text("1", encoding="utf-8")
-                    expected_msg = "[排他:All] Q653 の下に配れる区切りが 2 件ある。レーン2が空いている。[排他:All] を下げるか、監督が見る"
+                    expected_msg = "[排他:All] Q653 の下に配れる区切りが 2 件ある。レーン2が空いている。実行順を調整できる可能性がある"
                     out_path = base / "relay.out"
                     with out_path.open("w+", encoding="utf-8") as fo:
                         p = subprocess.Popen(
