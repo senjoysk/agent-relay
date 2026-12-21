@@ -100,14 +100,14 @@ msg_file.write_text(msg_text + "\\n", encoding="utf-8")
 # Coordinate proj-a Q01 so it holds its RELAY_TMP file while proj-b starts fresh Q01 and Q02
 if name == "proj-a" and item == "Q01":
     (sync_dir / "a_q01_ready").write_text("1", encoding="utf-8")
-    deadline = time.time() + 15
+    deadline = time.time() + 90
     while not (sync_dir / "b_q02_started").exists():
         if time.time() > deadline:
             raise RuntimeError("timed out waiting for proj-b Q02 to start")
         time.sleep(0.05)
 
 if name == "proj-b" and item == "Q01":
-    deadline = time.time() + 15
+    deadline = time.time() + 90
     while not (sync_dir / "a_q01_ready").exists():
         if time.time() > deadline:
             raise RuntimeError("timed out waiting for proj-a Q01 ready")
@@ -152,6 +152,7 @@ print(json.dumps({
 """
 
 
+# 1区切りの切り替え（選定・取り込み・待ち）に負荷時は十数秒かかり、20秒では足りなかった（Q57）。待ちは余裕を持たせる。
 class ParallelProjectsTest(unittest.TestCase):
     def test_two_projects_run_concurrently_without_tmp_collision(self):
         with tempfile.TemporaryDirectory() as td:
@@ -190,8 +191,8 @@ class ParallelProjectsTest(unittest.TestCase):
                 pa = subprocess.Popen([str(RELAY), "proj-a", "2"], env=env, stdout=fa, stderr=subprocess.STDOUT)
                 pb = subprocess.Popen([str(RELAY), "proj-b", "2"], env=env, stdout=fb, stderr=subprocess.STDOUT)
                 try:
-                    rc_a = pa.wait(timeout=20)
-                    rc_b = pb.wait(timeout=20)
+                    rc_a = pa.wait(timeout=120)
+                    rc_b = pb.wait(timeout=120)
                 except subprocess.TimeoutExpired:
                     for p in (pa, pb):
                         p.terminate()
@@ -340,7 +341,7 @@ sync_dir = pathlib.Path(os.environ["TEST_SYNC_DIR"])
 if item == "Q01":
     # Q02 のレーンが main（Q01 前）から作られたと確定してから Q01 を進める。
     # 待たないと、Q01 が先に取り込まれたあとで Q02 のレーンが作られ、rebase も VERIFY_CMD も起きない（Q50）
-    deadline = time.time() + 15
+    deadline = time.time() + 90
     while not (sync_dir / "q02_started").exists():
         if time.time() > deadline:
             raise RuntimeError("timeout waiting q02")
@@ -348,7 +349,7 @@ if item == "Q01":
 if item == "Q02":
     (sync_dir / "q02_started").write_text("1", encoding="utf-8")
     # Wait until Q01 finishes and advances main so Q02 triggers rebase + VERIFY_CMD
-    deadline = time.time() + 15
+    deadline = time.time() + 90
     while not (sync_dir / "q01_committed").exists():
         if time.time() > deadline:
             raise RuntimeError("timeout waiting q01")
