@@ -221,6 +221,7 @@ REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
 REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
+RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
 source "$DIR/config"
 case "$VERIFY_RETRY" in
   legacy|transient) ;;
@@ -547,6 +548,26 @@ POLL_INTERVAL=${POLL_INTERVAL:-20}
 BACKOFF_SEC=${BACKOFF_SEC:-1800}
 MERGE_RETRY_SEC=${MERGE_RETRY_SEC:-60}
 CLAUDE_BIN=${CLAUDE_BIN:-claude}
+
+# RELAY_CHECK_HOOK=1 のとき、実装・修正の claude 起動にだけ relay-check-hook を --settings で足し（既存 hook と共存）、
+# PATH の先頭に bin を足して relay-check を呼べるようにする。無効時は RC_HOOK_ARGS 空・PATH 不変。レビュー等の起動には使わない。
+relay_check_prepare() {
+  local work_tmp="$1"
+  RC_HOOK_ARGS=(); RC_PATH="$PATH"
+  [ "${RELAY_CHECK_HOOK:-0}" = "1" ] || return 0
+  mkdir -p "$work_tmp"
+  if python3 -I "$SCRIPT_DIR/relay-check-hook" --print-settings > "$work_tmp/relay-check-hook.json" 2>/dev/null; then
+    RC_HOOK_ARGS=(--settings "$work_tmp/relay-check-hook.json")
+    RC_PATH="$SCRIPT_DIR:$PATH"
+  else
+    echo "[警告] relay-check-hook の設定を作れず、hook なしで起動する" >&2
+  fi
+}
+relay_check_prompt_note() {
+  [ "${RELAY_CHECK_HOOK:-0}" = "1" ] || return 0
+  print -r -- "
+- テスト・ビルドは relay-check run <コマンド>（PATH に入れてある）で1回だけ実行し、出力は relay-check show [ID] --tail N / --grep PATTERN で読む。テスト・ビルドの出力を tail/head/grep 等へ直接パイプすると hook が起動前に拒否する（修正後の relay-check run の再実行は可）。"
+}
 DRAINING=0
 STOP_REASON=""
 STOP_EXIT=0
@@ -1116,7 +1137,8 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
         echo "[レーン$n] $item 起こし直し（$fail_reason・${total_fixes}回目・--resume $sid）→ $fix_log"
         local fix_ext_rev=0
         [ "$rb_fix" = "codex" ] && fix_ext_rev=1
-        ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" \
+        relay_check_prepare "$work_tmp"
+        ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
         watchdog "$CPID" "$fix_log" &
@@ -1468,7 +1490,8 @@ review_gate_lane() {
     local fix_start=$(date '+%m/%d %H:%M')
     local fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix-rev${total_rounds_persisted}.jsonl"
     echo "[レーン$n] $item Codex 指摘修正（${next_cycle}/${max_cycles}回目・$fix_model・--resume $sid）→ $fix_log"
-    ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" \
+    relay_check_prepare "$work_tmp"
+    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
         --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
     CPID=$!
     watchdog "$CPID" "$fix_log" &
@@ -1700,7 +1723,7 @@ run_lane_worker() {
 - レーンのフォルダ：$lane_dir（RELAY_NAME=$NAME、RELAY_LANE=$n）
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
 - 新しく足す項目に使う番号：${newnums:-なし}（Q の番号が足りなければ Q?1・Q?2 の形で書く。${counter_hint}）
-- 使える排他の名前（[排他:名前]）：$excl_desc"
+- 使える排他の名前（[排他:名前]）：$excl_desc$(relay_check_prompt_note)"
   if [ "$RB" = "codex" ]; then
     PROMPT="$PROMPT
 - レビュー方針：この項目はコミット後に agent-relay が Codex で自動レビューするため、この会話内でレビュー用の Agent / Task は呼ばない。"
@@ -1717,7 +1740,8 @@ run_lane_worker() {
   local EXT_REV=0
   [ "$RB" = "codex" ] && EXT_REV=1
   echo "[レーン$n] $item（$M・review:$RB）開始 $START → $LOG（途中は agent-relay $NAME watch）"
-  ( cd "$wt" && RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" \
+  relay_check_prepare "$work_tmp"
+  ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" "${RC_HOOK_ARGS[@]}" \
       --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
   watchdog "$CPID" "$LOG" &

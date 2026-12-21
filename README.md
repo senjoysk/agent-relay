@@ -113,6 +113,17 @@ bin/relay-check show [ID] [--tail N] [--grep PATTERN]       # 保存ログを読
 - 限界：標準出力と標準エラーは同じファイルに混ぜるため、行の順序は子プロセスのバッファ次第。ログは `RELAY_TMP` と一緒に消える。
 - 実測（`tests/test_relay_check.py`・模擬の Q03 相当の失敗）：出力確認のたびに直接再実行すると起動2回、`run`＋`show`2回だと起動1回。終了値は保持。修正後の `run` は必ず起動する。電力は測っていない（不明）。
 
+#### 出力の直接パイプを起動前に止める hook（`bin/relay-check-hook`・案件ごとの opt-in）
+
+Claude Code の PreToolUse(Bash) hook。テスト・ビルドの出力を `tail`/`head`/`grep`/`sed`/`awk` 等へ直接パイプする呼び出し（例：`python3 -I tests/test_x.py 2>&1 | tail`）と、`relay-check run` の出力の切り捨てを、実行前に拒否して `run` と `show` を案内する。
+
+- 有効化：案件の `config` に `RELAY_CHECK_HOOK=1`（または環境変数）。**既定は無効**で、無効なら起動引数も PATH も変わらない。有効にするのは監督・人が行う。
+- 有効時、agent-relay は**実装・修正の claude 起動だけ**（初回・VERIFY 失敗の起こし直し・Codex 指摘の修正）に `--settings $RELAY_TMP/relay-check-hook.json`（この hook だけを足す。既存の settings・hook とは共存）を付け、PATH 先頭に `bin` を足し、区切りの指示に `relay-check` の使い方を1行足す。レビュー等の起動と CLI の設定ファイルは変えない。
+- 拒否：パイプの前段が、`python/python3` の `tests/test_*.py`・`-m unittest|pytest`、`pytest`、`dotnet build|test`、`npm|pnpm|yarn test|run build` 等、または `relay-check run`、かつ後段が `tail head grep egrep fgrep rg ag ack sed awk cut wc less more`。`2>&1`・`|&`・`&&`/`;` の複合・`( )`・`timeout`/`env`/環境変数付き・`bash -c "…"` の中も見る。
+- 許可：`relay-check show`（`| grep` 等も可）、既存ログ（`tail out.log`）の検索、パイプ無しの実行、リダイレクトだけの実行、無関係なコマンド、引用符の中・ヒアドキュメント・コメントの文字列、修正後の `relay-check run` の再実行。
+- 限界：シェルの完全な解釈はしない（`$(…)`・変数展開・`eval`・括弧内の `;` をまたぐパイプは見ない。`{ …; } | tail`・`for/while … do … | tail`・`timeout -k 5 60`・`nice -n 10`・`npm --prefix d test`・`npm run test:unit`・`python3 -W error tests/…` は取りこぼす。逆に、ファイルへ出した後の `| tail` や `tee x | tail` は拒否する）。解釈できない入力は拒否せず許す。上記以外のコマンド（`make test` 等）は対象外。hook は出力を絞るパイプを止めるだけで、`run` を使わない直接実行そのものは止めない。
+- テスト：`bin/relay-check run python3 -I tests/test_relay_check_hook.py`（模擬入力・関数の取り出しのみ。claude は起動しない）。Q03 の実例（`… | tail`）の拒否と、許可例の誤拒否なしを含む。
+
 ### queue.md の積み方
 
 1行＝1項目＝1会話。一番上が次の区切り。くわしい決まりは各案件の `queue.md` 冒頭の「## 書き方」（見本は `templates/queue.md`）。

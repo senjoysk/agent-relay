@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Claude Code の PreToolUse(Bash) hook。テスト・ビルドの出力を直接パイプで切り捨てる呼び出しを、起動前に拒否する。
+
+  標準入力: hook の JSON（tool_name・tool_input.command）。拒否するときだけ deny の JSON を標準出力へ出す（終了値0）。
+  relay-check-hook --print-settings    claude の --settings に渡す JSON（この hook だけを足す。既存 hook とは共存）を出す。
+
+拒否するもの（パイプの前段が対象で、後段が tail/head/grep 等の絞り込み）:
+  ・テスト・ビルドの直接実行: python/python3 の tests/test_*.py・-m unittest/pytest、pytest、dotnet build/test、npm test/run build 等
+  ・relay-check run の出力の切り捨て
+許すもの: relay-check show（ログ検索）、無関係なコマンド、引用符の中の文字列、ヒアドキュメントの本文、パイプ無しの実行、
+  `2>&1` やファイルへのリダイレクトだけの実行、修正後の `relay-check run` の再実行。
+限界: シェルの完全な解釈はしない（`$(...)`・変数展開・括弧内の ; による分割・eval は見ない）。解釈できない入力は許す（拒否しない側に倒す）。
+"""
+import json, os, shlex, sys
+
+SEP = {'|', '|&', '&&', '||', ';', '&', '\n'}
+FILTERS = {'tail', 'head', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'cut', 'wc', 'less', 'more'}
+WRAPPERS = {'env', 'time', 'command', 'exec', 'nice', 'nohup', 'stdbuf', 'xargs'}
+SHELLS = {'bash', 'sh', 'zsh'}
+PY = {'python', 'python3'}
+
+def tokenize(s):
+    """引用・エスケープ・コメント・ヒアドキュメントを解釈して [(種別, 文字列)] を返す。種別は 'w'(語) か 'op'。"""
+    out, i, n, buf, has, pend = [], 0, len(s), [], False, []
+    def flush():
+        nonlocal buf, has
+        if has: out.append(('w', ''.join(buf)))
+        buf, has = [], False
+    while i < n:
+        c = s[i]
+        if c == '\\' and i + 1 < n:
+            if s[i+1] == '\n': i += 2; continue
+            buf.append(s[i+1]); has = True; i += 2; continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0: j = n
+            buf.append(s[i+1:j]); has = True; i = j + 1; continue
+        if c == '"':
+            j = i + 1; part = []
+            while j < n and s[j] != '"':
+                if s[j] == '\\' and j + 1 < n: part.append(s[j+1]); j += 2
+                else: part.append(s[j]); j += 1
+            buf.append(''.join(part)); has = True; i = j + 1; continue
+        if c in ' \t': flush(); i += 1; continue
+        if c == '#' and not has: 
+            j = s.find('\n', i); i = n if j < 0 else j; continue
+        if c == '\n':
+            flush(); out.append(('op', '\n')); i += 1
+            for d in pend:   # ヒアドキュメント本文を読み飛ばす
+                while i < n:
+                    j = s.find('\n', i); line = s[i:n if j < 0 else j]; i = n if j < 0 else j + 1
+                    if line.strip() == d: break
+            pend = []
+            continue
+        if s.startswith('<<', i) and not s.startswith('<<<', i):
+            flush(); j = i + 2
+            if j < n and s[j] == '-': j += 1
+            while j < n and s[j] in ' \t': j += 1
+            k = j
+            while k < n and s[k] not in ' \t\n;|&<>()': k += 1
+            pend.append(s[j:k].strip('\'"')); i = k; continue
+        if c in '|&;':
+            flush()
+            if s.startswith('||', i) or s.startswith('&&', i) or s.startswith('|&', i): op = s[i:i+2]; i += 2
+            elif c == '&' and i + 1 < n and s[i+1] == '>': i += 2; continue          # &> リダイレクト
+            elif c == '&' and i > 0 and s[i-1] in '<>': i += 1; buf.append('&'); has = True; continue  # 2>&1 の &
+            else: op = c; i += 1
+            out.append(('op', op)); continue
+        if c in '()':
+            flush(); i += 1; continue
+        buf.append(c); has = True; i += 1
+    flush()
+    return out
+
+def pipelines(tokens):
+    """tokens を && || ; & 改行で区切り、各区切りを | で段に分けた [[段の語リスト, ...], ...]。"""
+    res, stages, cur = [], [], []
+    for kind, t in tokens:
+        if kind == 'op' and t in ('|', '|&'): stages.append(cur); cur = []
+        elif kind == 'op': stages.append(cur); res.append(stages); stages, cur = [], []
+        else: cur.append(t)
+    stages.append(cur); res.append(stages)
+    return [[s for s in p if s] for p in res if any(p)]
+
+def is_redir(w):
+    return bool(w) and (w[0] in '<>' or (w[0].isdigit() and len(w) > 1 and w.lstrip('0123456789')[:1] in ('<', '>')))
+
+def head(words):
+    """環境変数代入・ラッパー・リダイレクトを除いた先頭の語と残りの語を返す。"""
+    w = [x for x in words if not is_redir(x)]
+    while w:
+        x = w[0]
+        if '=' in x and not x.startswith('=') and x.split('=', 1)[0].replace('_', 'a').isalnum(): w = w[1:]
+        elif os.path.basename(x) in WRAPPERS:
+            w = w[1:]
+            while w and (w[0].startswith('-') or ('=' in w[0] and not w[0].startswith('='))): w = w[1:]
+        elif os.path.basename(x) == 'timeout':
+            w = w[1:]
+            while w and w[0].startswith('-'): w = w[1:]
+            w = w[1:]
+        else: break
+    return (os.path.basename(w[0]), w[1:]) if w else ('', [])
+
+def classify(words):
+    """段を 'run' / 'show' / 'test' / 'filter' / 'shell:<引数>' / 'other' に分ける。"""
+    h, a = head(words)
+    pa = [x for x in a if not x.startswith('-')]
+    if h == 'relay-check' or (h in PY and pa and os.path.basename(pa[0]) == 'relay-check'):
+        if h != 'relay-check': a = a[a.index(pa[0]) + 1:]
+        return a[0] if a and a[0] in ('run', 'show') else 'other'
+    if h in FILTERS: return 'filter'
+    if h in SHELLS and '-c' in a and a.index('-c') + 1 < len(a): return 'shell:' + a[a.index('-c') + 1]
+    if h in PY:
+        pos = [x for x in a if not x.startswith('-')]
+        if '-m' in a and a.index('-m') + 1 < len(a) and a[a.index('-m') + 1] in ('unittest', 'pytest'): return 'test'
+        if pos and os.path.basename(pos[0]).startswith('test_') and pos[0].endswith('.py'): return 'test'
+        return 'other'
+    if h in ('pytest', 'py.test'): return 'test'
+    if h == 'dotnet': return 'test' if a and a[0] in ('build', 'test') else 'other'
+    if h in ('npm', 'pnpm', 'yarn'):
+        pos = [x for x in a if not x.startswith('-')]
+        if pos[:1] in (['test'], ['t']) or (pos[:1] == ['run'] and pos[1:2] in (['build'], ['test'])): return 'test'
+        if h == 'yarn' and pos[:1] == ['build']: return 'test'
+    return 'other'
+
+MSG_TEST = ('テスト・ビルドの出力を直接パイプで絞り込む呼び出しは拒否します（結果の確認のたびに再実行になるため）。'
+            'relay-check run <コマンド> を1回だけ実行し、出力は relay-check show [ID] --tail N / --grep PATTERN で読んでください。')
+MSG_RUN = ('relay-check run の出力を tail/head/grep 等で切り捨てる呼び出しは拒否します。'
+           'run は失敗箇所とIDを短く表示します。全文は relay-check show [ID] --tail N / --grep PATTERN で読んでください。')
+
+def check(cmd, depth=0):
+    """拒否理由を返す（許すなら None）。"""
+    try: toks = tokenize(cmd)
+    except Exception: return None
+    for stages in pipelines(toks):
+        kinds = [classify(s) for s in stages]
+        for k in kinds:
+            if k.startswith('shell:') and depth < 3:
+                r = check(k[6:], depth + 1)
+                if r: return r
+        for i, k in enumerate(kinds):
+            if k in ('run', 'test') and any(x == 'filter' for x in kinds[i+1:]):
+                return MSG_RUN if k == 'run' else MSG_TEST
+    return None
+
+def settings():
+    return {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+        {'type': 'command', 'command': 'python3 -I ' + shlex.quote(os.path.realpath(__file__))}]}]}}
+
+def main():
+    if sys.argv[1:] == ['--print-settings']:
+        print(json.dumps(settings())); return 0
+    try:
+        d = json.load(sys.stdin)
+        if d.get('tool_name') != 'Bash': return 0
+        cmd = (d.get('tool_input') or {}).get('command')
+        reason = check(cmd) if isinstance(cmd, str) else None
+    except Exception:
+        return 0     # 解釈できない入力は許す
+    if reason:
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                                 'permissionDecisionReason': reason}}, ensure_ascii=False))
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
