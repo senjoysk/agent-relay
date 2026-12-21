@@ -24,6 +24,18 @@ def _read(path):
         return ''
 
 
+def newest_log(relay_dir, n):
+    """いまの項目のログ。ワーカーは lanes/N/logs に作業のログを書く（配った直後、作業ツリーを整える間はまだない）。
+    起こし直しのログは会話が終わってから logs に足されるので、最初のログより後に始まった -fix のログも候補にする"""
+    logs = [l for l in _read(f'{relay_dir}/lanes/{n}/logs').splitlines() if l.strip()]
+    if not logs:
+        return None
+    first = os.path.basename(logs[0])
+    cands = logs + [f for f in glob.glob(f'{relay_dir}/log/*-L{n}-fix*.jsonl') if os.path.basename(f) >= first]
+    cands = [f for f in cands if os.path.exists(f)]
+    return max(cands, key=os.path.getmtime) if cands else None
+
+
 def _out_at(log):
     """N.log の最終出力時刻。空ログ・読めないものは None（作成時刻で水増ししない）。"""
     try:
@@ -93,7 +105,10 @@ def _current(proj_dir, n, item):
         phase_mtime = max(os.stat(os.path.join(proj_dir, 'lanes', str(n), f)).st_mtime for f in ('phase', 'pid'))
     except OSError:
         return None
-    return _marker(proj_dir, n, item, phase_mtime) or _legacy(proj_dir, n, phase_mtime)
+    # 新版の終了済み・不一致の記録を旧版の未完了ログとして拾い直さない。
+    if os.path.lexists(os.path.join(proj_dir, 'lanes', str(n), 'verify_active')):
+        return _marker(proj_dir, n, item, phase_mtime)
+    return _legacy(proj_dir, n, phase_mtime)
 
 
 def label(info, now_epoch, conv_epoch):

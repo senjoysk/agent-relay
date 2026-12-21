@@ -907,12 +907,12 @@ verify_attempt() {
   fi
   # 実行前に「現項目・レーン・試行・ログの場所」を結ぶ記録を置く（画面の最終出力時刻の判定用。失敗しても検証は止めない）。
   # 終了直後に空にする。強制終了で残っても、項目・取り込み開始時刻との照合で古い記録は使われない。
-  { printf 'item=%s\nlane=%s\nattempt=%s\nlog=%s\n' "$task" "$n" "$2" "$base.log" > "$lane_dir/verify_active.tmp" \
-    && mv -f "$lane_dir/verify_active.tmp" "$lane_dir/verify_active"; } 2>/dev/null
+  { printf 'item=%s\nlane=%s\nattempt=%s\nlog=%s\n' "$task" "$n" "$2" "$base.log" > "$base.active" \
+    && mv -f "$base.active" "$lane_dir/verify_active"; } 2>/dev/null
   started=$EPOCHREALTIME
   ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
   rc=$?
-  : > "$lane_dir/verify_active" 2>/dev/null  # 空にして無効化（新規コードでは削除コマンドを使わない）
+  { : > "$base.done" && mv -f "$base.done" "$lane_dir/verify_active"; } 2>/dev/null
   # noclobber（O_EXCL）で新規作成のみ。シンボリックリンク・ディレクトリには書き込まない。
   ( set -o noclobber; cat "$base.log" > "$lane_dir/verify.out" ) || return 125
   printf 'project=%s\nitem=%s\nlane=%s\nworktree=%s\nrevision=%s\nattempt=%s\nexit=%s\nseconds=%.6f\ninput_id=%s\n' \

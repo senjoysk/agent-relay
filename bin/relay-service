@@ -1629,7 +1629,7 @@ def cmd_status(args):
 
     print(f"state：{rep['state']}")
 
-    # 各レーンの表示（既存テストの出力形式と完全互換）
+    va = _verify_activity()
     for l in rep["lanes"]:
         n = l["n"]
         ld = l["dir"]
@@ -1663,16 +1663,12 @@ def cmd_status(args):
             and l["pid"]
             and verify_process(l["pid"], "lane", expected_project=args.project)
         )
-        # レーン最新ログ
-        cands = glob.glob(os.path.join(proj_dir, "log", f"*-L{n}.jsonl")) + glob.glob(
-            os.path.join(proj_dir, "log", f"*-L{n}-fix*.jsonl")
-        )
-        lg = max(cands, key=os.path.getmtime) if cands else None
+        # 配布前の項目が後から更新されても、現在の項目には含めない。
+        lg = va.newest_log(proj_dir, n)
         age = ""
         if lane_live:
             vinfo = None
             try:  # 検証時刻の判定に失敗しても status 全体は止めない（会話ログ時刻の表示へ戻る）
-                va = _verify_activity()
                 vinfo = va.current(proj_dir, n, item, ph, True)
                 if vinfo:
                     age = "・" + va.label(vinfo, now_epoch(), os.path.getmtime(lg) if lg else None)
@@ -1680,7 +1676,7 @@ def cmd_status(args):
                 vinfo = None
             if not vinfo and lg:
                 age_m = max(0, (now_epoch() - int(os.path.getmtime(lg))) // 60)
-                age = f"・最後の動き {age_m}分前"
+                age = f"・会話ログ {age_m}分前"
         else:
             tag = f"停止中・{tag}" if tag else "停止中"
             if lg:

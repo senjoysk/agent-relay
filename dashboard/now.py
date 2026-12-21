@@ -277,18 +277,6 @@ def format_condition(max_count, dispatched, until_hm, until_at=None, tz=None, un
     return text
 
 
-def newest_log(relay_dir, n):
-    """いまの項目のログ。ワーカーは lanes/N/logs に作業のログを書く（配った直後、作業ツリーを整える間はまだない）。
-    起こし直しのログは会話が終わってから logs に足されるので、最初のログより後に始まった -fix のログも候補にする"""
-    logs = [l for l in read(f'{relay_dir}/lanes/{n}/logs').splitlines() if l.strip()]
-    if not logs:
-        return None
-    first = os.path.basename(logs[0])
-    cands = logs + [f for f in glob.glob(f'{relay_dir}/log/*-L{n}-fix*.jsonl') if os.path.basename(f) >= first]
-    cands = [f for f in cands if os.path.exists(f)]
-    return max(cands, key=os.path.getmtime) if cands else None
-
-
 def started_at(log):
     m = re.match(r'(\d{8}-\d{6})', os.path.basename(log))
     if not m:
@@ -625,7 +613,7 @@ def snapshot(relay_dir, now=None):
             base_tag = '取り込み済み・後始末'
         else:
             base_tag = '作業中'
-        log = newest_log(relay_dir, n) if item else None
+        log = verify_activity.newest_log(relay_dir, n) if item else None
         if item and not log and base_tag == '作業中':
             base_tag = '作業の準備中（作業ツリーを整えている）'
         lane_running = bool(item and not hold and running_pid and alive(f'{ld}/pid', project=project, allow_self=allow_self))

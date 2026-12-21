@@ -71,6 +71,23 @@ class VerifyActivity(unittest.TestCase):
     def dash(self):
         return relay_now.snapshot(str(self.proj), now=datetime.datetime.fromtimestamp(self.NOW))["lanes"][0]
 
+    def test_old_conversation_touched_after_dispatch(self):
+        self.marker(self.session())
+        old = self.conv.with_name("20261218-120000-L1.jsonl")
+        old.write_text("{}\n")
+        os.utime(old, (self.NOW - 1, self.NOW - 1))
+        self.assertIn("会話ログ 7分前", self.cli())
+        self.assertEqual(self.dash()["idle_min"], 7)
+        (self.ld / "logs").write_text("")
+        self.assertNotIn("1秒前", self.cli())
+        self.assertNotIn("idle_min", self.dash())
+
+    def test_invalid_marker_cannot_reenter_as_legacy(self):
+        self.marker(self.session(), item="Q11")
+        self.assertIsNone(self.cur())
+        self.assertNotIn("検証中", self.cli())
+        self.assertNotIn("verifying", self.dash())
+
     def test_marker_cli_and_dashboard_agree(self):
         self.marker(self.session())
         line = self.cli()
@@ -90,7 +107,7 @@ class VerifyActivity(unittest.TestCase):
         self.session()
         self.session(name="verify-L1.Zz999999")  # 現試行が一意でない
         self.assertIsNone(self.cur())
-        self.assertIn("最後の動き 7分前", self.cli())
+        self.assertIn("会話ログ 7分前", self.cli())
         self.assertNotIn("verifying", self.dash())
 
     def test_legacy_ignores_old_finished_and_other_lane(self):
@@ -123,9 +140,8 @@ class VerifyActivity(unittest.TestCase):
         self.assertIsNone(self.cur())
 
     def test_marker_survives_home_symlink_and_label_matches(self):
-        link = self.home.parent / (self.home.name + "-link")
+        link = self.home / "alias"
         link.symlink_to(self.home)
-        self.addCleanup(link.unlink)
         self.marker(self.session())
         (self.ld / "verify_active").write_text(((self.ld / "verify_active").read_text()).replace(str(self.home), str(link)))
         self.assertEqual(self.cur()["source"], "marker")

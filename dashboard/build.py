@@ -317,7 +317,7 @@ function renderNow(){{
       h+='<span class="t '+cls+'">'+esc(l.tag)+'</span>'+(badges?' '+badges:'')+' <small>'+esc(l.model);
       if(l.elapsed_min!=null) h+='・開始から'+l.elapsed_min+'分';
       if(l.verifying&&l.verify_label) h+='・'+esc(l.verify_label);
-      else if(l.idle_min!=null) h+='・最終更新 '+l.idle_min+'分前';
+      else if(l.idle_min!=null) h+='・会話ログ '+l.idle_min+'分前';
       else if(l.last_at){{
         const span=l.log_start?(l.log_start.slice(0,5)===l.last_at.slice(0,5)?l.log_start+'〜'+l.last_at.slice(6):l.log_start+'〜'+l.last_at):l.last_at;
         h+='・最後の実行 '+esc(span)+(l.ran_min!=null?'（'+l.ran_min+'分）':'');
