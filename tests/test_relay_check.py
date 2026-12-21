@@ -58,6 +58,61 @@ class Check(unittest.TestCase):
         self.assertIn('OK', r.stdout)
         self.run_stub(mode='ok'); self.assertEqual(self.launches(), 3)   # 同条件でも毎回起動
 
+    def fake(self, body):
+        f = self.root/'fake.py'; f.write_text(body)
+        return self.rc('run', sys.executable, str(f), mode='ok')
+
+    def test_q53_success_is_one_short_line(self):
+        r = self.run_stub(mode='ok')
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+        self.assertRegex(r.stdout.strip(), r'^OK id=\S+ exit=0 [0-9.]+s$')
+        self.assertLessEqual(len(r.stdout.strip()), 45)   # 変更前は約135文字（説明文つき）
+        self.assertNotIn('warn', r.stdout)
+
+    def test_q53_zero_warnings_and_summary_not_counted(self):
+        r = self.fake('print("0 warnings"); print("Warnings: 0"); print("✖ 2 problems (0 errors, 2 warnings)")\n'
+                      'print("3 warnings generated")\n')
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1); self.assertNotIn('warn=', r.stdout)
+
+    def test_q53_eslint_warnings_on_success_with_ansi_and_files(self):
+        r = self.fake('print("\\x1b[4m/repo/src/a.ts\\x1b[0m")\n'
+                      'print("  \\x1b[33m12:5\\x1b[0m  \\x1b[33mwarning\\x1b[0m  Unexpected any  \\x1b[90m@ts/no-any\\x1b[0m")\n'
+                      'print("  12:5  warning  Unexpected any  @ts/no-any")\n'
+                      'print("/repo/lib/b.ts"); print("  12:5  warning  Unexpected any  @ts/no-any")\n'
+                      'print(); print("✖ 3 problems (0 errors, 3 warnings)")\n')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('warn=3', r.stdout)                          # 要約行は二重に数えない
+        self.assertIn('src/a.ts:12:5 Unexpected any [@ts/no-any] (×2)', r.stdout)
+        self.assertIn('lib/b.ts:12:5 Unexpected any [@ts/no-any]', r.stdout)   # 別ファイルの同文は別物
+        self.assertNotIn('\x1b', r.stdout); self.assertNotIn('/repo/', r.stdout)
+        full = self.rc('show', self.rid(r), '--grep', 'warning')
+        self.assertIn('\x1b', full.stdout)                          # 全文は保存ログで確認できる
+
+    def test_q53_failure_dedup_limit_and_truncation(self):
+        r = self.fake('import sys\n'
+                      'for i in range(30): print("AssertionError: dashboard missing")\n'
+                      'print("/r/a.ts"); print("  3:1  error  Missing semicolon  semi")\n'
+                      'print("/r/b.ts"); print("  3:1  error  Missing semicolon  semi")\n'
+                      'print("FAIL: " + "x"*500)\n'
+                      'for i in range(20): print(f"Error: distinct {i}")\n'
+                      'sys.exit(4)\n')
+        self.assertEqual(r.returncode, 4)
+        out = r.stdout.splitlines()
+        self.assertIn('AssertionError: dashboard missing (×30)', r.stdout)
+        self.assertEqual(sum('dashboard missing' in l for l in out), 1)
+        self.assertIn('a.ts:3:1 error Missing semicolon', r.stdout); self.assertIn('b.ts:3:1 error Missing semicolon', r.stdout)
+        self.assertLessEqual(len(out), 1 + 6 + 1 + 1)               # 見出し＋最大6行＋省略＋全文案内
+        self.assertTrue(all(len(l) <= 135 for l in out))
+        self.assertIn('省略', r.stdout)
+        self.assertIn('Error: distinct 19', self.rc('show', self.rid(r), '--grep', 'distinct 19').stdout)
+
+    def test_q53_huge_log_is_streamed(self):
+        r = self.fake('import sys\nsys.stdout.write("warning " + "y"*3000000 + "\\n")\n'
+                      'for i in range(50000): print("noise", i)\n')
+        self.assertEqual(r.returncode, 0); self.assertIn('warn=1', r.stdout)
+        self.assertLessEqual(len(r.stdout), 400)
+
     def test_meta_private_no_plain_args(self):
         r = self.run_stub(); d = self.tmp/'relay-check'/self.rid(r)
         self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)

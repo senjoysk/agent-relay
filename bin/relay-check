@@ -99,14 +99,93 @@ def new_run_dir(store):
             continue
     die('実行IDを作れませんでした')
 
-def failure_excerpt(logp, limit=8):
+ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
+ESL_ITEM = re.compile(r'^\s+(\d+):(\d+)\s+(error|warning)\s+(.*?)(?:\s{2,}([@\w/.-]+))?\s*$')
+ESL_FILE = re.compile(r'^(?:/|\./|\.\./|[A-Za-z]:\\|\S+/)\S*$|^\S+\.(?:js|jsx|ts|tsx|mjs|cjs|vue|py)$')
+WARN_PAT = re.compile(r'\b[Ww][Aa][Rr][Nn][Ii][Nn][Gg]\b|\w+Warning:')
+WARN_SUMMARY = re.compile(r'\b\d+\s+warnings?\b|[Ww]arnings?\s*[:=]\s*\d+|^\s*[✖✔✓]|\(\d+ errors?, \d+ warnings?\)')
+MAX_LINE = 4000      # これより長い行は先頭だけ見る（大量ログ・巨大1行でも CPU・メモリを抑える）
+MAX_KEYS = 2000      # 重複判定に覚える種類の上限（超えた分は数えるだけ）
+SHOW_WARN, SHOW_FAIL, LINE_W = 5, 6, 120
+
+def short_file(f):
+    parts = [x for x in re.split(r'[\\/]+', f) if x]
+    s = '/'.join(parts[-2:])
+    return s if len(s) <= 50 else '…' + s[-49:]
+
+def cut(s, w=LINE_W):
+    s = s.strip()
+    return s if len(s) <= w else s[:w - 1] + '…'
+
+def scan_log(logp):
+    """ログを1行ずつ読み（全文をメモリに載せない）、警告・失敗らしい行を (ファイル, 行) 単位で集める。
+    ファイル見出しは eslint 形式のとき記憶し、同じ文でも別ファイルなら別物として数える。"""
+    warns, fails, tail = {}, {}, []
+    nwarn = nfail = 0
+    cur = ''
     try:
-        lines = logp.read_text(errors='replace').splitlines()
+        with open(logp, 'rb') as f:
+            while True:
+                chunk = f.readline(MAX_LINE)       # 長い行は MAX_LINE バイトまで読み、残りは読み捨てる
+                if not chunk:
+                    break
+                if not chunk.endswith(b'\n'):
+                    while True:
+                        more = f.readline(MAX_LINE)
+                        if not more or more.endswith(b'\n'): break
+                l = ANSI_RE.sub('', chunk.decode('utf-8', 'replace')).rstrip('\r\n')
+                if not l.strip():
+                    continue
+                tail.append(l); del tail[:-SHOW_FAIL * 3]
+                m = ESL_ITEM.match(l)
+                if m:
+                    body = (f'{short_file(cur)}:' if cur else '') + f'{m[1]}:{m[2]} ' \
+                        + ('error ' if m[3] == 'error' else '') + m[4] + (f' [{m[5]}]' if m[5] else '')
+                    key = (cur, m[1], m[2], m[4], m[5])
+                    targets = [fails] if m[3] == 'error' else [warns]
+                else:
+                    if ESL_FILE.match(l):
+                        cur = l.strip()
+                    body, key = l, ('', l)
+                    targets = []
+                    if FAIL_PAT.search(l): targets.append(fails)
+                    if WARN_PAT.search(l) and not WARN_SUMMARY.search(l): targets.append(warns)   # 警告かつ失敗語を含む行は両方へ
+                for d in targets:
+                    if d is warns: nwarn += 1
+                    else: nfail += 1
+                    if key in d: d[key][1] += 1
+                    elif len(d) < MAX_KEYS: d[key] = [body, 1]
+                    else: d.setdefault(None, [0, 0])[1] += 1   # 上限超えは数だけ
     except OSError:
-        return []
-    hit = [l for l in lines if FAIL_PAT.search(l)]
-    pick = hit[:limit] if hit else lines[-limit:]
-    return [l[:200] for l in pick]
+        pass
+    return warns, nwarn, fails, nfail, tail
+
+def render(d, limit, indent='  | '):
+    over = d.get(None, [0, 0])[1]
+    items = [v for k, v in d.items() if k is not None]
+    out = [f'{indent}{cut(b)}' + (f' (×{n})' if n > 1 else '') for b, n in items[:limit]]
+    return out, max(0, len(items) - limit) + (1 if over else 0)
+
+def failure_excerpt(logp, limit=SHOW_FAIL):
+    warns, nwarn, fails, nfail, tail = scan_log(logp)
+    if fails:
+        out, rest = render(fails, limit)
+    else:   # 失敗らしい行が無いときは末尾（重複を除く）
+        seen, pick = set(), []
+        for l in reversed(tail):
+            if l not in seen: seen.add(l); pick.append(l)
+        out = [f'  | {cut(l)}' for l in reversed(pick[:limit])]; rest = 0
+    if rest: out.append(f'  …ほか{rest}種類を省略')
+    return out
+
+def success_lines(logp):
+    """成功時の警告（あれば）。件数と該当箇所を短く。0 warnings・集計行は数えない。"""
+    warns, nwarn, _, _, _ = scan_log(logp)
+    if not nwarn:
+        return '', []
+    out, rest = render(warns, SHOW_WARN)
+    if rest: out.append(f'  …ほか{rest}種類。全部は show --grep warning')
+    return f' warn={nwarn}', out
 
 def cmd_run(argv):
     if not argv:
@@ -147,12 +226,15 @@ def cmd_run(argv):
                     seconds=round(secs, 3), child_cpu_seconds=round(cpu, 3), finished=time.time())
         write_meta(d, meta)
     if code == 0:
-        print(f'relay-check: OK id={rid} exit=0 {secs:.1f}s（全文: relay-check show {rid} --tail N / --grep PATTERN）')
+        w, wl = success_lines(logp)
+        print(f'OK id={rid} exit=0 {secs:.1f}s{w}')
+        for l in wl:
+            print(l)
     else:
-        print(f'relay-check: FAIL id={rid} exit={code} {secs:.1f}s')
+        print(f'FAIL id={rid} exit={code} {secs:.1f}s')
         for l in failure_excerpt(logp):
-            print(f'  | {l}')
-        print(f'  全文: relay-check show {rid} --tail N / --grep PATTERN（再実行せずに読めます）')
+            print(l)
+        print(f'  全文: relay-check show {rid}')
     return code
 
 def pick(ctx, rid):
