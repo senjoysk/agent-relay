@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""検証履歴（<案件>/log/verify-L*/*.meta）から同一条件の重複候補を読み取り専用で集計する。
+
+同一条件 = 案件・worktree・revision・input_id がすべて同じ記録。
+input_id が空・欠落（古い記録を含む）は「判定不能」とし、重複扱いにしない。
+何も書き換えず、実行の省略もしない。生のコマンド・パス・環境変数は出力しない。
+使い方: verify-dups <案件のlogフォルダ> [--json]
+"""
+import json, re, sys
+from collections import defaultdict
+from pathlib import Path
+
+ID = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+
+def read_meta(p):
+    d = {}
+    for line in p.read_text(errors='replace').splitlines():
+        k, sep, v = line.partition('=')
+        if sep:
+            d[k] = v
+    return d
+
+def aggregate(logdir):
+    """記録なし(has_records=False)・判定不能・重複を区別した集計を返す。"""
+    logdir = Path(logdir)
+    metas = sorted(logdir.glob('verify-L*/*.meta')) if logdir.is_dir() else []
+    r = dict(has_records=False, attempts=0, seconds=0.0, indeterminate=0,
+             determinable=0, duplicate_groups=0, redundant_runs=0, redundant_seconds=0.0, unreadable=0)
+    groups = defaultdict(list)
+    for p in metas:
+        try:
+            m = read_meta(p)
+            sec = float(m.get('seconds', 'nan'))
+            if sec != sec: raise ValueError
+            if not all(m.get(k) for k in ('project', 'worktree', 'revision')): raise ValueError
+        except (OSError, ValueError):
+            r['unreadable'] += 1
+            continue
+        r['has_records'] = True
+        r['attempts'] += 1
+        r['seconds'] += sec
+        iid = m.get('input_id', '')
+        if not ID.match(iid):
+            r['indeterminate'] += 1
+            continue
+        r['determinable'] += 1
+        groups[(m['project'], m['worktree'], m['revision'], iid)].append(sec)
+    for secs in groups.values():
+        if len(secs) > 1:
+            r['duplicate_groups'] += 1
+            r['redundant_runs'] += len(secs) - 1
+            r['redundant_seconds'] += sum(secs) - max(secs)
+    return r
+
+def main(argv):
+    args = [a for a in argv if a != '--json']
+    if len(args) != 1:
+        print(__doc__.split('使い方:')[1].strip(), file=sys.stderr)
+        return 2
+    r = aggregate(args[0])
+    if '--json' in argv:
+        print(json.dumps(r, ensure_ascii=False, sort_keys=True))
+    elif not r['has_records']:
+        print('検証記録なし')
+    else:
+        print(f"検証 {r['attempts']} 回 / {r['seconds']:.1f} 秒、判定不能 {r['indeterminate']} 回、"
+              f"重複候補 {r['duplicate_groups']} 組（省ける可能性 {r['redundant_runs']} 回・{r['redundant_seconds']:.1f} 秒）"
+              + ('' if r['determinable'] else '（識別子の記録がないため重複は判定できない）'))
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

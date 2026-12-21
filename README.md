@@ -166,6 +166,7 @@ agent-relay demo unregister
   VERIFY_RETRY=transient
   VERIFY_CMD="./scripts/verify-wrapper.sh"
   ```
+- 検証履歴の重複候補は `bin/verify-dups <案件>/log` で読み取り専用に集計する（書き換え・実行の省略はしない。生のコマンド・パス・環境変数は出さない）。重複 = 案件・worktree・revision・`input_id` がすべて同じ試行。`input_id` は案件が `VERIFY_INPUT_ID_CMD`（worktree で実行し、英数字と `._:-` の128字まで・非秘密を出力。例：入力と設定を含むツリーのハッシュ）を設定したときだけ `.meta` に記録される。未設定・失敗・形式違反・古い記録は空で「判定不能」とし、同じ revision だけでは重複扱いしない。限界：識別子が入力と設定を完全に表すかは案件側の責任で、再試行（意図した流し直し）も候補に数える。記録なし・判定不能・重複0組は別の表示になる
   段階ごと（ビルド→対象テスト→全体）に検証し入力・成果物の変化も検出する例は `templates/verify_steps.py`
 - 生ログと判定 JSON は `<案件>/review/`、時間・トークン計測は `<案件>/review-usage.tsv` に分かれる（`usage.tsv`・ダッシュボード・Teams 窓口の通知とは干渉しない）
 

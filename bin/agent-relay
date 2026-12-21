@@ -867,7 +867,7 @@ other_lane_has_fix_priority() {
 # merge_lane_once のローカル変数を参照する。レーンを片付けても案件の log に試行を残す。
 # 記録に失敗したら verify_infra=1 を立てて 125 を返す（過去の verify.out を今回の結果として渡さず、流し直しもしない）。
 verify_attempt() {
-  local base="$1/$2" rc started revision task
+  local base="$1/$2" rc started revision task input_id
   verify_infra=1
   # 前回の出力は削除せず、今回専用の非公開ログフォルダ（mktemp -d）へ退避する。
   if [ -e "$lane_dir/verify.out" ] || [ -L "$lane_dir/verify.out" ]; then
@@ -876,13 +876,20 @@ verify_attempt() {
   zmodload zsh/datetime || return 125
   revision=$(git -C "$wt" rev-parse HEAD) || return 125
   task=$(<"$lane_dir/item") || return 125
+  # 案件が入力と設定の同一性を示せる場合だけ、非秘密の識別子（英数字と ._:- の128字まで）を記録する。
+  # 未設定・失敗・形式違反は空（判定不能）。この取得の失敗では検証を止めない。
+  input_id=
+  if [ -n "${VERIFY_INPUT_ID_CMD:-}" ]; then
+    input_id=$( cd "$wt" && eval "$VERIFY_INPUT_ID_CMD" 2>/dev/null ) || input_id=
+    [[ $input_id =~ '^[A-Za-z0-9._:-]{1,128}$' ]] || input_id=
+  fi
   started=$EPOCHREALTIME
   ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
   rc=$?
   # noclobber（O_EXCL）で新規作成のみ。シンボリックリンク・ディレクトリには書き込まない。
   ( set -o noclobber; cat "$base.log" > "$lane_dir/verify.out" ) || return 125
-  printf 'project=%s\nitem=%s\nlane=%s\nworktree=%s\nrevision=%s\nattempt=%s\nexit=%s\nseconds=%.6f\n' \
-    "$NAME" "$task" "$n" "$wt" "$revision" "$2" "$rc" "$(( EPOCHREALTIME - started ))" > "$base.meta" || return 125
+  printf 'project=%s\nitem=%s\nlane=%s\nworktree=%s\nrevision=%s\nattempt=%s\nexit=%s\nseconds=%.6f\ninput_id=%s\n' \
+    "$NAME" "$task" "$n" "$wt" "$revision" "$2" "$rc" "$(( EPOCHREALTIME - started ))" "$input_id" > "$base.meta" || return 125
   verify_infra=0
   return "$rc"
 }

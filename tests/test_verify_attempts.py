@@ -112,3 +112,17 @@ other_lane_has_fix_priority() { return 1; }
         folder,=(self.root/'log').iterdir()
         self.assertEqual((folder/'1.prev').read_text(), 'OLD\n')
         self.assertEqual(oct(folder.stat().st_mode & 0o777), '0o700')
+
+    def test_input_id_recorded_only_when_valid(self):
+        def meta(env):
+            import shutil
+            for d in (self.root/'log').iterdir(): shutil.move(str(d), str(self.root/('old-'+d.name)))
+            (self.lane/'need_verify').touch()
+            self.git('-C','wt/1','commit','--allow-empty','-qm','again')
+            sp.run(['zsh','-f','-c',self.script],cwd=self.root,timeout=6,env=dict(os.environ,VERIFY_CMD='true',VERIFY_RETRY='legacy',**env))
+            folder,=(self.root/'log').iterdir()
+            return (folder/'1.meta').read_text()
+        self.assertIn('input_id=abc-1.2\n',meta({'VERIFY_INPUT_ID_CMD':'echo abc-1.2'}))
+        self.assertIn('input_id=\n',meta({'VERIFY_INPUT_ID_CMD':'echo "bad value"'}))
+        self.assertIn('input_id=\n',meta({'VERIFY_INPUT_ID_CMD':'exit 3'}))
+        self.assertIn('input_id=\n',meta({}))
