@@ -9,6 +9,10 @@
 
 保存範囲は RELAY_TMP（項目ごとに空になる）。別 worktree・別案件/レーンの実行・未完了の実行・範囲外のIDは読ませない。
 メタデータにコマンド・引数・パスの平文は残さず、識別用ダイジェストだけを残す。
+追加の計測メタ（Q71）: kind（test|build|lint|other の固定語のみ）、cwd_id/cwd_rel_id（ダイジェスト）、
+input_state（unset|match|failed|invalid|changed）、input_id（match のときだけ）、judge_seconds。
+入力識別は案件が RELAY_CHECK_INPUT_ID_CMD を明示したときだけ、実行の前後に1回ずつ走らせて一致したときだけ採る（既定は何も走査しない）。
+  relay-check archive ITEM DEST       agent-relay 用。完了済みの実行の軽いメタだけを DEST/<ITEM>.jsonl に非公開で追記する（重複はID単位で除外）。
 """
 import hashlib, json, os, re, resource, secrets, signal, subprocess, sys, time
 from datetime import datetime, timezone
@@ -16,6 +20,9 @@ from pathlib import Path
 
 ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6,}$')
 PREFIX_RE = re.compile(r'^[0-9A-Za-z-]{4,40}$')
+ITEM_RE = re.compile(r'^[0-9A-Za-z?_-]{1,24}$')
+INPUT_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+INPUT_TIMEOUT = 30
 TAIL_DEFAULT = 40
 GREP_CAP = 200
 FAIL_PAT = re.compile(r'(FAIL|ERROR|Error|error:|Traceback|AssertionError|Exception|failed|panic)')
@@ -44,6 +51,93 @@ def context():
     return dict(store=base/'relay-check', project=os.environ.get('RELAY_NAME', ''),
                 lane=os.environ.get('RELAY_LANE', ''), worktree=digest(os.path.realpath(top))[:16],
                 top=top)
+
+def step_kind(argv):
+    """工程種別を固定語（test|build|lint|other）だけで返す。引数・パスの文字列は返さない。"""
+    exe = os.path.basename(argv[0]).lower()
+    args = [a.lower() for a in argv[1:12]]
+    if exe in ('pytest', 'vitest', 'jest', 'mocha'): return 'test'
+    if exe in ('eslint', 'ruff', 'flake8', 'pylint', 'shellcheck'): return 'lint'
+    if exe == 'tsc': return 'build'
+    if re.match(r'^python[0-9.]*$', exe):
+        if '-m' in args[:4]:
+            i = args.index('-m')
+            if args[i+1:i+2] and args[i+1] in ('unittest', 'pytest'): return 'test'
+            if args[i+1:i+2] and args[i+1] in ('ruff', 'flake8', 'pylint'): return 'lint'
+        for a in args:
+            b = os.path.basename(a)
+            if b.startswith('test_') and b.endswith('.py'): return 'test'
+        return 'other'
+    if exe in ('npx', 'pnpx', 'bunx'):
+        rest = [a for a in args if not a.startswith('-')][:1]
+        return step_kind([rest[0]]) if rest else 'other'
+    if exe in ('npm', 'pnpm', 'yarn', 'bun'):
+        rest = [a for a in args if not a.startswith('-')]
+        while rest and rest[0] in ('run', 'run-script', 'exec', 'dlx'): rest = rest[1:]
+        if not rest: return 'other'
+        if exe in ('pnpm', 'yarn', 'bun') and rest[0] in ('vitest', 'jest', 'eslint', 'tsc'): return step_kind([rest[0]])
+        for k in ('test', 'build', 'lint'):
+            if rest[0] == k or rest[0].startswith(k + ':'): return k
+        return 'other'
+    if exe in ('dotnet', 'cargo', 'go', 'mvn', 'gradle', 'make'):
+        sub = [a for a in args if not a.startswith('-')][:1]
+        if sub and sub[0] in ('test', 'check') and exe != 'make': return 'test'
+        if sub and sub[0] in ('build', 'compile', 'package', 'assemble') : return 'build'
+        if exe == 'make' and sub and sub[0] in ('test', 'check'): return 'test'
+        if exe == 'make' and sub and sub[0] in ('build', 'all'): return 'build'
+        return 'other'
+    return 'other'
+
+def cwd_ids(top):
+    """cwd の識別。cwd_id は絶対位置、cwd_rel_id は worktree からの相対位置（外なら空）のダイジェスト。"""
+    cwd = os.path.realpath(os.getcwd())
+    rel = ''
+    if top:
+        t = os.path.realpath(top)
+        if cwd == t or cwd.startswith(t + os.sep):
+            rel = digest(os.path.relpath(cwd, t))[:16]
+    return digest(cwd)[:16], rel
+
+def probe_input_once(cmd, top):
+    """案件が明示した入力ID生成コマンドを1回だけ走らせる。(状態, ID)。状態は ok|failed|invalid。"""
+    try:
+        p = subprocess.Popen(['/bin/sh', '-c', cmd], cwd=top or None, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except (OSError, ValueError):
+        return 'failed', ''
+    try:
+        out, _ = p.communicate(timeout=INPUT_TIMEOUT)
+    except BaseException:   # タイムアウト・中断: 孫プロセスごと止めて不明にする
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
+        try: p.communicate(timeout=2)
+        except BaseException: pass
+        return 'failed', ''
+
+    class r: returncode = p.returncode; stdout = out
+    if r.returncode != 0: return 'failed', ''
+    v = r.stdout.strip()
+    return ('ok', v) if INPUT_ID_RE.match(v) else ('invalid', '')
+
+def probe_input(top):
+    """(input_state, input_id, 判定にかかった秒)。未設定なら何も走査しない。前後で一致したときだけ match。"""
+    cmd = os.environ.get('RELAY_CHECK_INPUT_ID_CMD', '').strip()
+    if not cmd:
+        return 'unset', '', 0.0
+    t = time.monotonic()
+    st, a = probe_input_once(cmd, top)
+    return (st if st != 'ok' else 'pending'), a, time.monotonic() - t
+
+def finish_input(top, state, before, spent):
+    """実行後に2回目を走らせて前後を比べる。"""
+    if state != 'pending':
+        return state, '', spent
+    cmd = os.environ.get('RELAY_CHECK_INPUT_ID_CMD', '').strip()
+    t = time.monotonic()
+    st, b = probe_input_once(cmd, top)
+    spent += time.monotonic() - t
+    if st != 'ok': return st, '', spent
+    return ('match', before, spent) if (bool(before) and before == b) else ('changed', '', spent)
 
 def in_scope(ctx, m):
     return (m.get('project') == ctx['project'] and m.get('lane') == ctx['lane']
@@ -196,9 +290,12 @@ def cmd_run(argv):
     logp = d/'log'
     commit = sh(['git', 'rev-parse', '--short', 'HEAD'])
     dirty = bool(sh(['git', 'status', '--porcelain']))
+    cwd_id, cwd_rel_id = cwd_ids(ctx['top'])
     meta = dict(id=rid, status='running', project=ctx['project'], lane=ctx['lane'], worktree=ctx['worktree'],
                 commit=commit, dirty=dirty, argc=len(argv), argv_digest=digest('\0'.join(argv))[:16],
+                kind=step_kind(argv), cwd_id=cwd_id, cwd_rel_id=cwd_rel_id,
                 started=time.time())
+    in_state, in_before, judge = probe_input(ctx['top'])   # 未設定なら走査しない。実行前の判定
     write_meta(d, meta)
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
@@ -220,11 +317,22 @@ def cmd_run(argv):
                 code = 130
     finally:
         secs = time.monotonic() - t0
+        was_pending = in_state == 'pending'
+        if was_pending: in_state = 'failed'   # 後側の判定が終わるまでは不明
         r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
         meta.update(status='done' if code is not None else 'aborted', exit=code,
-                    seconds=round(secs, 3), child_cpu_seconds=round(cpu, 3), finished=time.time())
-        write_meta(d, meta)
+                    seconds=round(secs, 3), child_cpu_seconds=round(cpu, 3), finished=time.time(),
+                    input_state=in_state, judge_seconds=round(judge, 3))
+        write_meta(d, meta)   # 終了値つきの meta を先に確定する
+    if was_pending and code is not None and code != 130:   # 中断（130）のときは後側を走らせず不明のまま
+        try:
+            st, iid, judge = finish_input(ctx['top'], 'pending', in_before, judge)
+            meta.update(input_state=st, judge_seconds=round(judge, 3))
+            if st == 'match': meta['input_id'] = iid
+            write_meta(d, meta)
+        except BaseException:
+            pass   # 後側の判定に失敗しても出口・要約は変えない（meta は不明のまま）
     if code == 0:
         w, wl = success_lines(logp)
         print(f'OK id={rid} exit=0 {secs:.1f}s{w}')
@@ -300,13 +408,75 @@ def cmd_show(argv):
         print(l)
     return 0
 
+HIST_FIELDS = ('id', 'status', 'project', 'lane', 'worktree', 'commit', 'dirty', 'argc', 'argv_digest', 'kind',
+               'cwd_id', 'cwd_rel_id', 'input_state', 'input_id', 'judge_seconds', 'exit', 'seconds',
+               'child_cpu_seconds', 'started', 'finished')
+HIST_MAX_RUNS = 500
+HEX16 = re.compile(r'^[0-9a-f]{16}$|^$')
+HIST_ENUM = dict(status=('done', 'aborted'), kind=('test', 'build', 'lint', 'other'),
+                 input_state=('unset', 'match', 'failed', 'invalid', 'changed'))
+
+def hist_ok(k, v):
+    """履歴へ写す値の検査（meta は書き換え可能なので、キーだけでなく値も固定形式に限る）。"""
+    if k in HIST_ENUM: return v in HIST_ENUM[k]
+    if k in ('argv_digest', 'cwd_id', 'cwd_rel_id', 'worktree'): return isinstance(v, str) and bool(HEX16.match(v))
+    if k == 'commit': return isinstance(v, str) and re.match(r'^[0-9a-f]{0,40}$', v) is not None
+    if k == 'input_id': return isinstance(v, str) and INPUT_ID_RE.match(v) is not None
+    if k in ('project', 'lane'): return isinstance(v, str) and re.match(r'^[0-9A-Za-z._-]{0,40}$', v) is not None
+    if k == 'dirty': return isinstance(v, bool)
+    if k == 'id': return isinstance(v, str) and ID_RE.match(v) is not None
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e12
+META_MAX = 65536
+
+def cmd_archive(argv):
+    """RELAY_TMP/relay-check の完了済み実行の軽いメタだけを DEST/<ITEM>.jsonl に追記する（ID重複は除外）。
+    ホワイトリストの項目だけ。旧版の記録は欠けた項目を持たないまま写す。失敗しても呼び出し側は止めない前提で 0/1 を返す。"""
+    if len(argv) != 2 or not ITEM_RE.match(argv[0]):
+        die('使い方: relay-check archive ITEM DEST（ITEM は英数字・?_-）')
+    item, dest = argv[0], Path(argv[1])
+    tmp = os.environ.get('RELAY_TMP', '')
+    if not tmp or not os.path.isabs(tmp): die('RELAY_TMP（絶対パス）が未設定です')
+    store = Path(tmp)/'relay-check'
+    if store.is_symlink() or not store.is_dir():
+        return 0   # 記録なし。何もしない
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        die('保存先が通常のフォルダではないため拒否しました')
+    os.umask(0o077)
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    if dest.is_symlink(): die('保存先がシンボリックリンクのため拒否しました')
+    os.chmod(dest, 0o700)
+    out = dest/f'{item}.jsonl'
+    seen = set()
+    if out.exists():
+        if out.is_symlink(): die('履歴ファイルがシンボリックリンクのため拒否しました')
+        for l in out.read_text(errors='replace').splitlines():
+            try: seen.add(json.loads(l).get('id'))
+            except (ValueError, AttributeError, TypeError): pass
+    rows = []
+    for d in sorted(store.iterdir())[:HIST_MAX_RUNS]:
+        if not (ID_RE.match(d.name) and d.is_dir()) or d.name in seen: continue
+        try:
+            if d.is_symlink() or (d/'meta.json').is_symlink() or (d/'meta.json').stat().st_size > META_MAX: continue
+        except OSError: continue
+        m = read_meta(d)
+        if not isinstance(m, dict) or m.get('status') not in ('done', 'aborted'): continue   # 未完了は数えない
+        r = {k: m[k] for k in HIST_FIELDS if k in m and hist_ok(k, m[k])}
+        r['id'] = d.name; r['item'] = item; r['schema'] = 2 if 'kind' in m else 1   # 1 = 旧版（計測項目なし）
+        rows.append(r)
+    if rows:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        with os.fdopen(fd, 'a') as f:
+            for r in rows: f.write(json.dumps(r, sort_keys=True) + '\n')
+    return 0
+
 def main():
     a = sys.argv[1:]
     if not a or a[0] in ('-h', '--help'):
         print(__doc__); return 0 if a else 2
     if a[0] == 'run': return cmd_run(a[1:])
     if a[0] == 'show': return cmd_show(a[1:])
-    die('サブコマンドは run / show です')
+    if a[0] == 'archive': return cmd_archive(a[1:])
+    die('サブコマンドは run / show / archive です')
 
 if __name__ == '__main__':
     sys.exit(main())

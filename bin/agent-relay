@@ -221,8 +221,10 @@ REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
 REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
+RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
 source "$DIR/config"
+if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
 case "$VERIFY_RETRY" in
   legacy|transient) ;;
   *) echo "VERIFY_RETRY は legacy か transient を指定して" >&2; exit 2 ;;
@@ -838,6 +840,17 @@ reset_lane_worktree() {
   git -C "$wt" checkout -B "$br" main >/dev/null 2>&1
   git -C "$wt" reset --hard main >/dev/null 2>&1
   link_lane_files "$wt"
+}
+
+# 前の項目の relay-check 実行メタ（軽い項目だけ）を work が消える前に1回だけ案件 log へ残す。失敗しても項目は止めない。
+# 項目名は reset 後に $lane_dir/relay_item へ書く（次の reset 前に読む）。重複は relay-check 側がID単位で除外する。
+archive_relay_check() {
+  local work_tmp=$1 lane_dir=$2 prev
+  prev=$(cat "$lane_dir/relay_item" 2>/dev/null)
+  [ -n "$prev" ] && [ -d "$work_tmp/relay-check" ] || return 0
+  RELAY_TMP="$work_tmp" python3 -I "$SCRIPT_DIR/relay-check" archive "$prev" "$DIR/log/relay-check-history" >/dev/null 2>&1 \
+    || echo "[警告] relay-check の履歴を残せなかった（$prev）" >&2
+  return 0
 }
 
 # 項目開始時にレーン専用の一時フォルダ（$lane_dir/work）を空にする。
@@ -1674,11 +1687,13 @@ run_lane_worker() {
   if [ "$mode" = "fresh" ]; then
     reset_lane_worktree "$n"
     # 前の項目の一時ファイル（コミットのメッセージなど）を残さない（案件・レーンごとに分離して並行稼働と干渉させない）
+    archive_relay_check "$work_tmp" "$lane_dir"
     if ! reset_work_tmp "$work_tmp"; then
       write_hold "$n" "$item" "一時フォルダ（$work_tmp）を空にできなかった"
       echo finished > "$lane_dir/phase"
       exit 0
     fi
+    printf '%s\n' "$item" > "$lane_dir/relay_item" 2>/dev/null
   else
     mkdir -p "$work_tmp"
     abort_rebase_if_any "$wt"
