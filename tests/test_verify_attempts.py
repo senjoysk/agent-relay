@@ -26,8 +26,8 @@ other_lane_has_fix_priority() { return 1; }
     def git(self,*args):
         return sp.check_output(['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args],cwd=self.root,text=True).strip()
 
-    def run_check(self,cmd,policy='legacy'):
-        return sp.run(['zsh','-f','-c',self.script],cwd=self.root,timeout=6,
+    def run_check(self,cmd,policy='legacy',timeout=6):
+        return sp.run(['zsh','-f','-c',self.script],cwd=self.root,timeout=timeout,
                       env=dict(os.environ,VERIFY_CMD=cmd,VERIFY_RETRY=policy)).returncode
 
     def test_first_failure(self):
