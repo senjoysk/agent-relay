@@ -39,6 +39,14 @@ other_lane_has_fix_priority() { return 1; }
         self.assertIn('exit=1',(folder/'1.meta').read_text())
         self.assertIn('revision='+self.git('rev-parse','main'),(folder/'2.meta').read_text())
 
+    def test_marker_during_run_then_emptied(self):
+        cmd = 'cp "$DIR/lanes/1/verify_active" "$DIR/seen"; exit 1'
+        self.assertEqual(self.run_check(cmd,'transient'),11)
+        seen = (self.root/'seen').read_text()
+        folder,=(self.root/'log').iterdir()
+        self.assertEqual(seen,f'item=Q01\nlane=1\nattempt=1\nlog={folder}/1.log\n')
+        self.assertEqual((self.lane/'verify_active').read_text(),'')
+
     def test_separate(self):
         for item in ['Q01','Q02']:
             (self.lane/'item').write_text(item+'\n')

@@ -19,6 +19,7 @@ import time
 
 import loop_usage
 import queue_view
+import verify_activity
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 OPS = os.path.join(os.path.dirname(HERE), 'bin', 'relay-ops')
@@ -647,6 +648,14 @@ def snapshot(relay_dir, now=None):
                 lane['log_start'] = st.strftime('%m/%d %H:%M') if st else ''
                 lane['last_at'] = datetime.datetime.fromtimestamp(mtime).strftime('%m/%d %H:%M')
             lane['events'], lane['said'] = events(log)
+        # 取り込み中の検証：会話ログとは別に、現在の試行の最終出力時刻を出す（特定できないときは出さず会話ログ時刻のまま）
+        vinfo = verify_activity.current(relay_dir, n, item, phase, lane_running)
+        if vinfo:
+            lane['verifying'] = True
+            lane['verify_attempt'] = vinfo['attempt']
+            lane['verify_source'] = vinfo['source']
+            lane['verify_label'] = verify_activity.label(vinfo, now.timestamp(), mtime if log else None)
+            lane['verify_out_sec'] = max(0, int(now.timestamp() - vinfo['out_at'])) if vinfo['out_at'] is not None else None
         lanes.append(lane)
 
     running_items = {l['item'] for l in lanes if l['item']}

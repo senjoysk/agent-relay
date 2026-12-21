@@ -1670,7 +1670,15 @@ def cmd_status(args):
         lg = max(cands, key=os.path.getmtime) if cands else None
         age = ""
         if lane_live:
-            if lg:
+            vinfo = None
+            try:  # 検証時刻の判定に失敗しても status 全体は止めない（会話ログ時刻の表示へ戻る）
+                va = _verify_activity()
+                vinfo = va.current(proj_dir, n, item, ph, True)
+                if vinfo:
+                    age = "・" + va.label(vinfo, now_epoch(), os.path.getmtime(lg) if lg else None)
+            except Exception:
+                vinfo = None
+            if not vinfo and lg:
                 age_m = max(0, (now_epoch() - int(os.path.getmtime(lg))) // 60)
                 age = f"・最後の動き {age_m}分前"
         else:
@@ -1699,6 +1707,19 @@ def cmd_status(args):
         print(f"次：- {rep['next_item']}")
 
     return 0
+
+
+def _verify_activity():
+    """dashboard/verify_activity.py（now.py と共通の検証最終出力判定）を読み込む（pyc は書かない）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("verify_activity", SCRIPT_DIR.parent / "dashboard" / "verify_activity.py")
+    mod = importlib.util.module_from_spec(spec)
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old
+    return mod
 
 
 def cmd_is_running(args):

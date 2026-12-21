@@ -823,7 +823,7 @@ clear_lane_files() {
            decisions.md notes.md merged stopped_ref stopped_kind leftover_ref leftover_kind \
            save_failed HOLD waiting_merge fix_priority need_verify temp_stash orig_approval \
            saved_pub usage_recorded extra review_warn warnings upkeep_msg \
-           merge_fail_reason merge_fail_m merge_fail_tail verify.out fix_logs \
+           merge_fail_reason merge_fail_m merge_fail_tail verify.out verify_active fix_logs \
            review_backend review_rounds review_fix_cycles review_passed_head \
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
@@ -905,9 +905,14 @@ verify_attempt() {
     input_id=$( cd "$wt" && eval "$VERIFY_INPUT_ID_CMD" 2>/dev/null ) || input_id=
     [[ $input_id =~ '^[A-Za-z0-9._:-]{1,128}$' ]] || input_id=
   fi
+  # 実行前に「現項目・レーン・試行・ログの場所」を結ぶ記録を置く（画面の最終出力時刻の判定用。失敗しても検証は止めない）。
+  # 終了直後に空にする。強制終了で残っても、項目・取り込み開始時刻との照合で古い記録は使われない。
+  { printf 'item=%s\nlane=%s\nattempt=%s\nlog=%s\n' "$task" "$n" "$2" "$base.log" > "$lane_dir/verify_active.tmp" \
+    && mv -f "$lane_dir/verify_active.tmp" "$lane_dir/verify_active"; } 2>/dev/null
   started=$EPOCHREALTIME
   ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
   rc=$?
+  : > "$lane_dir/verify_active" 2>/dev/null  # 空にして無効化（新規コードでは削除コマンドを使わない）
   # noclobber（O_EXCL）で新規作成のみ。シンボリックリンク・ディレクトリには書き込まない。
   ( set -o noclobber; cat "$base.log" > "$lane_dir/verify.out" ) || return 125
   printf 'project=%s\nitem=%s\nlane=%s\nworktree=%s\nrevision=%s\nattempt=%s\nexit=%s\nseconds=%.6f\ninput_id=%s\n' \

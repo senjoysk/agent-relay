@@ -194,6 +194,7 @@ Claude Code の PreToolUse(Bash) hook。テスト・ビルドの出力を `tail`
   VERIFY_CMD="./scripts/verify-wrapper.sh"
   ```
 - 検証履歴の重複候補は `bin/verify-dups <案件>/log` で読み取り専用に集計する（書き換え・実行の省略はしない。生のコマンド・パス・環境変数は出さない）。重複 = 案件・worktree・revision・`input_id` がすべて同じ試行。`input_id` は案件が `VERIFY_INPUT_ID_CMD`（worktree で実行し、英数字と `._:-` の128字まで・非秘密を出力。例：入力と設定を含むツリーのハッシュ）を設定したときだけ `.meta` に記録される。未設定・失敗・形式違反・古い記録は空で「判定不能」とし、同じ revision だけでは重複扱いしない。限界：識別子が入力と設定を完全に表すかは案件側の責任で、再試行（意図した流し直し）も候補に数える。記録なし・判定不能・重複0組は別の表示になる
+- 取り込み中の検証の時刻表示：`verify_attempt` が実行前に `lanes/N/verify_active`（項目・レーン・試行・ログ名）を書き、終了時に空にする。`dashboard/verify_activity.py` が `relay-service status` と `dashboard/now.py` で共通に、現項目・同レーン・phase/pid の書き直し後の記録だけを採り、「検証中（試行N）・検証の最終出力 N秒前・会話ログ N分前」と出す（ログの中身・パスは出さず、空ログは「出力はまだない」で時刻を水増ししない）。記録がない旧版の稼働中は、phase=merging 開始後に作られた同レーンの `verify-LN.*` が1つだけで、その最大の試行に `.meta` がないときだけ採り、特定できなければ会話ログ時刻（「最後の動き」）のままにする
   段階ごと（ビルド→対象テスト→全体）に検証し入力・成果物の変化も検出する例は `templates/verify_steps.py`
 - 生ログと判定 JSON は `<案件>/review/`、時間・トークン計測は `<案件>/review-usage.tsv` に分かれる（`usage.tsv`・ダッシュボード・Teams 窓口の通知とは干渉しない）
 
