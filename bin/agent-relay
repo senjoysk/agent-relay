@@ -578,6 +578,7 @@ COND_DONE=0
 COND_UNTIL=0
 COND_COUNT=0
 UNTIL_HIT_HM=""
+UNTIL_HIT_TS=""
 UNTIL_HIT_MSG=""
 LAST_BARRIER_KEY=""
 LAST_INVALID_EXCL_KEY=""
@@ -2180,6 +2181,10 @@ run_meta_finalize() {
   local patch
   patch=$(jq -cn --argjson disp "$DISPATCHED" --argjson maxc "$max_json" --argjson uhm "$uhm_json" \
     '{dispatched: $disp, max_count: $maxc, until_hm: $uhm, initialized: true}')
+  # until ファイルで止まったときは until_hm と組で until_ts・until_source も書く（古い until_ts との食い違いを残さない）
+  if [ -n "${UNTIL_HIT_TS:-}" ] && [[ "$UNTIL_HIT_TS" == <-> ]]; then
+    patch=$(jq -cn --argjson p "$patch" --argjson uts "$UNTIL_HIT_TS" '$p + {until_ts: $uts, until_source: "file"}')
+  fi
   local upd_args=(update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" --finalize-conditions "$conds")
   [ -n "$detail" ] && upd_args+=(--detail "$detail")
   "$SVC" "${upd_args[@]}" >/dev/null 2>&1
@@ -2451,6 +2456,7 @@ while true; do
     if [ "$(now_epoch)" -ge "$FTS" ]; then
       COND_UNTIL=1
       UNTIL_HIT_HM=$(head -1 "$DIR/until" | tr -cd '0-9:')
+      UNTIL_HIT_TS=$FTS
       UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
       rm -f "$DIR/until"
       DRAINING=1
@@ -2548,6 +2554,7 @@ while true; do
         if [ "$(now_epoch)" -ge "$FTS" ]; then
           COND_UNTIL=1
           UNTIL_HIT_HM=$(head -1 "$DIR/until" | tr -cd '0-9:')
+          UNTIL_HIT_TS=$FTS
           UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
           rm -f "$DIR/until"
           DRAINING=1
