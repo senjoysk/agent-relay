@@ -924,7 +924,8 @@ verify_attempt() {
   { printf 'item=%s\nlane=%s\nattempt=%s\nlog=%s\n' "$task" "$n" "$2" "$base.log" > "$base.active" \
     && mv -f "$base.active" "$lane_dir/verify_active"; } 2>/dev/null
   started=$EPOCHREALTIME
-  ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
+  ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" \
+      RELAY_VERIFY_ID="${1:t}" RELAY_VERIFY_ATTEMPT="$2" RELAY_VERIFY_DIR="$1" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
   rc=$?
   { : > "$base.done" && mv -f "$base.done" "$lane_dir/verify_active"; } 2>/dev/null
   # noclobber（O_EXCL）で新規作成のみ。シンボリックリンク・ディレクトリには書き込まない。

@@ -139,3 +139,36 @@ other_lane_has_fix_priority() { return 1; }
         self.assertIn('input_id=\n',meta({'VERIFY_INPUT_ID_CMD':'echo "bad value"'}))
         self.assertIn('input_id=\n',meta({'VERIFY_INPUT_ID_CMD':'exit 3'}))
         self.assertIn('input_id=\n',meta({}))
+
+    def test_verify_cmd_receives_common_id_and_attempt(self):
+        cmd = 'echo "$RELAY_VERIFY_ID $RELAY_VERIFY_ATTEMPT $RELAY_VERIFY_DIR" >> "$DIR/seen"; exit 1'
+        for _ in range(2):
+            self.assertEqual(self.run_check(cmd), 11)
+        rows = [line.split(' ', 2) for line in (self.root/'seen').read_text().splitlines()]
+        self.assertEqual([r[1] for r in rows], ['1', '2', '1', '2'])
+        self.assertEqual(rows[0][0], rows[1][0])
+        self.assertNotEqual(rows[0][0], rows[2][0])
+        for verify_id, _, folder in rows:
+            self.assertEqual(Path(folder), self.root/'log'/verify_id)
+
+    def test_step_reuse_through_merge(self):
+        """Q1562 相当を実際の取り込み関数で流す：DB は毎回、成功済みの backend は流し直さない。"""
+        script = self.root/'verify.py'
+        script.write_text(f"""
+import os, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1]/'templates')!r})
+from verify_steps import run_steps
+def step(name, code, **kw):
+    body = "import sys; open(sys.argv[1],'a').write(sys.argv[2]+chr(10)); " + code
+    return dict(name=name, argv=[sys.executable, '-c', body, {str(self.root/'count')!r}, name], **kw)
+once = {str(self.root/'once')!r}
+sys.exit(run_steps([
+    step('db', 'pass'),
+    step('backend', 'pass', reuse=True, inputs=lambda: [__file__]),
+    step('front', f"import os; p={{once!r}}; ok=os.path.exists(p); open(p,'w').close(); sys.exit(0 if ok else 75)",
+         reuse=True, inputs=lambda: [__file__]),
+]))
+""")
+        self.assertEqual(self.run_check('python3 "$DIR/verify.py"', 'transient'), 0)
+        self.assertEqual((self.root/'count').read_text().split(), ['db', 'backend', 'front', 'db', 'front'])
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'candidate')
