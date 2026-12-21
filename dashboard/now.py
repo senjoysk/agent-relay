@@ -5,21 +5,36 @@
 軽く作る（会話の記録は読まない）。ループが待つたび（POLL_INTERVAL 秒ごと）と止まるときに書き、
 ダッシュボードのページが30秒ごとに読み直す。file:// のページでも <script src> なら読めるので JS にする。
 """
+import ctypes
+import ctypes.util
 import datetime
 import glob
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
+import time
 
 import queue_view
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 OPS = os.path.join(os.path.dirname(HERE), 'bin', 'relay-ops')
+SVC = os.path.join(os.path.dirname(HERE), 'bin', 'relay-service')
 HOME_DIR = os.environ.get('AGENT_RELAY_HOME', os.path.expanduser('~/.agent-relay'))
 TAIL_BYTES = 16 << 20
 EVENTS = 8
+STALE_SEC_DEFAULT = 180
+
+STATUS_LABELS = {
+    'RUNNING': '作業中',
+    'WAITING': '待機中',
+    'RECOVERING': '復旧中',
+    'STOPPED': '停止',
+    'DONE': '完了',
+    'UNKNOWN': '確認不能',
+}
 
 
 def read(path, default=''):
@@ -30,15 +45,182 @@ def read(path, default=''):
         return default
 
 
-def alive(pid_file):
+def read_json(path, default=None):
+    raw = read(path, '')
+    if not raw.strip():
+        return default
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else default
+    except ValueError:
+        return default
+
+
+def clock_now():
+    clock_file = os.environ.get('AGENT_RELAY_CLOCK_FILE', '').strip()
+    if clock_file:
+        try:
+            raw = read(clock_file).strip()
+            if raw:
+                if raw.startswith('+') or raw.startswith('-'):
+                    ep = int(time.time()) + int(raw)
+                else:
+                    ep = int(raw)
+                return datetime.datetime.fromtimestamp(ep)
+        except (OSError, ValueError):
+            pass
+    return datetime.datetime.now()
+
+
+_LIBC = None
+_LIBPROC = None
+
+
+def _native_proc_info(pid_int):
+    global _LIBC, _LIBPROC
+    args_list = None
+    start_fp = ''
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL(ctypes.util.find_library('c'))
+        mib = (ctypes.c_int * 3)(1, 49, pid_int)  # CTL_KERN=1, KERN_PROCARGS2=49
+        size = ctypes.c_size_t(0)
+        if _LIBC.sysctl(mib, 3, None, ctypes.byref(size), None, 0) == 0 and size.value > 4:
+            buf = ctypes.create_string_buffer(size.value)
+            if _LIBC.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+                raw = buf.raw[:size.value]
+                argc = struct.unpack('i', raw[:4])[0]
+                rest = raw[4:]
+                idx = rest.find(b'\x00')
+                if idx != -1:
+                    i = idx
+                    while i < len(rest) and rest[i] == 0:
+                        i += 1
+                    parsed = []
+                    for _ in range(max(0, argc)):
+                        end = rest.find(b'\x00', i)
+                        if end == -1:
+                            break
+                        parsed.append(rest[i:end].decode('utf-8', 'replace'))
+                        i = end + 1
+                    if parsed:
+                        args_list = parsed
+    except Exception:
+        args_list = None
+    try:
+        if _LIBPROC is None and os.path.exists('/usr/lib/libproc.dylib'):
+            _LIBPROC = ctypes.CDLL('/usr/lib/libproc.dylib')
+        if _LIBPROC is not None:
+            buf = ctypes.create_string_buffer(256)
+            ret = _LIBPROC.proc_pidinfo(pid_int, 3, 0, buf, 256)
+            if ret >= 136:
+                sec, usec = struct.unpack_from('<QQ', buf.raw, 120)
+                if sec > 0:
+                    start_fp = f'{sec}.{usec:06d}'
+    except Exception:
+        pass
+    if args_list is not None:
+        return (start_fp, ' '.join(args_list), args_list)
+    return None
+
+
+def _proc_info(pid):
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        os.kill(pid_int, 0)
+    except (OSError, ValueError, TypeError):
+        return None
+    native = _native_proc_info(pid_int)
+    if native is not None:
+        return native
+    try:
+        res = subprocess.run(
+            ['/bin/ps', '-p', str(pid_int), '-o', 'lstart=', '-o', 'args='],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        line = res.stdout.strip()
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            return ('', line, line.split())
+        return (' '.join(parts[:5]), parts[5], parts[5].split())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _project_matches_args(project, args, args_list=None):
+    if not project:
+        return True
+    if args_list and project in args_list:
+        return True
+    if ' ' in project or '\t' in project:
+        return project in args
+    return bool(re.search(r'(?:^|\s)' + re.escape(project) + r'(?:\s|$)', args))
+
+
+def verify_pid(pid, kind='coordinator', project=None, expected_lstart=None, allow_self=False):
+    if pid is None:
+        return None
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if allow_self and pid_int == os.getpid():
+        return pid_int
+    info = _proc_info(pid_int)
+    if info is None:
+        return None
+    lstart, args, args_list = info
+    if expected_lstart and lstart and lstart != expected_lstart:
+        return None
+    if kind == 'service':
+        if 'relay-service' not in args:
+            return None
+        return pid_int if _project_matches_args(project, args, args_list) else None
+    if 'agent-relay' not in args:
+        return None
+    return pid_int if _project_matches_args(project, args, args_list) else None
+
+
+def alive(pid_file, project=None, allow_self=False):
     pid = read(pid_file).strip()
     if not pid.isdigit():
         return None
+    return verify_pid(int(pid), kind='coordinator', project=project, allow_self=allow_self)
+
+
+def current_login_session():
+    override = os.environ.get('AGENT_RELAY_LOGIN_SESSION', '').strip()
+    if override:
+        return override
     try:
-        os.kill(int(pid), 0)
-    except OSError:
-        return None
-    return int(pid)
+        res = subprocess.run(
+            [sys.executable, SVC, 'login-session'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def format_condition(max_count, dispatched, until_hm):
+    parts = []
+    if max_count is None:
+        parts.append('件数上限なし')
+    else:
+        parts.append(f'最大 {max_count} 区切り（消化 {dispatched}/{max_count}）')
+    if until_hm:
+        parts.append(f'時刻上限 {until_hm}')
+    else:
+        parts.append('時刻上限なし')
+    return '・'.join(parts)
 
 
 def newest_log(relay_dir, n):
@@ -152,9 +334,157 @@ def barrier_notice_of(relay_dir, lanes):
     return ' ／ '.join(notices) if notices else None
 
 
+def inbox_summary_of(relay_dir, lanes, status):
+    """inbox/*.md の未処理件数（inbox/done/ は除く）と段階（全レーン待ち／取込処理中／Q番号発行済み）を返す。"""
+    inbox_files = sorted(glob.glob(f'{relay_dir}/inbox/*.md'))
+    inbox_count = len(inbox_files)
+    inbox_last = read_json(f'{relay_dir}/inbox_last.json', None)
+    issued_ids = [x for x in (inbox_last.get('issued_ids') or []) if x] if isinstance(inbox_last, dict) else []
+
+    processing_lane = None
+    busy_lanes = []
+    for l in lanes:
+        if l['item']:
+            if l['item'] == 'inbox':
+                processing_lane = l['n']
+            else:
+                busy_lanes.append(l['n'])
+
+    if processing_lane is not None:
+        state = 'processing'
+        desc = f'取込処理中（レーン{processing_lane}・未移動 {inbox_count} 件）'
+    elif inbox_count > 0:
+        if status in ('RUNNING', 'WAITING', 'RECOVERING') and busy_lanes:
+            state = 'waiting_all_lanes'
+            desc = f'受付待ち {inbox_count} 件（全レーン空き待ち）'
+        elif status in ('RUNNING', 'WAITING', 'RECOVERING'):
+            state = 'waiting_dispatch'
+            desc = f'受付待ち {inbox_count} 件（まもなく取込）'
+        else:
+            state = 'waiting_stopped'
+            desc = f'未処理 {inbox_count} 件（停止中・次回起動で取込）'
+    elif issued_ids:
+        state = 'queued'
+        desc = f"未処理 0 件（直近 Q 番号発行済み：{', '.join(issued_ids)}）"
+    else:
+        state = 'idle'
+        desc = '未処理 0 件'
+    return {
+        'inbox_count': inbox_count,
+        'inbox_state': state,
+        'inbox_desc': desc,
+        'inbox_issued_ids': issued_ids,
+    }
+
+
 def snapshot(relay_dir, now=None):
-    now = now or datetime.datetime.now()
-    running_pid = alive(f'{relay_dir}/running.pid')
+    now = now or clock_now()
+    now_ep = int(now.timestamp())
+    project = os.path.basename(os.path.abspath(relay_dir))
+    meta = read_json(f'{relay_dir}/run.json', None)
+    allow_self = meta is None
+    stale_sec = int(os.environ.get('AGENT_RELAY_STALE_SEC', str(STALE_SEC_DEFAULT)))
+
+    coord_pid = None
+    if meta and meta.get('coordinator_pid'):
+        coord_pid = verify_pid(
+            meta.get('coordinator_pid'),
+            kind='coordinator',
+            project=project,
+            expected_lstart=meta.get('coordinator_lstart'),
+            allow_self=False,
+        )
+    if coord_pid is None:
+        coord_pid = alive(f'{relay_dir}/running.pid', project=project, allow_self=allow_self)
+
+    svc_pid = None
+    if meta and meta.get('service_pid'):
+        svc_pid = verify_pid(
+            meta.get('service_pid'),
+            kind='service',
+            project=project,
+            expected_lstart=meta.get('service_lstart'),
+            allow_self=False,
+        )
+
+    running_pid = coord_pid
+    state_lines = read(f'{relay_dir}/state').splitlines()[:1]
+    state_first = state_lines[0].strip() if state_lines else ''
+    stop_flag = os.path.exists(f'{relay_dir}/stop')
+
+    backoff = read(f'{relay_dir}/backoff').strip()
+    bo_ts = int(backoff) if backoff.isdigit() else None
+    bo_min = None
+    if bo_ts and bo_ts > now_ep:
+        bo_min = int((bo_ts - now_ep + 59) // 60)
+
+    # 状態の決定（確定停止は時刻だけで確認不能にしない。更新途絶や実プロセス不在は UNKNOWN）
+    status = 'STOPPED'
+    stop_code = None
+    stop_reason = None
+    stop_conditions = []
+    stop_requested = stop_flag
+    wait_reason = None
+    wait_until_at = None
+    recovery_attempts = 0
+    next_recovery_at = None
+
+    if meta:
+        meta_status = meta.get('status', 'STOPPED')
+        meta_session = meta.get('login_session')
+        cur_session = current_login_session()
+        stop_requested = bool(stop_flag or meta.get('stop_requested'))
+        recovery_attempts = int(meta.get('recovery_attempts', 0) or 0)
+        stop_conditions = list(meta.get('stop_conditions') or [])
+        upd_ep = meta.get('updated_epoch')
+        age = (now_ep - int(upd_ep)) if upd_ep is not None else None
+
+        if meta_status in ('DONE', 'STOPPED'):
+            status = meta_status
+            stop_code = meta.get('stop_code')
+            stop_reason = meta.get('stop_reason')
+        elif meta_session and cur_session and meta_session != cur_session and not (coord_pid or svc_pid):
+            status = 'STOPPED'
+            stop_code = 'previous_login'
+            stop_reason = '前回中断（別ログイン）・手動起動待ち'
+        elif coord_pid or svc_pid:
+            if meta_status == 'RECOVERING' and not coord_pid:
+                status = 'RECOVERING'
+                next_recovery_at = meta.get('next_recovery_at')
+                wait_reason = meta.get('wait_reason')
+            elif meta_status == 'WAITING' or bo_min is not None:
+                status = 'WAITING'
+                wait_reason = meta.get('wait_reason') or '一時失敗・使用量上限の待機'
+                wait_until_at = meta.get('wait_until_at') or (
+                    datetime.datetime.fromtimestamp(bo_ts).strftime('%Y-%m-%d %H:%M:%S') if bo_ts and bo_ts > now_ep else None
+                )
+            else:
+                status = 'RUNNING'
+        else:
+            status = 'UNKNOWN'
+            if age is not None and age > stale_sec:
+                stop_reason = f'最終更新から {age} 秒経過し、プロセスも確認できない'
+            else:
+                stop_reason = 'プロセスが確認できない（異常終了または更新途絶）'
+    else:
+        if coord_pid:
+            status = 'WAITING' if bo_min is not None else 'RUNNING'
+            if status == 'WAITING' and bo_ts:
+                wait_reason = '一時失敗・使用量上限の待機'
+                wait_until_at = datetime.datetime.fromtimestamp(bo_ts).strftime('%Y-%m-%d %H:%M:%S')
+        elif state_first.startswith('DONE'):
+            status = 'DONE'
+            stop_reason = '完了'
+        elif state_first.startswith('RUNNING'):
+            status = 'UNKNOWN'
+            stop_reason = 'state が RUNNING だが取りまとめプロセスが確認できない'
+        elif state_first.startswith('STOP'):
+            status = 'STOPPED'
+            stop_reason = state_first[5:].strip() or state_first
+        else:
+            status = 'STOPPED'
+            stop_reason = '停止済み' if state_first else '未起動'
+
     todo, done, stopped = queue_view.parse_sections(relay_dir)
     todo_ids = {queue_view.item_id_of(x) for x in todo} - {None}
     lanes = []
@@ -191,7 +521,7 @@ def snapshot(relay_dir, now=None):
         log = newest_log(relay_dir, n) if item else None
         if item and not log and base_tag == '作業中':
             base_tag = '作業の準備中（作業ツリーを整えている）'
-        lane_running = bool(item and not hold and running_pid and alive(f'{ld}/pid'))
+        lane_running = bool(item and not hold and running_pid and alive(f'{ld}/pid', project=project, allow_self=allow_self))
         if hold or not item or lane_running:
             lane['tag'] = base_tag
         elif item != 'inbox' and item not in todo_ids:
@@ -212,20 +542,45 @@ def snapshot(relay_dir, now=None):
                 lane['last_at'] = datetime.datetime.fromtimestamp(mtime).strftime('%m/%d %H:%M')
             lane['events'], lane['said'] = events(log)
         lanes.append(lane)
-    backoff = read(f'{relay_dir}/backoff').strip()
-    bo_min = None
-    if backoff.isdigit() and int(backoff) > now.timestamp():
-        bo_min = int((int(backoff) - now.timestamp() + 59) // 60)
+
     running_items = {l['item'] for l in lanes if l['item']}
     waiting = queue_view.waiting_next(todo, running_items)
     nxt = [short(x, 200) for x in waiting[:3]]
     done_recent = queue_view.done_recent_ids(done, limit=20)
+    inbox_info = inbox_summary_of(relay_dir, lanes, status)
+
+    max_count = meta.get('max_count') if meta else None
+    dispatched = int(meta.get('dispatched', 0) or 0) if meta else 0
+    until_hm = meta.get('until_hm') if meta else None
+
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
-        'at_epoch': int(now.timestamp()),
+        'at_epoch': now_ep,
+        'stale_sec': stale_sec,
+        'status': status,
+        'status_label': STATUS_LABELS.get(status, status),
+        'stopping_in_progress': bool(stop_requested and status in ('RUNNING', 'WAITING', 'RECOVERING')),
+        'run_id': meta.get('run_id') if meta else None,
+        'started_at': meta.get('started_at') if meta else None,
+        'updated_at': meta.get('updated_at') if meta else now.strftime('%Y-%m-%d %H:%M:%S'),
+        'finished_at': meta.get('finished_at') if meta else None,
+        'max_count': max_count,
+        'dispatched': dispatched,
+        'until_hm': until_hm,
+        'condition': format_condition(max_count, dispatched, until_hm) if meta else None,
         'running_pid': running_pid,
-        'state': read(f'{relay_dir}/state').splitlines()[:1],
-        'stop_requested': os.path.exists(f'{relay_dir}/stop'),
+        'coordinator_alive': bool(coord_pid),
+        'service_alive': bool(svc_pid),
+        'service_pid': svc_pid,
+        'state': state_lines,
+        'stop_requested': stop_requested,
+        'stop_code': stop_code,
+        'stop_reason': stop_reason,
+        'stop_conditions': stop_conditions,
+        'wait_reason': wait_reason,
+        'wait_until_at': wait_until_at,
+        'recovery_attempts': recovery_attempts,
+        'next_recovery_at': next_recovery_at,
         'backoff_min': bo_min,
         'barrier_notice': barrier_notice_of(relay_dir, lanes),
         'lanes': lanes,
@@ -233,7 +588,9 @@ def snapshot(relay_dir, now=None):
         'done': done_recent,
         'queue_next': [queue_view.format_item(x) for x in waiting],
         'queue_stopped': [queue_view.format_item(x) for x in stopped],
+        'queue_stopped_count': len(stopped),
         'queue_done_count': len(done),
+        **inbox_info,
     }
 
 

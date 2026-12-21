@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""agent-relay 全案件ダッシュボード用の読み取り専用ローカル HTTP サーバー（Python 3.9 互換）。
+
+使い方：
+    python3 dashboard/serve.py --host 127.0.0.1 --port 18790 --home ~/.agent-relay
+
+機能（読み取り専用・127.0.0.1 バインド）：
+  GET /                              … 全案件の稼働状態・残件・受信箱・各ダッシュボードへの一覧
+  GET /api/projects                  … 全案件のスナップショット JSON
+  GET /project/<案件>/dashboard.html … 案件ダッシュボード HTML（未生成時は簡易状態ページ・書き込みなし）
+  GET /project/<案件>/dashboard-now.js … リアルタイム状態 JS（now.py の最新スナップショット）
+"""
+import argparse
+import datetime
+import html
+import http.server
+import json
+import os
+import pathlib
+import socketserver
+import sys
+import urllib.parse
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import now as relay_now  # noqa: E402
+
+e = html.escape
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 18790
+
+
+def is_valid_project_name(name):
+    if not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name or "\n" in name or "\r" in name:
+        return False
+    if name.startswith(".") or name.startswith("-"):
+        return False
+    return True
+
+
+def resolve_project_dir(home_dir, name):
+    if not is_valid_project_name(name):
+        return None
+    norm_home = os.path.realpath(home_dir)
+    cand = os.path.realpath(os.path.join(norm_home, name))
+    if os.path.dirname(cand) != norm_home:
+        return None
+    if not os.path.isfile(os.path.join(cand, "config")):
+        return None
+    return cand
+
+
+def list_projects(home_dir):
+    norm_home = os.path.realpath(home_dir)
+    if not os.path.isdir(norm_home):
+        return []
+    out = []
+    for entry in sorted(os.listdir(norm_home)):
+        pdir = resolve_project_dir(norm_home, entry)
+        if not pdir:
+            continue
+        snap = relay_now.snapshot(pdir)
+        title = entry
+        dash_cfg_path = os.path.join(pdir, "dashboard.json")
+        has_dash_cfg = os.path.isfile(dash_cfg_path)
+        if has_dash_cfg:
+            try:
+                cfg = json.loads(pathlib.Path(dash_cfg_path).read_text(encoding="utf-8"))
+                if isinstance(cfg, dict) and cfg.get("title"):
+                    title = str(cfg["title"])
+            except (OSError, ValueError):
+                pass
+        out.append({
+            "name": entry,
+            "title": title,
+            "has_dashboard_json": has_dash_cfg,
+            "has_dashboard_html": os.path.isfile(os.path.join(pdir, "dashboard.html")),
+            "snapshot": snap,
+        })
+    return out
+
+
+def status_badge_cls(st):
+    if st in ("RUNNING", "DONE"):
+        return "ok"
+    if st in ("WAITING", "RECOVERING", "UNKNOWN"):
+        return "mid"
+    return "ng"
+
+
+def render_index_html(home_dir):
+    projects = list_projects(home_dir)
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows = []
+    for p in projects:
+        s = p["snapshot"]
+        st = s.get("status", "STOPPED")
+        st_label = s.get("status_label", st)
+        cls = status_badge_cls(st)
+        href = f"/project/{urllib.parse.quote(p['name'], safe='')}/dashboard.html"
+        stop_badge = (
+            ' <span class="t mid">停止要求中</span>' if s.get("stopping_in_progress") else ""
+        )
+        lanes_active = [
+            f"L{l['n']}:{l['item']}（{l['tag']}）"
+            for l in (s.get("lanes") or [])
+            if l.get("item")
+        ]
+        lanes_text = " / ".join(lanes_active) if lanes_active else "空き"
+        cond = s.get("condition") or "-"
+        reason = s.get("stop_reason") or (s.get("wait_reason") or "")
+        q_rem = len(s.get("queue_next") or [])
+        q_stop = int(s.get("queue_stopped_count", 0) or 0)
+        inbox_desc = s.get("inbox_desc") or "未処理 0 件"
+        upd = s.get("updated_at") or s.get("at") or "-"
+        rows.append(
+            f"<tr>"
+            f'<td><a class="proj" href="{href}">{e(p["name"])}</a>'
+            + (f'<div class="sub">{e(p["title"])}</div>' if p["title"] != p["name"] else "")
+            + f"</td>"
+            f'<td><span class="t {cls}">{e(st)}（{e(st_label)}）</span>{stop_badge}'
+            + (f'<div class="sub">{e(reason)}</div>' if reason else "")
+            + f"</td>"
+            f"<td>{e(lanes_text)}</td>"
+            f"<td>{e(cond)}</td>"
+            f"<td>残り {q_rem} ／ 保留 {q_stop}</td>"
+            f"<td>{e(inbox_desc)}</td>"
+            f"<td><small>{e(upd)}</small></td>"
+            f"</tr>"
+        )
+    table_body = "".join(rows) if rows else '<tr><td colspan="7">案件が見つかりません</td></tr>'
+    return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="30">
+<title>Agent Relay Dashboard</title>
+<style>
+body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1200px;color:#1f2328;background:#fff;padding:0 16px}}
+h1{{font-size:22px;margin-bottom:4px}}
+small{{color:#59636e}}
+table{{border-collapse:collapse;width:100%;font-size:13px;margin-top:16px}}
+th,td{{border-bottom:1px solid #eaeef2;padding:10px 8px;text-align:left;vertical-align:top}}
+th{{background:#f6f8fa;font-weight:600}}
+a.proj{{font-weight:600;color:#0969da;text-decoration:none}}
+a.proj:hover{{text-decoration:underline}}
+.sub{{font-size:12px;color:#59636e;margin-top:2px}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap;display:inline-block}}
+.ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+</style></head><body>
+<h1>Agent Relay Dashboard</h1>
+<small>集計時点：{e(now_str)}（30秒ごとに自動更新・読み取り専用・HOME: {e(os.path.realpath(home_dir))}）</small>
+<table>
+<tr><th>案件</th><th>状態</th><th>レーン</th><th>実行条件</th><th>キュー</th><th>受信箱</th><th>最終更新</th></tr>
+{table_body}
+</table>
+</body></html>"""
+
+
+def render_fallback_project_html(name, snap, has_dashboard_json=False):
+    st = snap.get("status", "STOPPED")
+    st_label = snap.get("status_label", st)
+    cls = status_badge_cls(st)
+    note = "dashboard.html 未生成のため簡易表示（読み取り専用）" if has_dashboard_json else "dashboard.json 未設定のため簡易表示（読み取り専用）"
+    lanes_html = "".join(
+        f'<div class="c"><b>レーン{l["n"]}：{e(l.get("item") or "空き")}</b> '
+        f'<span class="t out">{e(l.get("tag") or "")}</span></div>'
+        for l in (snap.get("lanes") or [])
+    )
+    q_next = "".join(
+        f"<li>{e(it.get('id') or '')} {e(it.get('body') or '')}</li>"
+        for it in (snap.get("queue_next") or [])
+    ) or "<li>なし</li>"
+    q_stopped = "".join(
+        f"<li>{e(it.get('id') or '')} {e(it.get('body') or '')}</li>"
+        for it in (snap.get("queue_stopped") or [])
+    ) or "<li>なし</li>"
+    return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="30">
+<title>{e(name)} — Agent Relay</title>
+<style>
+body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:960px;color:#1f2328;background:#fff;padding:0 16px}}
+h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
+.c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+small{{color:#59636e}} a{{color:#0969da}}
+</style></head><body>
+<p><a href="/">← 全案件一覧へ戻る</a></p>
+<h1>{e(name)}</h1>
+<p><small>集計時点：{e(snap.get("at") or "-")}（{e(note)}）</small></p>
+<p>状態：<span class="t {cls}">{e(st)}（{e(st_label)}）</span>
+{(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}</p>
+<p><small>実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
+<h2>レーン</h2>{lanes_html}
+<h2>次にやる</h2><ol>{q_next}</ol>
+<h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
+</body></html>"""
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def dispatch_request(norm_home, method, raw_path):
+    """(status_code, content_type, body_bytes, extra_headers) を返す。"""
+    if method not in ("GET", "HEAD"):
+        return 405, "text/plain; charset=utf-8", b"method not allowed\n", {"Allow": "GET, HEAD"}
+
+    parsed = urllib.parse.urlsplit(raw_path)
+    path = parsed.path
+
+    if path in ("/", "/index.html"):
+        return 200, "text/html; charset=utf-8", render_index_html(norm_home).encode("utf-8"), {}
+
+    if path == "/api/projects":
+        data = {
+            "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "home_dir": norm_home,
+            "projects": list_projects(norm_home),
+        }
+        return 200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"), {}
+
+    if path.startswith("/project/"):
+        parts = path[len("/project/"):].split("/")
+        proj_name = urllib.parse.unquote(parts[0]) if parts else ""
+        pdir = resolve_project_dir(norm_home, proj_name)
+        if not pdir:
+            return 404, "text/plain; charset=utf-8", b"project not found\n", {}
+
+        sub = parts[1] if len(parts) > 1 else ""
+        if len(parts) == 1 or (len(parts) == 2 and sub == ""):
+            loc = f"/project/{urllib.parse.quote(proj_name, safe='')}/dashboard.html"
+            return 302, "text/plain; charset=utf-8", b"", {"Location": loc}
+
+        if len(parts) == 2 and sub == "dashboard-now.js":
+            snap = relay_now.snapshot(pdir)
+            js = ("window.RELAY_NOW = " + json.dumps(snap, ensure_ascii=False) + ";\n").encode("utf-8")
+            return 200, "application/javascript; charset=utf-8", js, {}
+
+        if len(parts) == 2 and sub == "dashboard.html":
+            html_path = os.path.join(pdir, "dashboard.html")
+            if os.path.isfile(html_path):
+                raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="replace")
+                nav = '<div style="margin-bottom:10px;font-size:12px"><a href="/">← Agent Relay 全案件一覧</a></div>'
+                if "<body>" in raw:
+                    raw = raw.replace("<body>", "<body>\n" + nav, 1)
+                return 200, "text/html; charset=utf-8", raw.encode("utf-8"), {}
+            # 読み取り専用サーバーのため GET/HEAD で build.py 実行やファイル生成は行わず簡易表示を返す
+            snap = relay_now.snapshot(pdir)
+            has_cfg = os.path.isfile(os.path.join(pdir, "dashboard.json"))
+            return 200, "text/html; charset=utf-8", render_fallback_project_html(proj_name, snap, has_dashboard_json=has_cfg).encode("utf-8"), {}
+
+    return 404, "text/plain; charset=utf-8", b"not found\n", {}
+
+
+def make_handler(home_dir):
+    norm_home = os.path.realpath(home_dir)
+
+    class DashboardHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            sys.stdout.write(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {self.address_string()} {fmt % args}\n")
+            sys.stdout.flush()
+
+        def _handle(self, method):
+            code, ctype, body, extra = dispatch_request(norm_home, method, self.path)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if method != "HEAD" and body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_HEAD(self):
+            self._handle("HEAD")
+
+        def do_POST(self):
+            self._handle("POST")
+
+    return DashboardHandler
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="agent-relay 読み取り専用ダッシュボード HTTP サーバー")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENT_RELAY_DASHBOARD_PORT", str(DEFAULT_PORT))))
+    parser.add_argument("--home", default=os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay")))
+    args = parser.parse_args(argv)
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"エラー：セキュリティ保護のためループバックアドレスのみバインド可能です：{args.host}", file=sys.stderr)
+        return 2
+    if not (1 <= args.port <= 65535):
+        print(f"エラー：ポート番号が範囲外です：{args.port}", file=sys.stderr)
+        return 2
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.home))
+    print(f"Agent Relay Dashboard Server listening on http://{args.host}:{args.port}/ (home={os.path.realpath(args.home)})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

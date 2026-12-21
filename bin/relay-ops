@@ -15,6 +15,7 @@
   relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
   relay-ops count-review-rounds <review_model> <log_file...>
 """
+import datetime
 import hashlib
 import json
 import os
@@ -23,6 +24,21 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+
+
+def _now_epoch():
+    clock_file = os.environ.get("AGENT_RELAY_CLOCK_FILE", "").strip()
+    if clock_file:
+        try:
+            raw = pathlib.Path(clock_file).read_text(encoding="utf-8").strip()
+            if raw:
+                if raw.startswith("+") or raw.startswith("-"):
+                    return int(time.time()) + int(raw)
+                return int(raw)
+        except (OSError, ValueError):
+            pass
+    return int(time.time())
 
 
 def atomic_write(path, text):
@@ -844,22 +860,35 @@ def cmd_finish_lane(argv):
                 formatted_done.append(line)
             q_text = insert_done_lines(q_text, formatted_done)
 
+        issued_new_ids = []
         if raw_new.strip():
             if kind in ("approve_halt", "approve_skip"):
                 q_text, rejected_new, legacy_barrier_ids, held_ids = insert_new_items_pending_approval(
                     q_text, raw_new, item
                 )
+                issued_new_ids = list(held_ids)
                 if held_ids:
                     joined_ids = "・".join(held_ids)
                     prefix = f"要承認 {item} が足した" if item else "要承認が足した"
                     warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
             else:
+                parsed_new, _, _ = _parse_new_items(raw_new)
+                issued_new_ids = [iid for iid, _, _ in parsed_new]
                 q_text, rejected_new, legacy_barrier_ids = insert_new_items(q_text, raw_new)
             for rej in rejected_new:
                 append_handover_lines(d, [f"NEW（形式外）：{rej}"])
                 warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
             for bid in legacy_barrier_ids:
                 warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
+
+        if item == "inbox":
+            now_ep = _now_epoch()
+            inbox_info = {
+                "at": datetime.datetime.fromtimestamp(now_ep).strftime("%Y-%m-%d %H:%M:%S"),
+                "at_epoch": now_ep,
+                "issued_ids": issued_new_ids,
+            }
+            atomic_write(d / "inbox_last.json", json.dumps(inbox_info, ensure_ascii=False) + "\n")
 
         if raw_notes.strip():
             q_text, note_issues = apply_notes(q_text, raw_notes, self_item=item)

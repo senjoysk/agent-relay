@@ -12,7 +12,8 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
 | 場所 | 中身 | git |
 |---|---|---|
-| `bin/agent-relay` | ループ本体 | 入れる |
+| `bin/agent-relay` | ループ本体・CLI（`start` / `stop` / `status` / `watch` / `unregister` / 従来フォアグラウンド起動） | 入れる |
+| `bin/relay-service` | macOS `launchd`（`gui/<uid>`）バックグラウンド起動・監視・自動復旧・状態管理ヘルパー | 入れる |
 | `bin/relay-review` | 独立 Codex レビューの実行・JSON 判定・別件バグ起票ヘルパー（`REVIEW_BACKEND=codex` 時） | 入れる |
 | `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
 | `bin/memory-upkeep` | 区切りが終わるたびに本体が呼ぶ memory の手入れ（上の絞り込みと、決まった区切りの数ごとの棚卸しの項目） | 入れる |
@@ -30,20 +31,72 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | コマンド | すること |
 |---|---|
 | `agent-relay` | 案件の一覧と状態 |
-| `agent-relay <案件> [数]` | 回す。`queue.md` の「## 次にやる」の一番上から、1項目＝1会話（`claude -p`）で順に進める。数は区切りの上限（既定 6） |
+| `agent-relay <案件> start` | **推奨（macOS バックグラウンド起動）**。時刻・件数の上限なしで実行可能なキューを最後まで進め、起動確認（上限 30 秒）後に戻る。起動元の端末・IDE・Claude Code・Codex を閉じても同じログイン中は継続し、実行中は `caffeinate -i` でアイドルスリープのみ抑止（画面ロックは妨げない）。案件個別の起動スクリプト不要 |
+| `agent-relay <案件> start --count 5` | バックグラウンド起動（最大 5 区切り）。消化数と条件を表示 |
+| `agent-relay <案件> start --until 23:30` | バックグラウンド起動（ローカル 24 時間制の指定時刻以降は新規配布せず、実行中の区切りを終えて停止。`--count` と併用時は先に達した条件で停止） |
+| `agent-relay <案件> status` | 状態（`RUNNING` / `WAITING` / `RECOVERING` / `STOPPED` / `DONE` / `UNKNOWN`）、取りまとめ・監視の生存、実行 ID、条件、開始・最終更新、復旧回数、次回試行時刻、停止理由、レーン別状況、保留件数、受信箱（`inbox/*.md`）の受付状況、次の作業を確認（`--json` で機械可読出力） |
 | `agent-relay <案件> watch [N]` | レーンごとの今の区切りのログを、頭に `[N]` を付けて読みやすく追う（別の端末で。N でそのレーンだけ） |
-| `agent-relay <案件> status` / `usage` | 取りまとめが動いているか・レーンごとの項目と状態（取り込み待ち・起こし直し・HOLD）・state と次の項目 ／ 区切りごとの時間・費用・トークン |
-| `agent-relay <案件> stop` | 今の区切りが終わったら止める |
+| `agent-relay <案件> stop` | 停止要求を記録してすぐ戻る。新規配布と自動復旧を止め、実行中の区切りの後始末を終えて停止（待機中・復旧待ち中でも即時受理） |
+| `agent-relay <案件> unregister` | 停止中の案件の `launchd` ジョブ登録（`gui/<uid>`）と `<案件>/service/launchd.plist` を解除 |
+| `agent-relay dashboard-server install\|status\|uninstall\|run [--port 18790] [--name "Agent Relay"]` | LocalOps のメニューバー（「Web UI」）にリンクを出すための**読み取り専用**ローカルダッシュボード閲覧サーバー（`http://127.0.0.1:<ポート>`）。`~/Library/LaunchAgents/jp.agent-relay.dashboard.plist` に閲覧サーバー専用 plist のみ配置し、リレー本体の自動起動契約には干渉しない |
+| `agent-relay <案件> [数]` | 従来のフォアグラウンド実行。数は区切りの上限（既定 6、`SKIP_ON_STOP` の既定は 0） |
+| `agent-relay <案件> usage` | 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> queue-edit begin\|end` | ロックと差分で安全に `queue.md` を直す（`begin` で `queue.md.edit` を作り、`end` で反映・マージ） |
 | `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`--exclusive <名前\|Qnn\|All>`（複数可）・`--barrier`（`--exclusive All` と同じ）で印を付けられる。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` で自動採番） |
-| `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける） |
+| `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける。再開指示は共通の `start` 経路を使い、件数省略時は後方互換のため既定 6 区切り） |
 
-長く回すときの形（Claude Code の監督の会話から run_in_background で流すことが多い）：
+#### バックグラウンド起動の運用手順（初回導入から登録解除まで）
+
+```bash
+# 1. 初回導入（何度実行しても安全。任意のホームを使う場合は AGENT_RELAY_HOME を指定）
+./install.sh
+
+# 2. 全件起動（件数・時刻の上限なし、個別項目の保留後は独立作業を継続）
+agent-relay demo start
+
+# 3. 条件付き起動（件数・時刻は単独または併用可。23時に翌1時を指定することも可）
+agent-relay demo start --count 5
+agent-relay demo start --until 23:30
+agent-relay demo start --count 10 --until 01:00
+
+# 4. 状態確認・ログ追跡
+agent-relay demo status
+agent-relay demo watch
+
+# 5. 手動停止（新規配布と自動復旧を止め、実行中の区切りの後始末を待つ）
+agent-relay demo stop
+
+# 6. 異常時の確認と復旧（HOLD や復旧上限で止まった場合）
+#    - 状態と停止理由・ログ場所を確認
+agent-relay demo status
+tail -n 50 ~/.agent-relay/demo/service/service.log
+tail -n 50 ~/.agent-relay/demo/service/coordinator.log
+#    - HOLD がある場合は ~/.agent-relay/demo/lanes/<N>/HOLD の手順で片付けたあと手動起動
+agent-relay demo start
+
+# 7. Mac の再起動・ログアウト後（自動では再開しない）
+agent-relay demo status   # 「前回中断（別ログイン）・手動起動待ち」と途中状態を確認
+agent-relay demo start    # 明示起動で途中レーンの引き継ぎ・後始末を含めて再開
+
+# 8. launchd ジョブ登録の解除（停止中に実行）
+agent-relay demo unregister
+```
+
+#### バックグラウンド起動（`start`）の採用値と動作契約
+
+- **起動方式**：macOS `launchd` の現在ログイン中のユーザー領域（`gui/<uid>`）に、`launchctl bootstrap` と `kickstart` で案件別ジョブを動的登録して起動する。`~/Library/LaunchAgents/` などのログイン時自動読込領域には plist を置かず、無条件の `KeepAlive` も使わない。ログアウト・再起動後は利用者が明示的に `start` するまで再開しない。
+- **既定の実行条件**：件数・時刻の上限なし、`SKIP_ON_STOP=1`（個別項目を保留後に独立作業を継続。3 回連続 STOP または HOLD で全体停止）。親シェルの古い `UNTIL` 環境変数は暗黙に引き継がない。
+- **起動確認と重複防止**：案件別の `run.lock` で `start` と従来の直接起動を相互排他し、起動確認は最大 30 秒待つ。既に実行中なら条件変更や追加起動をせず現在の実行情報を返す。
+- **異常終了時の自動復旧**：同一ログイン中に取りまとめが予期せず消失した場合のみ、残存レーン・作業ツリー・処理段階の安全確認を行ったうえで、**10 分間に最大 3 回（10 秒・30 秒・60 秒後）**まで元の件数上限・消化数・絶対期限を引き継いで自動復旧する。4 回目の異常終了または安全確認不能時は自動復旧を打ち切って通知・停止する。作業自体の失敗（`MAX_FAILS` / `BACKOFF_SEC`）とは別に数える。
+- **終了理由の優先順位**：安全上の停止 → 手動停止 → 完了（`DONE`）→ 時刻到達 → 件数上限（例：5 件中 5 件目でキューが空なら `DONE` とし、同時達成条件も `run.json` に記録）。
+- **更新途絶の検知**：ダッシュボード（`dashboard/now.py`・`dashboard/build.py`）はアクティブ状態の更新が **180 秒** を超えて途絶えると自動で `UNKNOWN（確認不能）` に切り替え、確定済みの `DONE` / `STOPPED` は経過時間だけで `UNKNOWN` にしない。
+
+従来のフォアグラウンド実行で環境変数を渡す形も維持している：
 
     caffeinate -is env SKIP_ON_STOP=1 UNTIL=23:30 agent-relay <案件> 30
 
-- `UNTIL=HH:MM`：その時刻を過ぎたら新しい区切りを始めない
-- `SKIP_ON_STOP=1`：止まった項目を「## 止めたもの（人が見る）」に移して次へ（3回続けば全体が止まる）
+- `UNTIL=HH:MM`：その時刻を過ぎたら新しい区切りを始めない（従来起動のみ）
+- `SKIP_ON_STOP=1`：止まった項目を「## 止めたもの（人が見る）」に移して次へ（3回続けば全体が止まる。`start` では既定 1、従来起動では既定 0）
 - `IDLE_KILL=秒`：区切りが終わったのに裏のプロセスが残って抜けないとき、止めるまでの秒（既定 600）
 
 ### queue.md の積み方
@@ -133,6 +186,23 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 
     python3 /path/to/agent-relay/dashboard/build.py <案件>   # 作り直す（数秒）
     open ~/.agent-relay/<案件>/dashboard.html                       # 見る
+
+### LocalOps メニューバーからダッシュボードを開く（読み取り専用ローカルサーバー）
+
+```bash
+# 登録（~/Library/LaunchAgents/jp.agent-relay.dashboard.plist に LOCALOPS_NAME / LOCALOPS_URL 付きで配置）
+agent-relay dashboard-server install --port 18790
+
+# 状態確認・疎通確認
+agent-relay dashboard-server status
+
+# 登録解除
+agent-relay dashboard-server uninstall
+```
+
+- `http://127.0.0.1:18790/` で全案件の状態（`RUNNING` / `WAITING` / `RECOVERING` / `STOPPED` / `DONE` / `UNKNOWN`）・残件・受信箱件数と各案件のダッシュボードへのリンクを一覧表示する。
+- LocalOps は `~/Library/LaunchAgents/*.plist` の `LOCALOPS_NAME` / `LOCALOPS_URL` を自動で読み取るため、LocalOps 側の改修なしでメニューバーの「Web UI」に **Agent Relay** のリンクが表示される。
+- `127.0.0.1` 限定バインドの読み取り専用サーバーであり、案件の実装リレー本体（`~/.agent-relay/<案件>/service/launchd.plist`）を自動起動することはない。
 
 - ループの起動時・区切りを終えるたび、`queue-edit end` / `insert` で `queue.md` を書き換えたときにも裏で作り直す（dashboard.json がある案件だけ）。開いたページは5分ごとに読み直す
 - 一番上の「いま」と下の「queue：次にやる」「止めたもの」・queue 件数 KPI は、ループが待つたび（20秒ごと）に書く `dashboard-now.js`（`dashboard/now.py`）を30秒ごとに読み直して同じソース（`dashboard/queue_view.py`）から描く。レーンごとの項目・状態・最後に話したこと・直近の動きも出る

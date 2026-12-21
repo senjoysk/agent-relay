@@ -1,0 +1,2503 @@
+#!/usr/bin/env python3
+"""agent-relay バックグラウンド起動・監視・状態管理ヘルパー（macOS launchd 対応・Python 3.9 互換）。
+
+サブコマンド：
+  relay-service start       --home <H> --project <P> [--count N] [--until HH:MM] [--skip-on-stop 0|1]
+  relay-service stop        --home <H> --project <P>
+  relay-service status      --home <H> --project <P> [--json]
+  relay-service unregister  --home <H> --project <P>
+  relay-service supervise   --home <H> --project <P>
+  relay-service now-epoch
+  relay-service login-session
+  relay-service is-running  --home <H> --project <P>
+  relay-service parse-until --hm <HH:MM> [--base-epoch <T>]
+  relay-service update-run  --home <H> --project <P> --run-id <ID> [--field k=v ...] [--json-patch <JSON>]
+"""
+import argparse
+import ctypes
+import ctypes.util
+import datetime
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pathlib
+import plistlib
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+AGENT_RELAY_BIN = SCRIPT_DIR / "agent-relay"
+RELAY_OPS_BIN = SCRIPT_DIR / "relay-ops"
+DASHBOARD_NOW_PY = SCRIPT_DIR.parent / "dashboard" / "now.py"
+DASHBOARD_SERVE_PY = SCRIPT_DIR.parent / "dashboard" / "serve.py"
+DASHBOARD_DEFAULT_PORT = 18790
+DASHBOARD_DEFAULT_LABEL = "jp.agent-relay.dashboard"
+DASHBOARD_DEFAULT_NAME = "Agent Relay"
+
+STALE_SEC_DEFAULT = 180
+START_TIMEOUT_DEFAULT = 30.0
+RECOVERY_WINDOW_DEFAULT = 600
+RECOVERY_MAX_DEFAULT = 3
+RECOVERY_DELAYS_DEFAULT = (10, 30, 60)
+
+ALLOWED_PASSTHROUGH_ENV = (
+    "CLAUDE_BIN",
+    "CODEX_BIN",
+    "POLL_INTERVAL",
+    "BACKOFF_SEC",
+    "MERGE_RETRY_SEC",
+    "MAX_FAILS",
+    "IDLE_KILL",
+    "REVIEW_BACKEND",
+    "CODEX_MODEL",
+    "CODEX_EFFORT",
+    "AGENT_RELAY_CLOCK_FILE",
+    "AGENT_RELAY_LOGIN_SESSION",
+    "AGENT_RELAY_DISABLE_CAFFEINATE",
+    "AGENT_RELAY_RECOVERY_DELAYS",
+    "AGENT_RELAY_RECOVERY_WINDOW",
+    "AGENT_RELAY_RECOVERY_MAX",
+    "AGENT_RELAY_STALE_SEC",
+    "RELAY_SERVICE_TICK",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "TEST_SYNC_DIR",
+)
+
+VALID_LANE_PHASES = {
+    "",
+    "work",
+    "fixing",
+    "merging",
+    "merged",
+    "reviewing",
+    "review_fixing",
+    "review_stopped",
+    "finished",
+    "reaped",
+}
+
+TERMINAL_STATUSES = {"DONE", "STOPPED"}
+ACTIVE_STATUSES = {"RUNNING", "WAITING", "RECOVERING"}
+
+STATUS_LABELS = {
+    "RUNNING": "作業中",
+    "WAITING": "待機中",
+    "RECOVERING": "復旧中",
+    "STOPPED": "停止",
+    "DONE": "完了",
+    "UNKNOWN": "確認不能",
+}
+
+# 終了理由の優先順：安全上の停止 > 手動停止 > 完了 > 期限 > 件数
+STOP_PRIORITY = [
+    "safety_stop",
+    "hold",
+    "recovery_limit",
+    "recovery_unsafe",
+    "max_fails",
+    "blocked",
+    "startup_failed",
+    "previous_login",
+    "manual_stop",
+    "done",
+    "until_limit",
+    "count_limit",
+]
+
+
+def now_epoch():
+    """現在の Unix epoch（整数秒）。テスト用に AGENT_RELAY_CLOCK_FILE で差し替え可能。"""
+    clock_file = os.environ.get("AGENT_RELAY_CLOCK_FILE", "").strip()
+    if clock_file:
+        try:
+            raw = pathlib.Path(clock_file).read_text(encoding="utf-8").strip()
+            if raw:
+                if raw.startswith("+") or raw.startswith("-"):
+                    return int(time.time()) + int(raw)
+                return int(raw)
+        except (OSError, ValueError):
+            pass
+    return int(time.time())
+
+
+def fmt_ts(epoch):
+    if epoch is None:
+        return None
+    return datetime.datetime.fromtimestamp(int(epoch)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_hm(epoch):
+    if epoch is None:
+        return None
+    return datetime.datetime.fromtimestamp(int(epoch)).strftime("%H:%M")
+
+
+def atomic_write_text(path, text):
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path, data):
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_text(path, default=""):
+    try:
+        return pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return default
+
+
+def read_json(path, default=None):
+    raw = read_text(path, "")
+    if not raw.strip():
+        return default
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else default
+    except ValueError:
+        return default
+
+
+def launchctl_bin():
+    return os.environ.get("AGENT_RELAY_LAUNCHCTL_BIN", "/bin/launchctl")
+
+
+def launch_backend():
+    return os.environ.get("AGENT_RELAY_LAUNCH_BACKEND", "launchd").strip() or "launchd"
+
+
+def get_boottime_sec():
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            m = re.search(r"sec\s*=\s*(\d+)", res.stdout)
+            if m:
+                return m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "0"
+
+
+def get_gui_asid(uid):
+    lc = launchctl_bin()
+    if not os.path.exists(lc):
+        return None
+    try:
+        res = subprocess.run(
+            [lc, "print", f"gui/{uid}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            m = re.search(r"\basid\s*=\s*(\d+)", res.stdout)
+            if m:
+                return m.group(1)
+            return "gui-ok"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def get_login_session():
+    override = os.environ.get("AGENT_RELAY_LOGIN_SESSION", "").strip()
+    if override:
+        return override
+    uid = os.getuid()
+    boot = get_boottime_sec()
+    asid = get_gui_asid(uid)
+    if asid and asid != "gui-ok":
+        return f"uid={uid}:boot={boot}:asid={asid}"
+    return f"uid={uid}:boot={boot}"
+
+
+def validate_project_name(name):
+    if not name or name in (".", ".."):
+        return False, "案件名が空または不正です"
+    if "/" in name or "\\" in name or "\n" in name or "\r" in name or "\0" in name:
+        return False, f"案件名に使えない文字が含まれています：{name!r}"
+    if name.startswith("-"):
+        return False, f"案件名はハイフンで始められません：{name!r}"
+    return True, None
+
+
+def normalized_home_and_dir(home, project):
+    ok, err = validate_project_name(project)
+    if not ok:
+        raise ValueError(err)
+    norm_home = os.path.realpath(os.path.expanduser(home))
+    proj_dir = os.path.join(norm_home, project)
+    # パストラバーサル防止
+    if os.path.dirname(os.path.abspath(proj_dir)) != os.path.abspath(norm_home):
+        raise ValueError(f"不正な案件パス：{project!r}")
+    return norm_home, proj_dir
+
+
+def make_label(norm_home, project):
+    uid = os.getuid()
+    prefix = os.environ.get("AGENT_RELAY_LABEL_PREFIX", "jp.agent-relay").strip() or "jp.agent-relay"
+    home_hash = hashlib.sha256(norm_home.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", project)
+    if len(slug) > 40 or slug != project:
+        phash = hashlib.sha256(project.encode("utf-8")).hexdigest()[:6]
+        slug = f"{slug[:32]}-{phash}"
+    return f"{prefix}.u{uid}.{home_hash}.{slug}"
+
+
+def parse_until_hm(hm_str, base_epoch=None):
+    """ローカル24時間制 HH:MM を厳密検証し、(正規化HH:MM, 起動時点より後に最初に来る epoch) を返す。"""
+    if hm_str is None:
+        return None, None
+    s = str(hm_str).strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if not m:
+        raise ValueError(f"--until の時刻形式が不正です（HH:MM で 00:00〜23:59 を指定）：{hm_str!r}")
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"--until の時刻が範囲外です（00:00〜23:59）：{hm_str!r}")
+    norm_hm = f"{hh:02d}:{mm:02d}"
+    base = now_epoch() if base_epoch is None else int(base_epoch)
+    base_dt = datetime.datetime.fromtimestamp(base)
+    cand = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    cand_ts = int(cand.timestamp())
+    if cand_ts <= base:
+        cand_ts = int((cand + datetime.timedelta(days=1)).timestamp())
+    return norm_hm, cand_ts
+
+
+def parse_positive_int(val, label):
+    s = str(val).strip()
+    if not re.fullmatch(r"\d+", s):
+        raise ValueError(f"{label} は正の整数を指定してください：{val!r}")
+    n = int(s)
+    if n < 1:
+        raise ValueError(f"{label} は 1 以上を指定してください：{val!r}")
+    return n
+
+
+def load_project_config(proj_dir):
+    cfg = pathlib.Path(proj_dir) / "config"
+    if not cfg.is_file():
+        return None, f"案件設定が見つかりません：{cfg}"
+    script = r'''
+REPO=""; LANES=1; LANE_ROOT=""; REVIEW_BACKEND="claude"
+source "$1" >/dev/null 2>&1 || exit 2
+[ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
+python3 -c 'import json, sys; print(json.dumps({"repo": sys.argv[1], "lanes": sys.argv[2], "lane_root": sys.argv[3], "review_backend": sys.argv[4]}))' \
+  "$REPO" "$LANES" "$LANE_ROOT" "$REVIEW_BACKEND"
+'''
+    try:
+        res = subprocess.run(
+            ["zsh", "-fc", script, "_", str(cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+    except OSError as ex:
+        return None, f"zsh を実行できません：{ex}"
+    if res.returncode != 0:
+        return None, f"案件設定の読み込みに失敗しました（{cfg}）：{res.stderr.strip()}"
+    try:
+        data = json.loads(res.stdout.strip())
+    except ValueError:
+        return None, f"案件設定の解析に失敗しました：{cfg}"
+    repo = data.get("repo", "")
+    if not repo or not os.path.isdir(repo):
+        return None, f"REPO が見つかりません：{repo or '（未設定）'}"
+    try:
+        lanes = int(data.get("lanes", "1"))
+        if lanes < 1:
+            lanes = 1
+    except ValueError:
+        lanes = 1
+    data["lanes"] = lanes
+    return data, None
+
+
+_LIBC = None
+_LIBPROC = None
+
+
+def _get_native_proc_info(pid_int):
+    """macOS の sysctl(KERN_PROCARGS2) と libproc(PROC_PIDTBSDINFO) で (start_fp, args_list) を取得。
+    setuid な /bin/ps を使わないためサンドボックス内でも高速かつ確実に照合できる。"""
+    global _LIBC, _LIBPROC
+    args_list = None
+    start_fp = ""
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL(ctypes.util.find_library("c"))
+        CTL_KERN = 1
+        KERN_PROCARGS2 = 49
+        mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid_int)
+        size = ctypes.c_size_t(0)
+        if _LIBC.sysctl(mib, 3, None, ctypes.byref(size), None, 0) == 0 and size.value > 4:
+            buf = ctypes.create_string_buffer(size.value)
+            if _LIBC.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+                raw = buf.raw[: size.value]
+                argc = struct.unpack("i", raw[:4])[0]
+                rest = raw[4:]
+                idx = rest.find(b"\x00")
+                if idx != -1:
+                    i = idx
+                    while i < len(rest) and rest[i] == 0:
+                        i += 1
+                    parsed = []
+                    for _ in range(max(0, argc)):
+                        end = rest.find(b"\x00", i)
+                        if end == -1:
+                            break
+                        parsed.append(rest[i:end].decode("utf-8", "replace"))
+                        i = end + 1
+                    if parsed:
+                        args_list = parsed
+    except Exception:
+        args_list = None
+
+    try:
+        if _LIBPROC is None and os.path.exists("/usr/lib/libproc.dylib"):
+            _LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib")
+        if _LIBPROC is not None:
+            buf = ctypes.create_string_buffer(256)
+            ret = _LIBPROC.proc_pidinfo(pid_int, 3, 0, buf, 256)  # PROC_PIDTBSDINFO = 3
+            if ret >= 136:
+                sec, usec = struct.unpack_from("<QQ", buf.raw, 120)
+                if sec > 0:
+                    start_fp = f"{sec}.{usec:06d}"
+    except Exception:
+        pass
+
+    if args_list is not None:
+        return (start_fp, " ".join(args_list), args_list)
+    return None
+
+
+def get_proc_info(pid):
+    """プロセスが存在すれば (start_fp, args_str, args_list) を返す。存在しなければ None。"""
+    if pid is None:
+        return None
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+    except (ValueError, TypeError):
+        return None
+    try:
+        os.kill(pid_int, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    except OSError:
+        return None
+
+    native = _get_native_proc_info(pid_int)
+    if native is not None:
+        return native
+
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-p", str(pid_int), "-o", "lstart=", "-o", "args="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        line = res.stdout.strip()
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            return ("", line, line.split())
+        lstart = " ".join(parts[:5])
+        args = parts[5]
+        return (lstart, args, args.split())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _project_matches_args(expected_project, args, args_list=None):
+    if not expected_project:
+        return True
+    if args_list and expected_project in args_list:
+        return True
+    if " " in expected_project or "\t" in expected_project:
+        return expected_project in args
+    return bool(re.search(r"(?:^|\s)" + re.escape(expected_project) + r"(?:\s|$)", args))
+
+
+def verify_process(pid, kind, expected_project=None, expected_lstart=None):
+    """PID が本当に agent-relay / relay-service の該当プロセスか照合する（PID 再利用・別案件誤認を防ぐ）。"""
+    info = get_proc_info(pid)
+    if info is None:
+        return False
+    lstart, args, args_list = info
+    if expected_lstart and lstart and lstart != expected_lstart:
+        return False
+    if kind == "service":
+        if "relay-service" not in args:
+            return False
+        return _project_matches_args(expected_project, args, args_list)
+    if kind in ("coordinator", "lane"):
+        if "agent-relay" not in args:
+            return False
+        return _project_matches_args(expected_project, args, args_list)
+    return False
+
+
+def try_check_run_lock(proj_dir):
+    """run.lock が他プロセスに保持されているか確認する（True=保持中=稼働中）。"""
+    lock_path = pathlib.Path(proj_dir) / "run.lock"
+    if not lock_path.exists():
+        return False
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # 取れた＝誰も持っていない
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError as ex:
+        if ex.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return True
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def acquire_lock_file(lock_path, blocking=True, timeout=None):
+    pathlib.Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+    # Python 3.4+ の os.open は既定で O_CLOEXEC だが念のため確認
+    if not blocking:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            os.close(fd)
+            return None
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError as ex:
+            if ex.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                os.close(fd)
+                raise
+            if deadline is not None and time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+
+
+def release_lock_fd(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def update_run_meta(proj_dir, run_id, updates, allow_create=False):
+    """run.json を run-meta.lock 下で原子的に更新する。
+    古い run_id の終了処理が新しい run_id の run.json を上書きしないよう run_id を照合する。"""
+    lock_fd = acquire_lock_file(os.path.join(proj_dir, "run-meta.lock"), blocking=True, timeout=10.0)
+    if lock_fd is None:
+        return None
+    try:
+        run_path = pathlib.Path(proj_dir) / "run.json"
+        cur = read_json(run_path, None)
+        if cur is not None and cur.get("run_id") and run_id and cur.get("run_id") != run_id:
+            if not allow_create:
+                return cur
+        if cur is None or (allow_create and cur.get("run_id") != run_id):
+            data = dict(updates)
+            if run_id:
+                data["run_id"] = run_id
+        else:
+            data = dict(cur)
+            data.update(updates)
+        now = now_epoch()
+        data.setdefault("updated_epoch", now)
+        if "updated_epoch" in updates:
+            data["updated_at"] = fmt_ts(data["updated_epoch"])
+        elif updates.get("_touch", True):
+            data["updated_epoch"] = now
+            data["updated_at"] = fmt_ts(now)
+        data.pop("_touch", None)
+        atomic_write_text(run_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return data
+    finally:
+        release_lock_fd(lock_fd)
+
+
+def resolve_stop_conditions(conditions, primary_hint=None, max_count=None, dispatched=0, until_hm=None, detail=None):
+    """終了条件リストから優先順位に従って (status, stop_code, stop_reason, ordered_conditions) を決める。"""
+    cond_set = []
+    for c in conditions:
+        if c and c not in cond_set:
+            cond_set.append(c)
+    if primary_hint and primary_hint not in cond_set:
+        cond_set.append(primary_hint)
+    ordered = sorted(cond_set, key=lambda c: STOP_PRIORITY.index(c) if c in STOP_PRIORITY else 999)
+    primary = ordered[0] if ordered else "manual_stop"
+
+    if primary == "done":
+        status = "DONE"
+        reason = "完了"
+        if "count_limit" in ordered and max_count:
+            reason = f"完了（件数上限 {dispatched}/{max_count} と同時到達）"
+        elif "until_limit" in ordered and until_hm:
+            reason = f"完了（時刻 {until_hm} と同時到達）"
+    elif primary == "manual_stop":
+        status = "STOPPED"
+        reason = "手動停止"
+    elif primary == "until_limit":
+        status = "STOPPED"
+        reason = f"時刻到達（{until_hm}）" if until_hm else "時刻到達"
+    elif primary == "count_limit":
+        status = "STOPPED"
+        reason = f"件数上限 {dispatched}/{max_count}" if max_count else "件数上限"
+    elif primary == "hold":
+        status = "STOPPED"
+        reason = detail or "HOLD（人の確認が必要）"
+    elif primary == "recovery_limit":
+        status = "STOPPED"
+        reason = detail or "復旧上限"
+    elif primary == "recovery_unsafe":
+        status = "STOPPED"
+        reason = detail or "安全確認不能のため復旧停止"
+    elif primary == "max_fails":
+        status = "STOPPED"
+        reason = detail or "連続失敗上限（MAX_FAILS）"
+    elif primary == "blocked":
+        status = "STOPPED"
+        reason = detail or "配れる項目がない（依存の輪・書き誤り）"
+    elif primary == "previous_login":
+        status = "STOPPED"
+        reason = detail or "前回中断（別ログイン）・手動起動待ち"
+    elif primary == "startup_failed":
+        status = "STOPPED"
+        reason = detail or "起動失敗"
+    else:
+        status = "STOPPED"
+        reason = detail or "安全停止"
+
+    return status, primary, reason, ordered
+
+
+def notify_macos(project, msg):
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/osascript",
+                "-e", "on run argv",
+                "-e", 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))',
+                "-e", "end run",
+                "--", project, msg,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def write_summary_state(proj_dir, summary):
+    lock_fd = acquire_lock_file(os.path.join(proj_dir, "lock"), blocking=True, timeout=10.0)
+    if lock_fd is None:
+        return
+    try:
+        subprocess.run(
+            [sys.executable, str(RELAY_OPS_BIN), "write-state", proj_dir, summary],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        release_lock_fd(lock_fd)
+
+
+def trigger_refresh_now(norm_home, project):
+    proj_dir = os.path.join(norm_home, project)
+    if not os.path.isfile(os.path.join(proj_dir, "dashboard.json")):
+        return
+    env = dict(os.environ, AGENT_RELAY_HOME=norm_home)
+    try:
+        subprocess.run(
+            [sys.executable, str(DASHBOARD_NOW_PY), project],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def build_safe_path(extra_bins=()):
+    """シェル初期化に依存しない安全な PATH を組み立てる（秘密情報や不要環境を含めない）。"""
+    dirs = []
+    seen = set()
+
+    def add_dir(d):
+        if d and os.path.isdir(d) and d not in seen:
+            seen.add(d)
+            dirs.append(d)
+
+    for b in extra_bins:
+        if b and os.path.sep in b:
+            add_dir(os.path.dirname(os.path.abspath(b)))
+        elif b:
+            found = shutil.which(b)
+            if found:
+                add_dir(os.path.dirname(os.path.abspath(found)))
+
+    for p in os.environ.get("PATH", "").split(":"):
+        if p and os.path.isdir(p):
+            add_dir(p)
+
+    home = os.path.expanduser("~")
+    for fallback in (
+        os.path.join(home, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ):
+        add_dir(fallback)
+    return ":".join(dirs)
+
+
+def check_required_binaries(cfg, safe_path):
+    """起動に必要な実行ファイルの存在と実行権限を確認する。"""
+    missing = []
+    claude_bin = os.environ.get("CLAUDE_BIN", "claude")
+    checks = [
+        ("zsh", "zsh"),
+        ("jq", "jq"),
+        ("git", "git"),
+        ("python3", "python3"),
+        ("claude (CLAUDE_BIN)", claude_bin),
+    ]
+    if os.environ.get("REVIEW_BACKEND", cfg.get("review_backend", "claude")) == "codex":
+        checks.append(("codex (CODEX_BIN)", os.environ.get("CODEX_BIN", "codex")))
+
+    for label, cmd in checks:
+        if os.path.sep in cmd:
+            if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
+                missing.append(f"{label}: {cmd}")
+        else:
+            if not shutil.which(cmd, path=safe_path):
+                missing.append(f"{label}: {cmd}")
+    return missing
+
+
+def build_service_env(norm_home, safe_path):
+    """plist および service プロセスに渡す最小限の安全な環境変数辞書。"""
+    home = os.path.expanduser("~")
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        user = os.environ.get("USER", "")
+    env = {
+        "PATH": safe_path,
+        "HOME": home,
+        "USER": user,
+        "LOGNAME": user,
+        "LANG": os.environ.get("LANG", "ja_JP.UTF-8") or "ja_JP.UTF-8",
+        "AGENT_RELAY_HOME": norm_home,
+    }
+    for k in ALLOWED_PASSTHROUGH_ENV:
+        v = os.environ.get(k)
+        if v is not None and v != "":
+            env[k] = v
+    return env
+
+
+def launchd_domain():
+    return f"gui/{os.getuid()}"
+
+
+def check_launchd_domain_available():
+    lc = launchctl_bin()
+    if not (os.path.isfile(lc) and os.access(lc, os.X_OK)):
+        return False, f"launchctl が見つからないか実行できません：{lc}"
+    dom = launchd_domain()
+    try:
+        res = subprocess.run(
+            [lc, "print", dom],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as ex:
+        return False, f"launchctl 実行に失敗しました：{ex}"
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        return False, (
+            f"macOS のログイン領域（{dom}）を利用できません：{detail}\n"
+            f"対処：GUI ログイン中の端末から実行するか、launchd のユーザー領域が有効か確認してください。"
+        )
+    return True, None
+
+
+def launchd_service_state(label):
+    """launchctl print gui/<uid>/<label> で (loaded, running, pid) を返す。"""
+    lc = launchctl_bin()
+    target = f"{launchd_domain()}/{label}"
+    try:
+        res = subprocess.run(
+            [lc, "print", target],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, False, None
+    if res.returncode != 0:
+        return False, False, None
+    out = res.stdout
+    running = bool(re.search(r"\bstate\s*=\s*running\b", out))
+    m_pid = re.search(r"\bpid\s*=\s*(\d+)", out)
+    pid = int(m_pid.group(1)) if m_pid else None
+    return True, running, pid
+
+
+def launchd_bootout(label):
+    lc = launchctl_bin()
+    target = f"{launchd_domain()}/{label}"
+    res = subprocess.run(
+        [lc, "bootout", target],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+    )
+    # 完全に外れるまで最大 3 秒待つ
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        loaded, _, _ = launchd_service_state(label)
+        if not loaded:
+            break
+        time.sleep(0.1)
+    return res.returncode, (res.stderr or res.stdout).strip()
+
+
+def write_launchd_plist(proj_dir, norm_home, project, label, env_dict):
+    service_dir = pathlib.Path(proj_dir) / "service"
+    service_dir.mkdir(parents=True, exist_ok=True)
+    plist_path = service_dir / "launchd.plist"
+    service_log = str(service_dir / "service.log")
+    py_exe = os.path.realpath(sys.executable)
+    plist_obj = {
+        "Label": label,
+        "ProgramArguments": [
+            py_exe,
+            str(SCRIPT_DIR / "relay-service"),
+            "supervise",
+            "--home",
+            norm_home,
+            "--project",
+            project,
+        ],
+        "WorkingDirectory": proj_dir,
+        "StandardOutPath": service_log,
+        "StandardErrorPath": service_log,
+        "EnvironmentVariables": env_dict,
+        "RunAtLoad": False,
+        "KeepAlive": False,
+        "ProcessType": "Standard",
+    }
+    atomic_write_bytes(plist_path, plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML))
+    return str(plist_path)
+
+
+def format_condition(max_count, dispatched, until_hm):
+    parts = []
+    if max_count is None:
+        parts.append("件数上限なし")
+    else:
+        parts.append(f"最大 {max_count} 区切り（消化 {dispatched}/{max_count}）")
+    if until_hm:
+        parts.append(f"時刻上限 {until_hm}")
+    else:
+        parts.append("時刻上限なし")
+    return "・".join(parts)
+
+
+def count_queue_and_inbox(proj_dir):
+    """queue.md の残件・保留件数・受信箱（inbox/*.md、inbox/done/ 除く）と直近発行を集計する。"""
+    q_text = read_text(os.path.join(proj_dir, "queue.md"))
+
+    def section_lines(heading):
+        m = re.search(r"^## " + re.escape(heading) + r"[^\n]*\n(.*?)(?=^## |\Z)", q_text, re.S | re.M)
+        if not m:
+            return []
+        return [l[2:].strip() for l in m.group(1).splitlines() if l.startswith("- ") and l[2:].strip()]
+
+    todo = section_lines("次にやる")
+    stopped = section_lines("止めたもの")
+    inbox_files = sorted(glob.glob(os.path.join(proj_dir, "inbox", "*.md")))
+    inbox_last = read_json(os.path.join(proj_dir, "inbox_last.json"), None)
+    return {
+        "todo": todo,
+        "stopped": stopped,
+        "inbox_count": len(inbox_files),
+        "inbox_files": [os.path.basename(f) for f in inbox_files],
+        "inbox_last": inbox_last,
+    }
+
+
+def active_lane_summary(proj_dir, cfg_lanes):
+    lanes_dir = pathlib.Path(proj_dir) / "lanes"
+    max_n = cfg_lanes
+    if lanes_dir.is_dir():
+        for p in lanes_dir.iterdir():
+            if p.is_dir() and p.name.isdigit():
+                max_n = max(max_n, int(p.name))
+    lanes = []
+    for n in range(1, max_n + 1):
+        ld = lanes_dir / str(n)
+        item = read_text(ld / "item").strip()
+        phase = read_text(ld / "phase").strip()
+        hold = (ld / "HOLD").exists() or phase == "held"
+        pid_s = read_text(ld / "pid").strip()
+        pid = int(pid_s) if pid_s.isdigit() else None
+        lanes.append({
+            "n": n,
+            "dir": str(ld),
+            "item": item,
+            "phase": phase,
+            "hold": hold,
+            "pid": pid,
+            "waiting_merge": (ld / "waiting_merge").exists(),
+            "model": read_text(ld / "model").strip(),
+            "start": read_text(ld / "start").strip(),
+        })
+    return lanes
+
+
+def compute_status_report(norm_home, project):
+    proj_dir = os.path.join(norm_home, project)
+    cfg, cfg_err = load_project_config(proj_dir)
+    cfg_lanes = cfg["lanes"] if cfg else 1
+    meta = read_json(os.path.join(proj_dir, "run.json"), None)
+    cur_session = get_login_session()
+    now = now_epoch()
+    stale_sec = int(os.environ.get("AGENT_RELAY_STALE_SEC", str(STALE_SEC_DEFAULT)))
+
+    lock_held = try_check_run_lock(proj_dir)
+    rpid_s = read_text(os.path.join(proj_dir, "running.pid")).strip()
+    rpid = int(rpid_s) if rpid_s.isdigit() else None
+
+    coord_pid = meta.get("coordinator_pid") if meta else rpid
+    coord_lstart = meta.get("coordinator_lstart") if meta else None
+    coord_alive = False
+    if coord_pid and verify_process(coord_pid, "coordinator", expected_project=project, expected_lstart=coord_lstart):
+        coord_alive = True
+    elif rpid and rpid != coord_pid and verify_process(rpid, "coordinator", expected_project=project):
+        coord_pid = rpid
+        coord_alive = True
+
+    svc_pid = meta.get("service_pid") if meta else None
+    svc_lstart = meta.get("service_lstart") if meta else None
+    svc_alive = bool(svc_pid and verify_process(svc_pid, "service", expected_project=project, expected_lstart=svc_lstart))
+
+    state_lines = read_text(os.path.join(proj_dir, "state")).splitlines()
+    state_first = state_lines[0].strip() if state_lines else ""
+    stop_flag = os.path.exists(os.path.join(proj_dir, "stop"))
+
+    backoff_s = read_text(os.path.join(proj_dir, "backoff")).strip()
+    backoff_ts = int(backoff_s) if backoff_s.isdigit() else None
+    backoff_active = bool(backoff_ts and backoff_ts > now)
+
+    qi = count_queue_and_inbox(proj_dir)
+    lanes = active_lane_summary(proj_dir, cfg_lanes)
+
+    # 状態の決定（CLI は実プロセスを照合）
+    prev_login_interrupted = False
+    status = "STOPPED"
+    stop_reason = None
+    stop_code = None
+    stop_requested = stop_flag
+
+    if meta:
+        meta_status = meta.get("status", "STOPPED")
+        meta_session = meta.get("login_session")
+        stop_requested = bool(stop_flag or meta.get("stop_requested"))
+        updated_ep = meta.get("updated_epoch")
+        age = (now - int(updated_ep)) if updated_ep is not None else None
+
+        if meta_status in TERMINAL_STATUSES:
+            status = meta_status
+            stop_reason = meta.get("stop_reason")
+            stop_code = meta.get("stop_code")
+        elif meta_session and cur_session and meta_session != cur_session and not (coord_alive or svc_alive or lock_held):
+            status = "STOPPED"
+            stop_code = "previous_login"
+            stop_reason = "前回中断（別ログイン）・手動起動待ち"
+            prev_login_interrupted = True
+        elif coord_alive or svc_alive:
+            if meta_status == "RECOVERING" and not coord_alive:
+                status = "RECOVERING"
+            elif meta_status == "WAITING" or backoff_active:
+                status = "WAITING"
+            else:
+                status = "RUNNING"
+        else:
+            # run.json はアクティブ扱いだが、実プロセスがいない
+            status = "UNKNOWN"
+            stop_reason = "プロセスが確認できない（異常終了または更新途絶）"
+            if age is not None and age > stale_sec:
+                stop_reason = f"最終更新から {age} 秒経過し、プロセスも確認できない"
+    else:
+        if coord_alive:
+            status = "WAITING" if backoff_active else "RUNNING"
+        elif state_first.startswith("DONE"):
+            status = "DONE"
+            stop_reason = "完了"
+        elif state_first.startswith("RUNNING"):
+            status = "UNKNOWN"
+            stop_reason = "state が RUNNING だが取りまとめプロセスが確認できない"
+        elif state_first.startswith("STOP"):
+            status = "STOPPED"
+            stop_reason = state_first[5:].strip() or state_first
+        else:
+            status = "STOPPED"
+            stop_reason = "未起動" if not state_first else "停止済み"
+
+    # 受信箱の状態区別（全レーン待ち・取込処理中・Q番号発行済み・待機/停止中）
+    inbox_processing_lane = None
+    busy_lanes = []
+    for l in lanes:
+        if l["item"] and l["phase"] != "reaped":
+            if l["item"] == "inbox":
+                inbox_processing_lane = l["n"]
+            else:
+                busy_lanes.append(l["n"])
+
+    inbox_count = qi["inbox_count"]
+    inbox_last = qi["inbox_last"]
+    inbox_issued = []
+    if isinstance(inbox_last, dict):
+        inbox_issued = [x for x in (inbox_last.get("issued_ids") or []) if x]
+
+    if inbox_processing_lane is not None:
+        inbox_state = "processing"
+        inbox_desc = f"取込処理中（レーン{inbox_processing_lane}・未処理 {inbox_count} 件）"
+    elif inbox_count > 0:
+        if status in ("RUNNING", "WAITING", "RECOVERING") and busy_lanes:
+            inbox_state = "waiting_all_lanes"
+            inbox_desc = f"受付待ち {inbox_count} 件（全レーン空き待ち）"
+        elif status in ("RUNNING", "WAITING", "RECOVERING"):
+            inbox_state = "waiting_dispatch"
+            inbox_desc = f"受付待ち {inbox_count} 件（まもなく取込）"
+        else:
+            inbox_state = "waiting_stopped"
+            inbox_desc = f"未処理 {inbox_count} 件（停止中・次回起動で取込）"
+    elif inbox_issued:
+        inbox_state = "queued"
+        inbox_desc = f"未処理 0 件（直近 Q 番号発行済み：{', '.join(inbox_issued)}）"
+    else:
+        inbox_state = "idle"
+        inbox_desc = "未処理 0 件"
+
+    # 待機中の次回試行時刻
+    wait_until_at = None
+    wait_reason = None
+    if status == "WAITING":
+        if backoff_active:
+            wait_until_at = fmt_ts(backoff_ts)
+            wait_reason = (meta.get("wait_reason") if meta else None) or "一時失敗・使用量上限の待機"
+        elif meta and meta.get("wait_until_at"):
+            wait_until_at = meta.get("wait_until_at")
+            wait_reason = meta.get("wait_reason")
+
+    next_recovery_at = meta.get("next_recovery_at") if (meta and status == "RECOVERING") else None
+    recovery_attempts = int(meta.get("recovery_attempts", 0)) if meta else 0
+
+    label = (meta.get("launchd_label") if meta else None) or make_label(norm_home, project)
+
+    return {
+        "project": project,
+        "home_dir": norm_home,
+        "status": status,
+        "status_label": STATUS_LABELS.get(status, status),
+        "stopping_in_progress": bool(stop_requested and status in ("RUNNING", "WAITING", "RECOVERING")),
+        "stop_requested": stop_requested,
+        "run_id": meta.get("run_id") if meta else None,
+        "mode": meta.get("mode") if meta else ("direct" if coord_alive else None),
+        "started_at": meta.get("started_at") if meta else None,
+        "updated_at": meta.get("updated_at") if meta else None,
+        "finished_at": meta.get("finished_at") if meta else None,
+        "max_count": meta.get("max_count") if meta else None,
+        "dispatched": meta.get("dispatched", 0) if meta else 0,
+        "until_hm": meta.get("until_hm") if meta else None,
+        "until_ts": meta.get("until_ts") if meta else None,
+        "coordinator_alive": coord_alive,
+        "coordinator_pid": coord_pid if coord_alive else None,
+        "service_alive": svc_alive,
+        "service_pid": svc_pid if svc_alive else None,
+        "lock_held": lock_held,
+        "recovery_attempts": recovery_attempts,
+        "next_recovery_at": next_recovery_at,
+        "wait_reason": wait_reason,
+        "wait_until_at": wait_until_at,
+        "stop_code": stop_code,
+        "stop_reason": stop_reason,
+        "stop_conditions": meta.get("stop_conditions", []) if meta else [],
+        "prev_login_interrupted": prev_login_interrupted,
+        "state": state_first,
+        "lanes": lanes,
+        "stopped_count": len(qi["stopped"]),
+        "todo_count": len(qi["todo"]),
+        "next_item": qi["todo"][0][:120] if qi["todo"] else None,
+        "inbox_count": inbox_count,
+        "inbox_state": inbox_state,
+        "inbox_desc": inbox_desc,
+        "inbox_issued_ids": inbox_issued,
+        "launchd_label": label,
+        "service_log": os.path.join(proj_dir, "service", "service.log"),
+        "coordinator_log": os.path.join(proj_dir, "service", "coordinator.log"),
+        "backoff_ts": backoff_ts if backoff_active else None,
+        "config_error": cfg_err,
+    }
+
+
+def check_residual_lane_workers(proj_dir, project):
+    """この案件の稼働中レーンワーカー PID リストを返す（無関係な PID は絶対に返さない）。"""
+    live = []
+    lanes_dir = pathlib.Path(proj_dir) / "lanes"
+    if not lanes_dir.is_dir():
+        return live
+    for ld in sorted(lanes_dir.iterdir()):
+        if not ld.is_dir() or not ld.name.isdigit():
+            continue
+        pid_s = read_text(ld / "pid").strip()
+        if pid_s.isdigit():
+            pid = int(pid_s)
+            if verify_process(pid, "lane", expected_project=project):
+                live.append((int(ld.name), pid))
+    return live
+
+
+def recovery_preflight_check(proj_dir, project, cfg):
+    """異常終了後の自動復旧を行って安全か照合する。
+    (safe, reason, code) を返す。"""
+    if not cfg:
+        return False, "案件設定を読み込めない", "recovery_unsafe"
+    repo = cfg["repo"]
+    lanes_cfg = cfg["lanes"]
+    lane_root = cfg["lane_root"]
+
+    if not os.path.isfile(os.path.join(proj_dir, "queue.md")):
+        return False, "queue.md が見つからない", "recovery_unsafe"
+
+    res = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--git-dir"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0:
+        return False, f"REPO の git 状態を確認できない：{repo}", "recovery_unsafe"
+
+    lanes_dir = pathlib.Path(proj_dir) / "lanes"
+    if lanes_dir.is_dir():
+        for ld in sorted(lanes_dir.iterdir()):
+            if not ld.is_dir() or not ld.name.isdigit():
+                continue
+            n = int(ld.name)
+            item = read_text(ld / "item").strip()
+            phase = read_text(ld / "phase").strip()
+            if (ld / "HOLD").exists() or phase == "held":
+                return False, f"レーン{n}に HOLD がある（{ld / 'HOLD'} を確認）", "hold"
+            if n > lanes_cfg and item and phase != "reaped":
+                return False, f"LANES={lanes_cfg} の範囲外のレーン{n}に残り項目がある（{item}）", "recovery_unsafe"
+            if item and phase not in VALID_LANE_PHASES:
+                return False, f"レーン{n}の処理段階（phase={phase!r}）が不正で安全確認できない", "recovery_unsafe"
+            if item and phase != "reaped":
+                wt = pathlib.Path(lane_root) / str(n)
+                if wt.exists():
+                    wr = subprocess.run(
+                        ["git", "-C", str(wt), "rev-parse", "--is-inside-work-tree"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    if wr.returncode != 0 or wr.stdout.strip() != "true":
+                        return False, f"レーン{n}の作業ツリー（{wt}）の git 状態が破損しているため復旧を停止", "recovery_unsafe"
+                    gd_res = subprocess.run(
+                        ["git", "-C", str(wt), "rev-parse", "--git-dir"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    if gd_res.returncode == 0:
+                        gd = gd_res.stdout.strip()
+                        if not os.path.isabs(gd):
+                            gd = os.path.join(str(wt), gd)
+                        if os.path.exists(os.path.join(gd, "MERGE_HEAD")) or os.path.exists(os.path.join(gd, "CHERRY_PICK_HEAD")):
+                            return False, f"レーン{n}の作業ツリーに未完了のマージ／cherry-pick が残っているため復旧を停止", "recovery_unsafe"
+
+    return True, None, None
+
+
+def cmd_start(args):
+    try:
+        norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    except ValueError as ex:
+        print(f"エラー：{ex}", file=sys.stderr)
+        return 2
+
+    max_count = None
+    if args.count is not None:
+        try:
+            max_count = parse_positive_int(args.count, "--count")
+        except ValueError as ex:
+            print(f"エラー：{ex}", file=sys.stderr)
+            return 2
+
+    until_hm, until_ts = None, None
+    if args.until is not None:
+        try:
+            until_hm, until_ts = parse_until_hm(args.until)
+        except ValueError as ex:
+            print(f"エラー：{ex}", file=sys.stderr)
+            return 2
+
+    cfg, cfg_err = load_project_config(proj_dir)
+    if cfg_err:
+        print(f"エラー：{cfg_err}", file=sys.stderr)
+        return 1
+
+    claude_bin = os.environ.get("CLAUDE_BIN", "claude")
+    codex_bin = os.environ.get("CODEX_BIN", "codex")
+    safe_path = build_safe_path([sys.executable, claude_bin, codex_bin, "zsh", "jq", "git"])
+    missing = check_required_binaries(cfg, safe_path)
+    if missing:
+        print("エラー：起動に必要な実行ファイルが見つかりません：", file=sys.stderr)
+        for m in missing:
+            print(f"  - {m}", file=sys.stderr)
+        print(f"確認した PATH：{safe_path}", file=sys.stderr)
+        return 1
+
+    backend = launch_backend()
+    if backend == "launchd":
+        ok_dom, dom_err = check_launchd_domain_available()
+        if not ok_dom:
+            print(f"エラー：{dom_err}", file=sys.stderr)
+            return 1
+    elif backend != "detached":
+        print(f"エラー：不明な起動方式です：{backend}", file=sys.stderr)
+        return 2
+
+    # 同時 start の直列化
+    start_lock_fd = acquire_lock_file(os.path.join(proj_dir, "start.lock"), blocking=True, timeout=30.0)
+    if start_lock_fd is None:
+        print("エラー：他の起動処理が進行中でタイムアウトしました。status で確認してください。", file=sys.stderr)
+        return 1
+
+    try:
+        # 稼働中チェック（run.lock または実プロセス）
+        # 直前の実行が終了処理（finally の後片付け）中の数ミリ秒だけ run.lock を持っている場合は少し待つ
+        if try_check_run_lock(proj_dir):
+            cur_r = read_json(os.path.join(proj_dir, "run.json"), None)
+            if cur_r and cur_r.get("status") in TERMINAL_STATUSES:
+                wait_dl = time.monotonic() + 5.0
+                while time.monotonic() < wait_dl and try_check_run_lock(proj_dir):
+                    time.sleep(0.05)
+        if try_check_run_lock(proj_dir):
+            rep = compute_status_report(norm_home, args.project)
+            print(f"既に実行中です（実行条件の変更や追加起動は行いません）：{args.project}")
+            print(f"  状態：{rep['status']}（{rep['status_label']}）")
+            if rep["run_id"]:
+                print(f"  実行ID：{rep['run_id']}")
+            print(f"  条件：{format_condition(rep['max_count'], rep['dispatched'], rep['until_hm'])}")
+            print(f"  ログ：{rep['coordinator_log']}")
+            return 0
+
+        residual_lanes = check_residual_lane_workers(proj_dir, args.project)
+        if residual_lanes:
+            desc = ", ".join(f"レーン{n}(pid {p})" for n, p in residual_lanes)
+            print(f"エラー：前の実行のレーンがまだ動いています（{desc}）。終了を待つか status で確認してください。", file=sys.stderr)
+            return 1
+
+        label = make_label(norm_home, args.project)
+        if backend == "launchd":
+            loaded, running_job, job_pid = launchd_service_state(label)
+            if loaded and running_job:
+                rep = compute_status_report(norm_home, args.project)
+                print(f"既に launchd ジョブが稼働中です（強制置換しません）：{label} (pid {job_pid})")
+                print(f"  状態：{rep['status']}（{rep['status_label']}）")
+                print(f"  ログ：{rep['service_log']}")
+                return 0
+            if loaded:
+                # 停止済みの古い登録だけを安全に外す
+                launchd_bootout(label)
+
+        # 新しい実行のための準備
+        now = now_epoch()
+        run_id = f"{datetime.datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{secrets.token_hex(3)}"
+        login_session = get_login_session()
+        skip_on_stop = (args.skip_on_stop != "0")
+
+        # 停止状態で明示的に新規 start するため、前回以前の古い stop 印と期限切れ until を片付ける
+        stop_flag_path = pathlib.Path(proj_dir) / "stop"
+        if stop_flag_path.exists():
+            try:
+                stop_flag_path.unlink()
+            except OSError:
+                pass
+
+        until_file_path = pathlib.Path(proj_dir) / "until"
+        if until_file_path.is_file():
+            # 既に期限を過ぎている古い until は片付ける（新規 start を即停止させない）
+            raw_u = read_text(until_file_path).splitlines()
+            if raw_u:
+                hm_u = re.sub(r"[^0-9:]", "", raw_u[0])
+                try:
+                    base_u = int(os.path.getmtime(until_file_path))
+                    _, fts = parse_until_hm(hm_u, base_epoch=base_u)
+                    if fts <= now:
+                        until_file_path.unlink()
+                except (ValueError, OSError):
+                    pass
+
+        service_dir = pathlib.Path(proj_dir) / "service"
+        service_dir.mkdir(parents=True, exist_ok=True)
+        req_obj = {
+            "run_id": run_id,
+            "project": args.project,
+            "home_dir": norm_home,
+            "login_session": login_session,
+            "requested_epoch": now,
+            "requested_at": fmt_ts(now),
+            "max_count": max_count,
+            "until_hm": until_hm,
+            "until_ts": until_ts,
+            "until_source": "arg" if until_hm else None,
+            "skip_on_stop": skip_on_stop,
+            "launchd_label": label,
+            "backend": backend,
+        }
+        atomic_write_text(service_dir / "run-request.json", json.dumps(req_obj, ensure_ascii=False, indent=2) + "\n")
+
+        svc_env = build_service_env(norm_home, safe_path)
+        launched_proc = None
+
+        if backend == "launchd":
+            plist_path = write_launchd_plist(proj_dir, norm_home, args.project, label, svc_env)
+            lc = launchctl_bin()
+            dom = launchd_domain()
+            bs = subprocess.run(
+                [lc, "bootstrap", dom, plist_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if bs.returncode != 0:
+                detail = (bs.stderr or bs.stdout).strip()
+                print(f"エラー：launchd へのジョブ登録（bootstrap）に失敗しました：{detail}", file=sys.stderr)
+                return 1
+
+            ks = subprocess.run(
+                [lc, "kickstart", f"{dom}/{label}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if ks.returncode != 0:
+                detail = (ks.stderr or ks.stdout).strip()
+                launchd_bootout(label)
+                print(f"エラー：launchd ジョブの起動（kickstart）に失敗しました：{detail}", file=sys.stderr)
+                return 1
+        else:
+            # detached backend（サンドボックス内テスト向け。親端末・シェルから完全分離）
+            svc_log_path = service_dir / "service.log"
+            py_exe = os.path.realpath(sys.executable)
+            with open(svc_log_path, "a", encoding="utf-8") as logf:
+                launched_proc = subprocess.Popen(
+                    [
+                        py_exe,
+                        str(SCRIPT_DIR / "relay-service"),
+                        "supervise",
+                        "--home",
+                        norm_home,
+                        "--project",
+                        args.project,
+                    ],
+                    cwd=proj_dir,
+                    env=svc_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=logf,
+                    stderr=logf,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+
+        # 今回の run_id で初期化完了（または即時完了・起動停止）を確認する（既定 30 秒上限）
+        timeout_sec = float(os.environ.get("AGENT_RELAY_START_TIMEOUT", str(START_TIMEOUT_DEFAULT)))
+        deadline = time.monotonic() + timeout_sec
+        confirmed = None
+        while time.monotonic() < deadline:
+            cur = read_json(os.path.join(proj_dir, "run.json"), None)
+            if cur and cur.get("run_id") == run_id:
+                if cur.get("initialized") or cur.get("status") in TERMINAL_STATUSES:
+                    confirmed = cur
+                    break
+            if launched_proc is not None and launched_proc.poll() is not None:
+                # 既に終了した：最後の run.json を読み直す
+                cur = read_json(os.path.join(proj_dir, "run.json"), None)
+                if cur and cur.get("run_id") == run_id:
+                    confirmed = cur
+                break
+            time.sleep(0.1)
+
+        if confirmed is None:
+            print(
+                f"エラー：起動確認が期限（{int(timeout_sec)}秒）を超えました（成否不明）。二重起動は行いません。",
+                file=sys.stderr,
+            )
+            print(f"確認方法：agent-relay {args.project} status", file=sys.stderr)
+            print(f"サービスログ：{service_dir / 'service.log'}", file=sys.stderr)
+            return 1
+
+        st = confirmed.get("status", "UNKNOWN")
+        sc = confirmed.get("stop_code")
+        sr = confirmed.get("stop_reason")
+        cond_str = format_condition(confirmed.get("max_count"), confirmed.get("dispatched", 0), confirmed.get("until_hm"))
+        log_path = confirmed.get("coordinator_log") or str(service_dir / "coordinator.log")
+        svc_log = confirmed.get("service_log") or str(service_dir / "service.log")
+
+        if sc == "startup_failed":
+            print(f"エラー：起動に失敗しました（{sr or confirmed.get('last_error') or '詳細不明'}）", file=sys.stderr)
+            print(f"サービスログ：{svc_log}", file=sys.stderr)
+            print(f"実行ログ：{log_path}", file=sys.stderr)
+            return 1
+
+        if st == "DONE":
+            print(f"完了しました（{args.project}）：{sr or '完了'}")
+            print(f"  実行ID：{run_id}")
+            print(f"  条件：{cond_str}")
+            print(f"  状態：DONE（完了）")
+            print(f"  ログ：{log_path}")
+            return 0
+
+        if st == "STOPPED":
+            print(f"起動直後に停止しました（{args.project}）：{sr or sc or '停止'}", file=sys.stderr)
+            print(f"  実行ID：{run_id}", file=sys.stderr)
+            print(f"  条件：{cond_str}", file=sys.stderr)
+            print(f"  状態：STOPPED（停止）", file=sys.stderr)
+            print(f"  ログ：{log_path}", file=sys.stderr)
+            return 2 if sc in ("hold", "safety_stop", "blocked", "recovery_unsafe") else 1
+
+        print(f"バックグラウンドで起動しました：{args.project}")
+        print(f"  実行ID：{run_id}")
+        print(f"  条件：{cond_str}")
+        print(f"  状態：{st}（{STATUS_LABELS.get(st, st)}）")
+        print(f"  ログ：{log_path}")
+        print(f"  サービスログ：{svc_log}")
+        print(f"  確認：agent-relay {args.project} status ／ ログ追跡：agent-relay {args.project} watch ／ 停止：agent-relay {args.project} stop")
+        return 0
+    finally:
+        release_lock_fd(start_lock_fd)
+
+
+def cmd_stop(args):
+    try:
+        norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    except ValueError as ex:
+        print(f"エラー：{ex}", file=sys.stderr)
+        return 2
+    if not os.path.isfile(os.path.join(proj_dir, "config")):
+        print(f"案件 {args.project} の設定がない（{proj_dir}/config）", file=sys.stderr)
+        return 1
+
+    stop_flag = pathlib.Path(proj_dir) / "stop"
+    stop_flag.parent.mkdir(parents=True, exist_ok=True)
+    # まず即時 stop 印を置いて進行中の配布処理（select-item / allocate_for_lane）に停止を伝える
+    stop_flag.touch()
+    # その上で配布ロック（lock）を取得して進行中の配布との競合を確実に直列化する
+    lock_timeout = float(os.environ.get("AGENT_RELAY_STOP_LOCK_TIMEOUT", "30.0"))
+    stop_lock_fd = acquire_lock_file(os.path.join(proj_dir, "lock"), blocking=True, timeout=lock_timeout)
+    if stop_lock_fd is None:
+        meta = read_json(os.path.join(proj_dir, "run.json"), None)
+        if meta and meta.get("status") in ACTIVE_STATUSES and meta.get("run_id"):
+            now = now_epoch()
+            update_run_meta(
+                proj_dir,
+                meta["run_id"],
+                {"stop_requested": True, "stop_requested_at": fmt_ts(now)},
+                allow_create=False,
+            )
+            trigger_refresh_now(norm_home, args.project)
+        print(
+            f"エラー：停止印は記録しましたが（{stop_flag}）、配布ロックの取得が {lock_timeout:g} 秒でタイムアウトしました。"
+            f"配布処理との競合が解消したか `agent-relay {args.project} status` で確認してください。",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        stop_flag.touch()
+    finally:
+        release_lock_fd(stop_lock_fd)
+
+    rep = compute_status_report(norm_home, args.project)
+    meta = read_json(os.path.join(proj_dir, "run.json"), None)
+    if meta and meta.get("status") in ACTIVE_STATUSES and meta.get("run_id"):
+        now = now_epoch()
+        update_run_meta(
+            proj_dir,
+            meta["run_id"],
+            {"stop_requested": True, "stop_requested_at": fmt_ts(now)},
+            allow_create=False,
+        )
+        trigger_refresh_now(norm_home, args.project)
+
+    if rep["status"] in ("RUNNING", "WAITING", "RECOVERING"):
+        if rep["status"] == "RECOVERING":
+            print(f"停止要求を記録しました（復旧待ちを中止して停止します）：{stop_flag}")
+        elif rep["status"] == "WAITING":
+            print(f"停止要求を記録しました（待機を中止して停止します）：{stop_flag}")
+        else:
+            print(f"停止要求を記録しました（新規配布と自動復旧を止め、実行中の区切りが終わり次第停止します）：{stop_flag}")
+    else:
+        print(f"今の区切りが終わったら止める（{stop_flag}）")
+    return 0
+
+
+def cmd_unregister(args):
+    try:
+        norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    except ValueError as ex:
+        print(f"エラー：{ex}", file=sys.stderr)
+        return 2
+    if not os.path.isdir(proj_dir):
+        print(f"案件フォルダが見つかりません：{proj_dir}", file=sys.stderr)
+        return 1
+
+    if try_check_run_lock(proj_dir):
+        print(f"エラー：案件 {args.project} は実行中です。先に `agent-relay {args.project} stop` で停止してください。", file=sys.stderr)
+        return 1
+
+    meta = read_json(os.path.join(proj_dir, "run.json"), None)
+    label = (meta.get("launchd_label") if meta else None) or make_label(norm_home, args.project)
+
+    if launch_backend() == "launchd":
+        loaded, running_job, _ = launchd_service_state(label)
+        if loaded and running_job:
+            print(f"エラー：launchd ジョブ {label} が稼働中です。先に停止してください。", file=sys.stderr)
+            return 1
+        if loaded:
+            rc, msg = launchd_bootout(label)
+            if rc != 0:
+                print(f"注意：bootout 結果（rc={rc}）：{msg}", file=sys.stderr)
+
+    plist_path = pathlib.Path(proj_dir) / "service" / "launchd.plist"
+    if plist_path.exists():
+        try:
+            plist_path.unlink()
+        except OSError:
+            pass
+    print(f"登録を解除しました：{label}")
+    return 0
+
+
+def cmd_status(args):
+    try:
+        norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    except ValueError as ex:
+        print(f"エラー：{ex}", file=sys.stderr)
+        return 2
+    if not os.path.isfile(os.path.join(proj_dir, "config")):
+        print(f"案件 {args.project} の設定がない（{proj_dir}/config）", file=sys.stderr)
+        return 1
+
+    rep = compute_status_report(norm_home, args.project)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+
+    st_line = f"{rep['status']}（{rep['status_label']}）"
+    if rep["stopping_in_progress"]:
+        st_line += "・停止要求済み・現在の区切りを処理中"
+    print(f"状態：{st_line}")
+
+    if rep["coordinator_alive"]:
+        print(f"取りまとめ：動いている（pid {rep['coordinator_pid']}）")
+    elif rep["status"] == "UNKNOWN":
+        print("取りまとめ：確認不能")
+    else:
+        print("取りまとめ：止まっている")
+
+    if rep["service_alive"]:
+        print(f"監視サービス：動いている（pid {rep['service_pid']}）")
+
+    if rep["run_id"]:
+        print(f"実行ID：{rep['run_id']}")
+        print(f"実行条件：{format_condition(rep['max_count'], rep['dispatched'], rep['until_hm'])}")
+        ts_parts = []
+        if rep["started_at"]:
+            ts_parts.append(f"開始 {rep['started_at']}")
+        if rep["updated_at"]:
+            ts_parts.append(f"最終更新 {rep['updated_at']}")
+        if rep["finished_at"]:
+            ts_parts.append(f"終了 {rep['finished_at']}")
+        if ts_parts:
+            print("時刻：" + " ／ ".join(ts_parts))
+
+    if rep["recovery_attempts"] > 0 or rep["status"] == "RECOVERING":
+        rec_line = f"復旧回数：{rep['recovery_attempts']}回"
+        if rep["next_recovery_at"]:
+            rec_line += f"（次回試行 {rep['next_recovery_at']}）"
+        print(rec_line)
+
+    if rep["wait_until_at"]:
+        print(f"待機：{rep['wait_reason'] or '待機中'}（次回試行 {rep['wait_until_at']}）")
+
+    if rep["stop_reason"] and rep["status"] in ("STOPPED", "DONE", "UNKNOWN"):
+        extra = f"・保留 {rep['stopped_count']} 件" if rep["stopped_count"] > 0 else ""
+        print(f"停止理由：{rep['stop_reason']}{extra}")
+
+    print(f"state：{rep['state']}")
+
+    # 各レーンの表示（既存テストの出力形式と完全互換）
+    for l in rep["lanes"]:
+        n = l["n"]
+        ld = l["dir"]
+        item = l["item"]
+        ph = l["phase"]
+        if l["hold"]:
+            print(f"レーン{n}：HOLD {item}（{ld}/HOLD を読む）")
+            continue
+        if not item:
+            print(f"レーン{n}：空き")
+            continue
+        if ph == "reaped":
+            print(f"レーン{n}：空き（{item} 後始末済み・次の起動で片付く）")
+            continue
+        tag = ""
+        if l["waiting_merge"]:
+            tag = "取り込み待ち"
+        elif ph == "reviewing":
+            tag = "レビュー中（Codex）"
+        elif ph == "review_fixing":
+            tag = "レビュー修正中"
+        elif ph == "review_stopped":
+            tag = "レビュー停止・退避中"
+        elif ph == "fixing":
+            tag = "起こし直し"
+        elif ph == "merged":
+            tag = "取り込み済み・後始末"
+
+        lane_live = bool(
+            rep["coordinator_alive"]
+            and l["pid"]
+            and verify_process(l["pid"], "lane", expected_project=args.project)
+        )
+        # レーン最新ログ
+        cands = glob.glob(os.path.join(proj_dir, "log", f"*-L{n}.jsonl")) + glob.glob(
+            os.path.join(proj_dir, "log", f"*-L{n}-fix*.jsonl")
+        )
+        lg = max(cands, key=os.path.getmtime) if cands else None
+        age = ""
+        if lane_live:
+            if lg:
+                age_m = max(0, (now_epoch() - int(os.path.getmtime(lg))) // 60)
+                age = f"・最後の動き {age_m}分前"
+        else:
+            tag = f"停止中・{tag}" if tag else "停止中"
+            if lg:
+                last_s = datetime.datetime.fromtimestamp(os.path.getmtime(lg)).strftime("%m/%d %H:%M")
+                age = f"・最終更新 {last_s}"
+        md = f"・{l['model']}" if l["model"] else ""
+        st0 = f"・開始 {l['start']}" if l["start"] else ""
+        tag_s = f"（{tag}）" if tag else ""
+        print(f"レーン{n}：{item}{tag_s}{md}{st0}{age}")
+
+    print(f"保留件数：{rep['stopped_count']} 件")
+    print(f"受信箱：{rep['inbox_desc']}")
+
+    ho = read_text(os.path.join(proj_dir, "handover")).strip()
+    if ho:
+        print("申し送り：" + " ".join(ho.splitlines()))
+
+    if rep["backoff_ts"]:
+        rem = (rep["backoff_ts"] - now_epoch() + 59) // 60
+        if rem > 0:
+            print(f"backoff：あと {rem} 分")
+
+    if rep["next_item"]:
+        print(f"次：- {rep['next_item']}")
+
+    return 0
+
+
+def cmd_is_running(args):
+    try:
+        norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    except ValueError:
+        return 1
+    if try_check_run_lock(proj_dir):
+        return 0
+    rep = compute_status_report(norm_home, args.project)
+    return 0 if (rep["coordinator_alive"] or rep["service_alive"]) else 1
+
+
+def cmd_supervise(args):
+    norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    service_dir = pathlib.Path(proj_dir) / "service"
+    service_dir.mkdir(parents=True, exist_ok=True)
+
+    # 起動・実行の排他ロックを全実行期間（復旧待ち含む）保持する（O_CLOEXEC なので子に漏れない）
+    run_lock_fd = acquire_lock_file(os.path.join(proj_dir, "run.lock"), blocking=False)
+    if run_lock_fd is None:
+        print(f"[{fmt_ts(now_epoch())}] run.lock が既に保持されているため重複起動しない", flush=True)
+        return 0
+
+    caf_proc = None
+    coord_proc = None
+    sig_stop = {"flag": False}
+
+    def handle_term(signum, _frame):
+        sig_stop["flag"] = True
+        try:
+            (pathlib.Path(proj_dir) / "stop").touch()
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    try:
+        req = read_json(service_dir / "run-request.json", None)
+        if not req or not req.get("run_id"):
+            print(f"[{fmt_ts(now_epoch())}] run-request.json がないため起動しない", flush=True)
+            return 1
+
+        run_id = req["run_id"]
+        req_session = req.get("login_session")
+        cur_session = get_login_session()
+        if req_session and cur_session and req_session != cur_session:
+            print(
+                f"[{fmt_ts(now_epoch())}] 別ログイン（{req_session} != {cur_session}）の依頼のため自動起動しない",
+                flush=True,
+            )
+            return 0
+
+        existing_meta = read_json(os.path.join(proj_dir, "run.json"), None)
+        if existing_meta and existing_meta.get("run_id") == run_id and existing_meta.get("status") in TERMINAL_STATUSES:
+            print(f"[{fmt_ts(now_epoch())}] run_id={run_id} は既に終了済み（{existing_meta.get('status')}）", flush=True)
+            return 0
+
+        # 監視側異常終了時のループ防止：同じ run_id で復旧上限到達済みなら終了
+        rec_file = service_dir / "recovery.json"
+        rec_state = read_json(rec_file, {}) or {}
+        recovery_window = int(os.environ.get("AGENT_RELAY_RECOVERY_WINDOW", str(RECOVERY_WINDOW_DEFAULT)))
+        recovery_max = int(os.environ.get("AGENT_RELAY_RECOVERY_MAX", str(RECOVERY_MAX_DEFAULT)))
+        delays_raw = os.environ.get("AGENT_RELAY_RECOVERY_DELAYS", "")
+        if delays_raw.strip():
+            delays = [int(x.strip()) for x in delays_raw.split(",") if x.strip().isdigit()]
+            if not delays:
+                delays = list(RECOVERY_DELAYS_DEFAULT)
+        else:
+            delays = list(RECOVERY_DELAYS_DEFAULT)
+        tick_sec = float(os.environ.get("RELAY_SERVICE_TICK", "1.0"))
+
+        recovery_timestamps = []
+        if rec_state.get("run_id") == run_id and rec_state.get("login_session") == cur_session:
+            recovery_timestamps = [int(t) for t in (rec_state.get("timestamps") or [])]
+
+        # アイドルスリープ抑止（画面ロックは妨げない。-w で service 終了時に必ず解除）
+        if os.environ.get("AGENT_RELAY_DISABLE_CAFFEINATE") != "1" and os.path.exists("/usr/bin/caffeinate"):
+            try:
+                caf_proc = subprocess.Popen(
+                    ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError:
+                caf_proc = None
+
+        svc_info = get_proc_info(os.getpid())
+        svc_lstart = svc_info[0] if svc_info else None
+        now = now_epoch()
+        coord_log_path = str(service_dir / "coordinator.log")
+        svc_log_path = str(service_dir / "service.log")
+
+        init_meta = {
+            "run_id": run_id,
+            "project": args.project,
+            "home_dir": norm_home,
+            "mode": "service",
+            "login_session": cur_session,
+            "status": "RUNNING",
+            "started_epoch": now,
+            "started_at": fmt_ts(now),
+            "updated_epoch": now,
+            "updated_at": fmt_ts(now),
+            "finished_epoch": None,
+            "finished_at": None,
+            "initialized": False,
+            "initialized_epoch": None,
+            "max_count": req.get("max_count"),
+            "dispatched": 0,
+            "consecutive_fails": 0,
+            "consecutive_stops": 0,
+            "until_hm": req.get("until_hm"),
+            "until_ts": req.get("until_ts"),
+            "until_source": req.get("until_source"),
+            "skip_on_stop": bool(req.get("skip_on_stop", True)),
+            "service_pid": os.getpid(),
+            "service_lstart": svc_lstart,
+            "coordinator_pid": None,
+            "coordinator_lstart": None,
+            "caffeinate_pid": caf_proc.pid if caf_proc else None,
+            "launchd_label": req.get("launchd_label") or make_label(norm_home, args.project),
+            "service_log": svc_log_path,
+            "coordinator_log": coord_log_path,
+            "stop_requested": os.path.exists(os.path.join(proj_dir, "stop")),
+            "stop_requested_at": None,
+            "stop_code": None,
+            "stop_reason": None,
+            "stop_conditions": [],
+            "wait_reason": None,
+            "wait_until_epoch": None,
+            "wait_until_at": None,
+            "recovery_attempts": len(recovery_timestamps),
+            "recovery_timestamps": recovery_timestamps,
+            "next_recovery_epoch": None,
+            "next_recovery_at": None,
+            "last_exit_code": None,
+            "last_error": None,
+        }
+        update_run_meta(proj_dir, run_id, init_meta, allow_create=True)
+        trigger_refresh_now(norm_home, args.project)
+
+        attempt = 0
+        while True:
+            cur_meta = read_json(os.path.join(proj_dir, "run.json"), init_meta) or init_meta
+            cur_dispatched = int(cur_meta.get("dispatched", 0))
+            cur_fails = int(cur_meta.get("consecutive_fails", 0))
+            cur_stops = int(cur_meta.get("consecutive_stops", 0))
+
+            if attempt > 0:
+                # 復旧前チェック：ログインセッション・手動停止・安全確認・残存レーン保護
+                if get_login_session() != cur_session:
+                    st, sc, sr, conds = resolve_stop_conditions(["previous_login"])
+                    fin_now = now_epoch()
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    break
+
+                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or cur_meta.get("stop_requested"):
+                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
+                    fin_now = now_epoch()
+                    try:
+                        os.unlink(os.path.join(proj_dir, "stop"))
+                    except OSError:
+                        pass
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    write_summary_state(proj_dir, "CONTINUE")
+                    break
+
+                # 残存レーンワーカーがまだ動いていれば、終了するまで安全に待つ（無関係PIDは対象外）
+                while True:
+                    live_lanes = check_residual_lane_workers(proj_dir, args.project)
+                    if not live_lanes:
+                        break
+                    update_run_meta(proj_dir, run_id, {
+                        "status": "RECOVERING",
+                        "wait_reason": "残存レーンの完了を待機中",
+                        "updated_epoch": now_epoch(),
+                    })
+                    trigger_refresh_now(norm_home, args.project)
+                    if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")):
+                        # 停止指示が来ても、実行中のレーンの後始末を待ってから止める
+                        update_run_meta(proj_dir, run_id, {"stop_requested": True})
+                    time.sleep(min(tick_sec, 0.5))
+
+                # 残存レーン完了後に停止要求があったか再確認
+                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or (read_json(os.path.join(proj_dir, "run.json"), {}) or {}).get("stop_requested"):
+                    # 残存レーンが phase=merged / finished なら安全に後始末するため stop 印を残さず手動停止扱いで終わるか？
+                    # 既に merged/finished なら次の手動 start で綺麗に reap される。新規配布・復旧は行わない。
+                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
+                    fin_now = now_epoch()
+                    try:
+                        os.unlink(os.path.join(proj_dir, "stop"))
+                    except OSError:
+                        pass
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    write_summary_state(proj_dir, "CONTINUE")
+                    break
+
+                cfg_now, cfg_err = load_project_config(proj_dir)
+                if cfg_err:
+                    safe, unsafe_reason, unsafe_code = False, cfg_err, "recovery_unsafe"
+                else:
+                    safe, unsafe_reason, unsafe_code = recovery_preflight_check(proj_dir, args.project, cfg_now)
+                if not safe:
+                    st, sc, sr, conds = resolve_stop_conditions([unsafe_code], detail=unsafe_reason)
+                    fin_now = now_epoch()
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    write_summary_state(proj_dir, f"STOP: {sr}")
+                    notify_macos(args.project, f"自動復旧を停止：{sr}")
+                    break
+
+            # 取りまとめ本体（bin/agent-relay）を管理モードで起動
+            coord_env = dict(os.environ)
+            coord_env["AGENT_RELAY_HOME"] = norm_home
+            coord_env["AGENT_RELAY_MANAGED"] = "1"
+            coord_env["AGENT_RELAY_RUN_ID"] = run_id
+            coord_env["AGENT_RELAY_SERVICE_PID"] = str(os.getpid())
+            coord_env["AGENT_RELAY_MAX_COUNT"] = "" if req.get("max_count") is None else str(req["max_count"])
+            coord_env["AGENT_RELAY_INITIAL_DISPATCHED"] = str(cur_dispatched)
+            coord_env["AGENT_RELAY_INITIAL_FAILS"] = str(cur_fails)
+            coord_env["AGENT_RELAY_INITIAL_STOPS"] = str(cur_stops)
+            coord_env["AGENT_RELAY_UNTIL_TS"] = "" if req.get("until_ts") is None else str(req["until_ts"])
+            coord_env["AGENT_RELAY_UNTIL_HM"] = "" if req.get("until_hm") is None else str(req["until_hm"])
+            coord_env["AGENT_RELAY_LOGIN_SESSION"] = cur_session
+            coord_env["SKIP_ON_STOP"] = "1" if req.get("skip_on_stop", True) else "0"
+            coord_env.pop("UNTIL", None)  # 親の古い UNTIL を暗黙に拾わない
+
+            with open(coord_log_path, "a", encoding="utf-8") as clog:
+                clog.write(
+                    f"\n=== [{fmt_ts(now_epoch())}] run_id={run_id} attempt={attempt} dispatched={cur_dispatched} ===\n"
+                )
+                clog.flush()
+                coord_proc = subprocess.Popen(
+                    [str(AGENT_RELAY_BIN), args.project, "_managed_run"],
+                    cwd=proj_dir,
+                    env=coord_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=clog,
+                    stderr=clog,
+                    close_fds=True,
+                )
+
+            c_info = get_proc_info(coord_proc.pid)
+            update_run_meta(proj_dir, run_id, {
+                "status": "RUNNING",
+                "coordinator_pid": coord_proc.pid,
+                "coordinator_lstart": c_info[0] if c_info else None,
+                "wait_reason": None,
+                "next_recovery_epoch": None,
+                "next_recovery_at": None,
+            })
+
+            rc = coord_proc.wait()
+            coord_proc = None
+
+            post_meta = read_json(os.path.join(proj_dir, "run.json"), {}) or {}
+            post_status = post_meta.get("status")
+            post_initialized = bool(post_meta.get("initialized"))
+            stop_now = bool(sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or post_meta.get("stop_requested"))
+
+            print(
+                f"[{fmt_ts(now_epoch())}] coordinator exited rc={rc} status={post_status} init={post_initialized} stop={stop_now}",
+                flush=True,
+            )
+
+            # 1. 正常終了または明示的な停止（DONE / STOPPED / rc in 0,2,3,4 / 手動停止受理済み）
+            if post_status in TERMINAL_STATUSES or rc in (0, 2, 3, 4) or stop_now:
+                fin_now = now_epoch()
+                if post_status in TERMINAL_STATUSES:
+                    update_run_meta(proj_dir, run_id, {
+                        "coordinator_pid": None,
+                        "service_pid": None,
+                        "caffeinate_pid": None,
+                        "last_exit_code": rc,
+                        "finished_epoch": post_meta.get("finished_epoch") or fin_now,
+                        "finished_at": post_meta.get("finished_at") or fmt_ts(fin_now),
+                    })
+                else:
+                    conds_in = []
+                    detail = None
+                    if stop_now or rc == 4:
+                        conds_in.append("manual_stop")
+                        try:
+                            os.unlink(os.path.join(proj_dir, "stop"))
+                        except OSError:
+                            pass
+                        write_summary_state(proj_dir, "CONTINUE")
+                    elif rc == 3:
+                        conds_in.append("max_fails")
+                    elif rc == 2:
+                        conds_in.append("safety_stop")
+                        st1 = (read_text(os.path.join(proj_dir, "state")).splitlines() or [""])[0].strip()
+                        detail = st1[5:].strip() if st1.startswith("STOP:") else st1
+                    else:
+                        conds_in.append("done")
+                    st, sc, sr, conds = resolve_stop_conditions(
+                        conds_in,
+                        max_count=req.get("max_count"),
+                        dispatched=int(post_meta.get("dispatched", 0)),
+                        until_hm=req.get("until_hm"),
+                        detail=detail,
+                    )
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st,
+                        "stop_code": sc,
+                        "stop_reason": sr,
+                        "stop_conditions": conds,
+                        "coordinator_pid": None,
+                        "service_pid": None,
+                        "caffeinate_pid": None,
+                        "last_exit_code": rc,
+                        "finished_epoch": fin_now,
+                        "finished_at": fmt_ts(fin_now),
+                    })
+                break
+
+            # 2. 初期化前の起動失敗は自動復旧ループにしない
+            if not post_initialized and attempt == 0:
+                fin_now = now_epoch()
+                st, sc, sr, conds = resolve_stop_conditions(
+                    ["startup_failed"], detail=f"初期化前に終了（rc={rc}）"
+                )
+                update_run_meta(proj_dir, run_id, {
+                    "status": st,
+                    "stop_code": sc,
+                    "stop_reason": sr,
+                    "stop_conditions": conds,
+                    "coordinator_pid": None,
+                    "service_pid": None,
+                    "caffeinate_pid": None,
+                    "last_exit_code": rc,
+                    "last_error": sr,
+                    "finished_epoch": fin_now,
+                    "finished_at": fmt_ts(fin_now),
+                })
+                break
+
+            # 3. 同一ログイン中の予期せぬ取りまとめ消失 → 10分間に最大3回、10s/30s/60s 後に復旧
+            crash_now = now_epoch()
+            recovery_timestamps = [t for t in recovery_timestamps if crash_now - t <= recovery_window]
+            if len(recovery_timestamps) >= recovery_max:
+                detail = f"復旧上限（{recovery_window // 60}分間に{recovery_max}回復旧後も異常終了 rc={rc}）"
+                st, sc, sr, conds = resolve_stop_conditions(["recovery_limit"], detail=detail)
+                update_run_meta(proj_dir, run_id, {
+                    "status": st,
+                    "stop_code": sc,
+                    "stop_reason": sr,
+                    "stop_conditions": conds,
+                    "coordinator_pid": None,
+                    "service_pid": None,
+                    "caffeinate_pid": None,
+                    "last_exit_code": rc,
+                    "recovery_attempts": len(recovery_timestamps),
+                    "recovery_timestamps": recovery_timestamps,
+                    "next_recovery_epoch": None,
+                    "next_recovery_at": None,
+                    "finished_epoch": crash_now,
+                    "finished_at": fmt_ts(crash_now),
+                })
+                write_summary_state(proj_dir, f"STOP: {sr}")
+                notify_macos(args.project, f"取りまとめの自動復旧を打ち切った：{sr}")
+                break
+
+            delay = delays[min(len(recovery_timestamps), len(delays) - 1)]
+            recovery_timestamps.append(crash_now)
+            next_try = crash_now + delay
+            atomic_write_text(
+                rec_file,
+                json.dumps(
+                    {"run_id": run_id, "login_session": cur_session, "timestamps": recovery_timestamps},
+                    ensure_ascii=False,
+                )
+                + "\n",
+            )
+            update_run_meta(proj_dir, run_id, {
+                "status": "RECOVERING",
+                "coordinator_pid": None,
+                "coordinator_lstart": None,
+                "last_exit_code": rc,
+                "recovery_attempts": len(recovery_timestamps),
+                "recovery_timestamps": recovery_timestamps,
+                "next_recovery_epoch": next_try,
+                "next_recovery_at": fmt_ts(next_try),
+                "wait_reason": f"取りまとめ異常終了（rc={rc}）からの自動復旧待ち（{len(recovery_timestamps)}/{recovery_max}回目）",
+            })
+            trigger_refresh_now(norm_home, args.project)
+            print(
+                f"[{fmt_ts(crash_now)}] 取りまとめ異常終了（rc={rc}）。{delay}秒後に自動復旧を試行（{len(recovery_timestamps)}/{recovery_max}回目・予定 {fmt_ts(next_try)}）",
+                flush=True,
+            )
+
+            # 復旧待機中も手動停止・別ログイン・期限到達を即座に受け付ける
+            aborted = False
+            last_hb = time.monotonic()
+            while now_epoch() < next_try:
+                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")):
+                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
+                    fin_now = now_epoch()
+                    try:
+                        os.unlink(os.path.join(proj_dir, "stop"))
+                    except OSError:
+                        pass
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    write_summary_state(proj_dir, "CONTINUE")
+                    aborted = True
+                    break
+                if get_login_session() != cur_session:
+                    st, sc, sr, conds = resolve_stop_conditions(["previous_login"])
+                    fin_now = now_epoch()
+                    update_run_meta(proj_dir, run_id, {
+                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+                        "next_recovery_epoch": None, "next_recovery_at": None,
+                    })
+                    aborted = True
+                    break
+                if time.monotonic() - last_hb >= 15.0:
+                    update_run_meta(proj_dir, run_id, {"updated_epoch": now_epoch()})
+                    trigger_refresh_now(norm_home, args.project)
+                    last_hb = time.monotonic()
+                time.sleep(tick_sec)
+
+            if aborted:
+                break
+            attempt += 1
+
+        return 0
+    finally:
+        if coord_proc is not None and coord_proc.poll() is None:
+            try:
+                coord_proc.terminate()
+                coord_proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if caf_proc is not None and caf_proc.poll() is None:
+            try:
+                caf_proc.terminate()
+                caf_proc.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    caf_proc.kill()
+                except OSError:
+                    pass
+        trigger_refresh_now(norm_home, args.project)
+        release_lock_fd(run_lock_fd)
+
+
+def cmd_update_run(args):
+    norm_home, proj_dir = normalized_home_and_dir(args.home, args.project)
+    updates = {}
+    if args.json_patch:
+        updates.update(json.loads(args.json_patch))
+    # 異常終了した旧取りまとめプロセスから遅延到着したハートビートで RECOVERING/STOPPED/DONE を上書きしない
+    if not args.create and args.finalize_conditions is None and updates.get("coordinator_pid"):
+        try:
+            cpid_val = int(updates["coordinator_pid"])
+        except (ValueError, TypeError):
+            cpid_val = None
+        if cpid_val is not None:
+            if not verify_process(cpid_val, "coordinator", expected_project=args.project):
+                return 0
+            cur_existing = read_json(os.path.join(proj_dir, "run.json"), None)
+            if cur_existing and cur_existing.get("run_id") == args.run_id:
+                if cur_existing.get("status") in ("RECOVERING", "DONE", "STOPPED"):
+                    return 0
+                if cur_existing.get("coordinator_pid") not in (None, cpid_val):
+                    return 0
+    if "coordinator_pid" in updates and updates["coordinator_pid"] and "coordinator_lstart" not in updates:
+        c_info = get_proc_info(updates["coordinator_pid"])
+        if c_info and c_info[0]:
+            updates["coordinator_lstart"] = c_info[0]
+    if args.finalize_conditions is not None:
+        conds = [c for c in args.finalize_conditions.split(",") if c]
+        cur = read_json(os.path.join(proj_dir, "run.json"), {}) or {}
+        max_c = updates.get("max_count", cur.get("max_count"))
+        disp = updates.get("dispatched", cur.get("dispatched", 0))
+        uhm = updates.get("until_hm", cur.get("until_hm"))
+        st, sc, sr, ordered = resolve_stop_conditions(
+            conds, max_count=max_c, dispatched=disp, until_hm=uhm, detail=args.detail
+        )
+        fin_now = now_epoch()
+        updates.update({
+            "status": st,
+            "stop_code": sc,
+            "stop_reason": sr,
+            "stop_conditions": ordered,
+            "finished_epoch": fin_now,
+            "finished_at": fmt_ts(fin_now),
+            "coordinator_pid": None,
+            "wait_reason": None,
+            "wait_until_epoch": None,
+            "wait_until_at": None,
+        })
+    res = update_run_meta(proj_dir, args.run_id, updates, allow_create=args.create)
+    if args.print_result and res is not None:
+        print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_verify_pid(args):
+    ok = verify_process(args.pid, args.kind, expected_project=args.project or None)
+    return 0 if ok else 1
+
+
+def _dashboard_server_paths():
+    la_dir = os.environ.get("AGENT_RELAY_LAUNCH_AGENTS_DIR", "").strip()
+    if not la_dir:
+        la_dir = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+    label = os.environ.get("AGENT_RELAY_DASHBOARD_LABEL", DASHBOARD_DEFAULT_LABEL).strip() or DASHBOARD_DEFAULT_LABEL
+    plist_path = os.path.join(la_dir, f"{label}.plist")
+    return la_dir, label, plist_path
+
+
+def _check_http_ok(url, timeout=1.5):
+    import urllib.request
+    import urllib.error
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def cmd_dashboard_server(args):
+    norm_home = os.path.realpath(os.path.expanduser(args.home))
+    la_dir, label, plist_path = _dashboard_server_paths()
+    action = args.action
+
+    if action == "run":
+        port = parse_positive_int(args.port, "--port")
+        if port > 65535:
+            print(f"エラー：ポート番号は 1〜65535 を指定してください：{port}", file=sys.stderr)
+            return 2
+        py_exe = os.path.realpath(sys.executable)
+        os.execv(
+            py_exe,
+            [py_exe, str(DASHBOARD_SERVE_PY), "--host", "127.0.0.1", "--port", str(port), "--home", norm_home],
+        )
+
+    if action == "install":
+        try:
+            port = parse_positive_int(args.port, "--port")
+        except ValueError as ex:
+            print(f"エラー：{ex}", file=sys.stderr)
+            return 2
+        if not (1024 <= port <= 65535):
+            print(f"エラー：ポート番号は 1024〜65535 を指定してください：{port}", file=sys.stderr)
+            return 2
+        display_name = (args.name or DASHBOARD_DEFAULT_NAME).strip() or DASHBOARD_DEFAULT_NAME
+        url = f"http://127.0.0.1:{port}"
+        backend = launch_backend()
+        if backend == "launchd":
+            ok_dom, dom_err = check_launchd_domain_available()
+            if not ok_dom:
+                print(f"エラー：{dom_err}", file=sys.stderr)
+                return 1
+
+        pathlib.Path(norm_home).mkdir(parents=True, exist_ok=True)
+        pathlib.Path(la_dir).mkdir(parents=True, exist_ok=True)
+        log_path = os.path.join(norm_home, ".dashboard-server.log")
+        safe_path = build_safe_path([sys.executable, "zsh", "python3"])
+        env_dict = build_service_env(norm_home, safe_path)
+        env_dict["LOCALOPS_NAME"] = display_name
+        env_dict["LOCALOPS_URL"] = url
+
+        py_exe = os.path.realpath(sys.executable)
+        plist_obj = {
+            "Label": label,
+            "ProgramArguments": [
+                py_exe,
+                str(DASHBOARD_SERVE_PY),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--home",
+                norm_home,
+            ],
+            "WorkingDirectory": norm_home,
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+            "EnvironmentVariables": env_dict,
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ProcessType": "Standard",
+        }
+        atomic_write_bytes(plist_path, plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML))
+
+        if backend == "launchd":
+            loaded, _, _ = launchd_service_state(label)
+            if loaded:
+                launchd_bootout(label)
+            lc = launchctl_bin()
+            dom = launchd_domain()
+            bs = subprocess.run(
+                [lc, "bootstrap", dom, plist_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if bs.returncode != 0:
+                print(f"エラー：launchd への登録（bootstrap）に失敗しました：{(bs.stderr or bs.stdout).strip()}", file=sys.stderr)
+                return 1
+            subprocess.run(
+                [lc, "kickstart", f"{dom}/{label}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            dl = time.monotonic() + 5.0
+            up = False
+            while time.monotonic() < dl:
+                if _check_http_ok(url + "/"):
+                    up = True
+                    break
+                time.sleep(0.15)
+            if not up:
+                print(f"警告：登録は完了しましたが {url}/ への疎通確認がタイムアウトしました（ログ：{log_path}）", file=sys.stderr)
+
+        print(f"ダッシュボード閲覧サーバーを登録しました（読み取り専用・リレー本体の自動起動なし）：")
+        print(f"  Label：{label}")
+        print(f"  Plist：{plist_path}")
+        print(f"  LOCALOPS_NAME：{display_name}")
+        print(f"  LOCALOPS_URL：{url}")
+        print(f"  ログ：{log_path}")
+        return 0
+
+    if action == "uninstall":
+        if launch_backend() == "launchd":
+            loaded, _, _ = launchd_service_state(label)
+            if loaded:
+                launchd_bootout(label)
+        if os.path.exists(plist_path):
+            try:
+                os.unlink(plist_path)
+            except OSError as ex:
+                print(f"エラー：plist の削除に失敗しました：{ex}", file=sys.stderr)
+                return 1
+        print(f"ダッシュボード閲覧サーバーの登録を解除しました：{label}")
+        return 0
+
+    if action == "status":
+        exists = os.path.isfile(plist_path)
+        localops_name = None
+        localops_url = None
+        if exists:
+            try:
+                with open(plist_path, "rb") as f:
+                    po = plistlib.load(f)
+                ev = po.get("EnvironmentVariables") or {}
+                localops_name = ev.get("LOCALOPS_NAME")
+                localops_url = ev.get("LOCALOPS_URL")
+            except Exception:
+                pass
+        loaded, running, pid = (False, False, None)
+        if launch_backend() == "launchd":
+            loaded, running, pid = launchd_service_state(label)
+        reachable = _check_http_ok(localops_url + "/") if localops_url else False
+        print(f"Label：{label}")
+        print(f"Plist：{plist_path}（{'あり' if exists else 'なし'}）")
+        if localops_name:
+            print(f"LOCALOPS_NAME：{localops_name}")
+        if localops_url:
+            print(f"LOCALOPS_URL：{localops_url}（{'疎通OK' if reachable else '未応答'}）")
+        if launch_backend() == "launchd":
+            print(f"launchd：{'稼働中 (pid ' + str(pid) + ')' if running else ('登録済み・停止中' if loaded else '未登録')}")
+        return 0
+
+    print(f"エラー：不明な操作です：{action}（install / uninstall / status / run）", file=sys.stderr)
+    return 2
+
+
+def cmd_parse_until(args):
+    try:
+        base = int(args.base_epoch) if args.base_epoch is not None else None
+        norm_hm, ts = parse_until_hm(args.hm, base_epoch=base)
+    except ValueError as ex:
+        print(str(ex), file=sys.stderr)
+        return 2
+    print(f"{norm_hm}\t{ts}")
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="relay-service")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_start = sub.add_parser("start")
+    p_start.add_argument("--home", required=True)
+    p_start.add_argument("--project", required=True)
+    p_start.add_argument("--count", default=None)
+    p_start.add_argument("--until", default=None)
+    p_start.add_argument("--skip-on-stop", default="1")
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("--home", required=True)
+    p_stop.add_argument("--project", required=True)
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--home", required=True)
+    p_status.add_argument("--project", required=True)
+    p_status.add_argument("--json", action="store_true")
+
+    p_unreg = sub.add_parser("unregister")
+    p_unreg.add_argument("--home", required=True)
+    p_unreg.add_argument("--project", required=True)
+
+    p_sup = sub.add_parser("supervise")
+    p_sup.add_argument("--home", required=True)
+    p_sup.add_argument("--project", required=True)
+
+    p_isrun = sub.add_parser("is-running")
+    p_isrun.add_argument("--home", required=True)
+    p_isrun.add_argument("--project", required=True)
+
+    sub.add_parser("now-epoch")
+    sub.add_parser("login-session")
+
+    p_vp = sub.add_parser("verify-pid")
+    p_vp.add_argument("--pid", required=True)
+    p_vp.add_argument("--kind", default="coordinator")
+    p_vp.add_argument("--project", default="")
+
+    p_pu = sub.add_parser("parse-until")
+    p_pu.add_argument("--hm", required=True)
+    p_pu.add_argument("--base-epoch", default=None)
+
+    p_upd = sub.add_parser("update-run")
+    p_upd.add_argument("--home", required=True)
+    p_upd.add_argument("--project", required=True)
+    p_upd.add_argument("--run-id", required=True)
+    p_upd.add_argument("--json-patch", default=None)
+    p_upd.add_argument("--finalize-conditions", default=None)
+    p_upd.add_argument("--detail", default=None)
+    p_upd.add_argument("--create", action="store_true")
+    p_upd.add_argument("--print-result", action="store_true")
+
+    p_ds = sub.add_parser("dashboard-server")
+    p_ds.add_argument("action", choices=["install", "uninstall", "status", "run"])
+    p_ds.add_argument("--home", required=True)
+    p_ds.add_argument("--port", default=str(DASHBOARD_DEFAULT_PORT))
+    p_ds.add_argument("--name", default=DASHBOARD_DEFAULT_NAME)
+
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help(sys.stderr)
+        return 2
+
+    if args.cmd == "now-epoch":
+        print(now_epoch())
+        return 0
+    if args.cmd == "login-session":
+        print(get_login_session())
+        return 0
+
+    handlers = {
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "unregister": cmd_unregister,
+        "supervise": cmd_supervise,
+        "is-running": cmd_is_running,
+        "verify-pid": cmd_verify_pid,
+        "dashboard-server": cmd_dashboard_server,
+        "parse-until": cmd_parse_until,
+        "update-run": cmd_update_run,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

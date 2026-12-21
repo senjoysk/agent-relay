@@ -12,4 +12,5 @@ mkdir -p ~/.local/bin "$HOME_DIR"
 link bin/agent-relay ~/.local/bin/agent-relay
 for f in common.md desk.md desk.py; do link "$f" "$HOME_DIR/$f"; done
 command -v jq >/dev/null || echo "注意：jq が要る（brew install jq）"
+command -v python3 >/dev/null || echo "注意：python3 が要る"
 command -v claude >/dev/null || echo "注意：Claude Code（claude）が要る"

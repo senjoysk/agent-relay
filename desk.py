@@ -7,7 +7,7 @@
   desk.py snapshot <DIR>              … いまの様子（state・動いているか・次の項目・使用量）を出す
 置き場所：<DIR>/desk/（seen.json・cursor・pending.md）
 """
-import html, json, os, re, sys, time
+import ctypes, ctypes.util, fcntl, html, json, os, re, struct, subprocess, sys, time
 from datetime import datetime, timezone
 
 
@@ -129,15 +129,96 @@ def messages(d, fetch):
     append_pending(d, out)
 
 
+def _proc_args_native(pid_int):
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        mib = (ctypes.c_int * 3)(1, 49, pid_int)
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[: size.value]
+        argc = struct.unpack("i", raw[:4])[0]
+        rest = raw[4:]
+        idx = rest.find(b"\x00")
+        if idx == -1:
+            return None
+        i = idx
+        while i < len(rest) and rest[i] == 0:
+            i += 1
+        out = []
+        for _ in range(max(0, argc)):
+            end = rest.find(b"\x00", i)
+            if end == -1:
+                break
+            out.append(rest[i:end].decode("utf-8", "replace"))
+            i = end + 1
+        return " ".join(out) if out else None
+    except Exception:
+        return None
+
+
+def _is_relay_proc(pid, kind="coordinator"):
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return False
+        os.kill(pid_int, 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    args = _proc_args_native(pid_int)
+    if args is None:
+        try:
+            res = subprocess.run(
+                ["/bin/ps", "-p", str(pid_int), "-o", "args="],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                return False
+            args = res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return False
+    if kind == "service":
+        return "relay-service" in args
+    return "agent-relay" in args
+
+
 def running(d):
+    lock_path = p(d, "run.lock")
+    if os.path.exists(lock_path):
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            return True
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    meta_raw = read(p(d, "run.json"))
+    if meta_raw.strip():
+        try:
+            meta = json.loads(meta_raw)
+            if isinstance(meta, dict):
+                if _is_relay_proc(meta.get("coordinator_pid"), "coordinator"):
+                    return True
+                if _is_relay_proc(meta.get("service_pid"), "service"):
+                    return True
+        except ValueError:
+            pass
     pid = read(p(d, "running.pid")).strip()
     if not pid:
         return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except (OSError, ValueError):
-        return False
+    return _is_relay_proc(pid, "coordinator")
 
 
 def snapshot(d):

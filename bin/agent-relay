@@ -2,7 +2,10 @@
 # 案件の区切りを、1区切り＝1会話で、人の操作なしに順に進める（リレー）。
 # 使い方：
 #   agent-relay                         … 案件の一覧と状態
-#   agent-relay <案件> [区切りの数]     … 回す（既定 6）
+#   agent-relay <案件> start [--count N] [--until HH:MM] … macOS バックグラウンド起動（件数・時刻の上限なしが既定。ログアウト後は手動起動）
+#   agent-relay <案件> unregister       … launchd のジョブ登録を解除（停止中のみ）
+#   agent-relay dashboard-server install|uninstall|status|run [--port 18790] [--name "Agent Relay"] … LocalOps 連携用の読み取り専用ダッシュボード閲覧サーバー（~/Library/LaunchAgents に閲覧専用 plist のみ登録）
+#   agent-relay <案件> [区切りの数]     … 従来のフォアグラウンド実行（既定 6）
 #   agent-relay <案件> watch [N]        … レーンごとの今の区切りのログを頭に [N] を付けて読みやすく追い、次の区切りにも移る（N でそのレーンだけ。Ctrl-C で抜ける）
 #   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
 #   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
@@ -50,6 +53,24 @@ HOME_DIR=${AGENT_RELAY_HOME:-$HOME/.agent-relay}
 SCRIPT_DIR=${0:A:h}
 OPS="$SCRIPT_DIR/relay-ops"
 REV="$SCRIPT_DIR/relay-review"
+SVC="$SCRIPT_DIR/relay-service"
+RUN_LOCK_FD=""
+
+now_epoch() {
+  if [ -n "${AGENT_RELAY_CLOCK_FILE:-}" ] && [ -r "${AGENT_RELAY_CLOCK_FILE}" ]; then
+    local raw
+    raw=$(<"${AGENT_RELAY_CLOCK_FILE}")
+    raw=${raw//[[:space:]]/}
+    if [[ "$raw" == [+-]<-> ]]; then
+      echo $(( $(date +%s) + raw ))
+      return 0
+    elif [[ "$raw" == <-> ]]; then
+      echo "$raw"
+      return 0
+    fi
+  fi
+  date +%s
+}
 
 notify_osascript() {
   osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))' -e 'end run' -- "$1" "$2" 2>/dev/null
@@ -80,15 +101,29 @@ lane_count() {
 # レーン N のいちばん新しいログ（起こし直しのログも）。なければ空
 newest_lane_log() {
   local a=( "$DIR"/log/*-L$1.jsonl(N) "$DIR"/log/*-L$1-fix*.jsonl(N) )
-  (( $#a )) && ls -t $a | head -1
+  (( $#a )) && ls -t -- "${a[@]}" | head -1
   return 0
 }
 
 is_relay_pid() {
-  local p=$1 cmd
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
-  cmd=$(ps -p "$p" -o args= 2>/dev/null)
-  case "$cmd" in *agent-relay*) return 0 ;; *) return 1 ;; esac
+  local p=$1 proj=${2:-} cmd
+  [ -n "$p" ] && [[ "$p" == <-> ]] && kill -0 "$p" 2>/dev/null || return 1
+  if cmd=$(ps -p "$p" -o args= 2>/dev/null) && [ -n "$cmd" ]; then
+    case "$cmd" in
+      *agent-relay*)
+        if [ -n "$proj" ]; then
+          case "$proj" in
+            *[[:space:]]*)
+              case "$cmd" in *"$proj"*) return 0 ;; *) return 1 ;; esac ;;
+            *)
+              case " $cmd " in *" $proj "*) return 0 ;; *) return 1 ;; esac ;;
+          esac
+        fi
+        return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  "$SVC" verify-pid --pid "$p" --kind coordinator --project "$proj" >/dev/null 2>&1
 }
 
 kill_tree() {
@@ -161,9 +196,21 @@ if [ $# -eq 0 ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "dashboard-server" ]; then
+  shift
+  [ $# -ge 1 ] || { echo "使い方：agent-relay dashboard-server install|uninstall|status|run [--port 18790] [--name \"Agent Relay\"]" >&2; exit 2; }
+  ds_action=$1; shift
+  "$SVC" dashboard-server "$ds_action" --home "$HOME_DIR" "$@"
+  exit $?
+fi
+
 NAME=$1; shift
+case "$NAME" in
+  ""|"."|".."|-*|*/*|*\\*)
+    echo "不正な案件名：$NAME" >&2; exit 2 ;;
+esac
 DIR=$HOME_DIR/$NAME
-[ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）"; exit 1; }
+[ -f "$DIR/config" ] || { echo "案件 $NAME の設定がない（$DIR/config）" >&2; exit 1; }
 ENV_REVIEW_BACKEND="${REVIEW_BACKEND:-}"
 ENV_CODEX_MODEL="${CODEX_MODEL:-}"
 ENV_CODEX_EFFORT="${CODEX_EFFORT:-}"
@@ -196,7 +243,7 @@ mkdir -p "$DIR/log"
 # ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す
 refresh_dashboard() {
   [ -f "$DIR/dashboard.json" ] || return 0
-  ( python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
   return 0
 }
 
@@ -218,6 +265,42 @@ take_num_locked() {
 }
 
 case "${1:-}" in
+  start)
+    shift
+    st_count="" st_until="" st_has_count=0 st_has_until=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --count)
+          [ $# -ge 2 ] || { echo "エラー：--count には正の整数を指定してください" >&2; exit 2; }
+          [ "$st_has_count" -eq 0 ] || { echo "エラー：--count は重複指定できません" >&2; exit 2; }
+          st_count=$2; st_has_count=1; shift 2 ;;
+        --count=*)
+          [ "$st_has_count" -eq 0 ] || { echo "エラー：--count は重複指定できません" >&2; exit 2; }
+          st_count=${1#--count=}; st_has_count=1; shift ;;
+        --until)
+          [ $# -ge 2 ] || { echo "エラー：--until には HH:MM（24時間制）を指定してください" >&2; exit 2; }
+          [ "$st_has_until" -eq 0 ] || { echo "エラー：--until は重複指定できません" >&2; exit 2; }
+          st_until=$2; st_has_until=1; shift 2 ;;
+        --until=*)
+          [ "$st_has_until" -eq 0 ] || { echo "エラー：--until は重複指定できません" >&2; exit 2; }
+          st_until=${1#--until=}; st_has_until=1; shift ;;
+        -*)
+          echo "エラー：未知のオプションです：$1（使えるオプション：--count N, --until HH:MM）" >&2; exit 2 ;;
+        *)
+          echo "エラー：不明な引数です：$1（使い方：agent-relay $NAME start [--count N] [--until HH:MM]）" >&2; exit 2 ;;
+      esac
+    done
+    svc_args=(start --home "$HOME_DIR" --project "$NAME")
+    [ "$st_has_count" -eq 1 ] && svc_args+=(--count "$st_count")
+    [ "$st_has_until" -eq 1 ] && svc_args+=(--until "$st_until")
+    [ -n "${SKIP_ON_STOP:-}" ] && svc_args+=(--skip-on-stop "$SKIP_ON_STOP")
+    "$SVC" "${svc_args[@]}"
+    exit $? ;;
+  unregister)
+    shift
+    [ $# -eq 0 ] || { echo "エラー：unregister に不要な引数があります：$*" >&2; exit 2; }
+    "$SVC" unregister --home "$HOME_DIR" --project "$NAME"
+    exit $? ;;
   watch)
     # レーンごとに、いちばん新しいログ（起こし直しのログも）を追い、頭に [N] を付けて混ぜる。N を渡せばそのレーンだけ
     # 次の区切りが新しいログを書き始めたら、そちらに移る（Ctrl-C で抜ける）
@@ -239,61 +322,20 @@ case "${1:-}" in
       sleep 5
     done ;;
   stop)
-    touch "$STOPFLAG"; echo "今の区切りが終わったら止める（$STOPFLAG）"; exit 0 ;;
+    shift
+    [ $# -eq 0 ] || { echo "エラー：stop に不要な引数があります：$*" >&2; exit 2; }
+    "$SVC" stop --home "$HOME_DIR" --project "$NAME"
+    exit $? ;;
   status)
-    st_running=0
-    if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
-      echo "取りまとめ：動いている（pid $(cat "$DIR/running.pid")）"
-      st_running=1
-    else
-      echo "取りまとめ：止まっている"
+    shift
+    st_args=(status --home "$HOME_DIR" --project "$NAME")
+    if [ "${1:-}" = "--json" ]; then
+      st_args+=(--json)
+      shift
     fi
-    echo "state：$(head -1 "$STATE" 2>/dev/null)"
-    for n in $(seq 1 "$(lane_count)"); do
-      ld=$DIR/lanes/$n; it=$(cat "$ld/item" 2>/dev/null)
-      ph=$(cat "$ld/phase" 2>/dev/null)
-      if [ -f "$ld/HOLD" ] || [ "$ph" = held ]; then
-        echo "レーン$n：HOLD ${it}（$ld/HOLD を読む）"; continue
-      fi
-      [ -n "$it" ] || { echo "レーン$n：空き"; continue; }
-      if [ "$ph" = reaped ]; then
-        echo "レーン$n：空き（${it} 後始末済み・次の起動で片付く）"; continue
-      fi
-      tag=""
-      if [ -f "$ld/waiting_merge" ]; then tag="取り込み待ち"
-      elif [ "$ph" = reviewing ]; then tag="レビュー中（Codex）"
-      elif [ "$ph" = review_fixing ]; then tag="レビュー修正中"
-      elif [ "$ph" = review_stopped ]; then tag="レビュー停止・退避中"
-      elif [ "$ph" = fixing ]; then tag="起こし直し"
-      elif [ "$ph" = merged ]; then tag="取り込み済み・後始末"
-      fi
-      lane_live=0
-      if [ "$st_running" -eq 1 ] && [ -s "$ld/pid" ] && is_relay_pid "$(cat "$ld/pid")"; then
-        lane_live=1
-      fi
-      lg=$(newest_lane_log $n); age=""
-      if [ "$lane_live" -eq 1 ]; then
-        if [ -n "$lg" ]; then
-          age_m=$(( ($(date +%s) - $(stat -f %m "$lg")) / 60 ))
-          [ "$age_m" -lt 0 ] && age_m=0
-          age="・最後の動き ${age_m}分前"
-        fi
-      else
-        tag=${tag:+停止中・$tag}
-        tag=${tag:-停止中}
-        [ -n "$lg" ] && age="・最終更新 $(stat -f "%Sm" -t "%m/%d %H:%M" "$lg")"
-      fi
-      md=$(cat "$ld/model" 2>/dev/null); st0=$(cat "$ld/start" 2>/dev/null)
-      echo "レーン$n：${it}${tag:+（$tag）}${md:+・$md}${st0:+・開始 $st0}${age}"
-    done
-    [ -s "$DIR/handover" ] && echo "申し送り：$(tr '\n' ' ' < "$DIR/handover")"
-    if [ -s "$DIR/backoff" ]; then
-      BO=$(cat "$DIR/backoff")
-      NOW=$(date +%s)
-      [ "$BO" -gt "$NOW" ] && echo "backoff：あと $(( (BO - NOW + 59) / 60 )) 分"
-    fi
-    awk '/^## 次にやる/{f=1;next} /^## /{f=0} f && /^- /{print "次：" substr($0,1,120); exit}' "$DIR/queue.md"
-    exit 0 ;;
+    [ $# -eq 0 ] || { echo "エラー：status に不要な引数があります：$*" >&2; exit 2; }
+    "$SVC" "${st_args[@]}"
+    exit $? ;;
   usage)
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"; exit 0 ;;
   queue-edit)
@@ -359,6 +401,12 @@ case "${1:-}" in
     D=$DIR/desk; mkdir -p "$D/log" "$DIR/inbox/done"
     if [ -s "$D/pid" ] && kill -0 "$(cat "$D/pid")" 2>/dev/null; then echo "窓口はもう動いている（pid $(cat "$D/pid")）"; exit 1; fi
     echo $$ > "$D/pid"; trap 'rm -f "$D/pid"; exit 0' INT TERM
+    DESK_LOGIN_SESSION=$("$SVC" login-session)
+    if [ -s "$D/resume" ] && [ "$(cat "$D/login_session" 2>/dev/null)" != "$DESK_LOGIN_SESSION" ]; then
+      rm -f "$D/resume"
+      echo "$(date '+%H:%M') 前ログインの未消化の再開指示（$D/resume）は無視した"
+    fi
+    printf "%s\n" "$DESK_LOGIN_SESSION" > "$D/login_session"
     PY=$HOME_DIR/desk.py
     [ -f "$PY" ] || PY="${SCRIPT_DIR:h}/desk.py"
     DESK_MD=$HOME_DIR/desk.md
@@ -403,53 +451,120 @@ $(cat "$D/sending.md")"
           cat "$D/sending.md" "$D/pending.md" 2>/dev/null > "$D/pending.tmp"; mv "$D/pending.tmp" "$D/pending.md"; rm -f "$D/sending.md"
         fi
       fi
-      # 再開の頼み：リレーが止まっているときだけ、シェルが起動する（窓口の LLM はプロセスを起動しない）
+      # 再開の頼み：リレーが止まっているときだけ、共通の start 経路で起動する（窓口の LLM はプロセスを起動しない）
       if [ -s "$D/resume" ]; then
         N=$(head -1 "$D/resume" | tr -cd '0-9'); rm -f "$D/resume"
-        if [ -s "$DIR/running.pid" ] && kill -0 "$(cat "$DIR/running.pid")" 2>/dev/null; then
+        if "$SVC" is-running --home "$HOME_DIR" --project "$NAME"; then
           echo "$(date '+%H:%M') 再開の頼みがあったが、もう動いている"
         else
-          nohup "$0" "$NAME" "${N:-6}" > "$D/relay-$(date +%Y%m%d-%H%M%S).out" 2>&1 &
-          echo "$(date '+%H:%M') リレーを再開した（${N:-6} 区切り）"
+          desk_start_args=(start --count "${N:-6}")
+          if [ -s "$DIR/until" ]; then
+            desk_hm=$(head -1 "$DIR/until" | tr -cd '0-9:')
+            desk_base=$(stat -f %m "$DIR/until" 2>/dev/null || now_epoch)
+            if desk_parsed=$("$SVC" parse-until --hm "$desk_hm" --base-epoch "$desk_base" 2>/dev/null); then
+              desk_nhm=${desk_parsed%%$'\t'*}
+              desk_ts=${desk_parsed#*$'\t'}
+              if [ "$desk_ts" -gt "$(now_epoch)" ]; then
+                desk_start_args+=(--until "$desk_nhm")
+              fi
+            fi
+          fi
+          if "$0" "$NAME" "${desk_start_args[@]}"; then
+            echo "$(date '+%H:%M') リレーを再開した（${N:-6} 区切り）"
+          else
+            echo "$(date '+%H:%M') リレーの再開に失敗した（${N:-6} 区切り）"
+          fi
         fi
       fi
-      if [ -s "$DIR/running.pid" ] && kill -0 "$(cat "$DIR/running.pid")" 2>/dev/null; then sleep "${DESK_INTERVAL:-180}"; else sleep "${DESK_IDLE:-600}"; fi
+      if "$SVC" is-running --home "$HOME_DIR" --project "$NAME"; then sleep "${DESK_INTERVAL:-180}"; else sleep "${DESK_IDLE:-600}"; fi
     done ;;
+  _managed_run)
+    [ "${AGENT_RELAY_MANAGED:-0}" = "1" ] && [ -n "${AGENT_RELAY_RUN_ID:-}" ] || { echo "エラー：_managed_run は内部専用です" >&2; exit 2; }
+    shift ;;
 esac
 
 # --- ここから取りまとめ本体 ---
 
-MAX=${1:-6}
+IS_MANAGED=0
+MAX_LIMIT=""
+DISPATCHED=0
+UNTIL_TS=""
+UNTIL_HM=""
+RUN_ID=""
+LOGIN_SESSION=""
+
+if [ "${AGENT_RELAY_MANAGED:-0}" = "1" ] && [ -n "${AGENT_RELAY_RUN_ID:-}" ]; then
+  IS_MANAGED=1
+  MAX_LIMIT="${AGENT_RELAY_MAX_COUNT:-}"
+  DISPATCHED="${AGENT_RELAY_INITIAL_DISPATCHED:-0}"
+  [[ "$DISPATCHED" == <-> ]] || DISPATCHED=0
+  FAILS="${AGENT_RELAY_INITIAL_FAILS:-0}"
+  [[ "$FAILS" == <-> ]] || FAILS=0
+  STOPS="${AGENT_RELAY_INITIAL_STOPS:-0}"
+  [[ "$STOPS" == <-> ]] || STOPS=0
+  UNTIL_TS="${AGENT_RELAY_UNTIL_TS:-}"
+  UNTIL_HM="${AGENT_RELAY_UNTIL_HM:-}"
+  RUN_ID="${AGENT_RELAY_RUN_ID}"
+  LOGIN_SESSION="${AGENT_RELAY_LOGIN_SESSION:-$("$SVC" login-session)}"
+else
+  FAILS=0
+  STOPS=0
+  if [ $# -gt 1 ]; then
+    echo "エラー：引数が多すぎます：$*（使い方：agent-relay $NAME [区切りの数] または agent-relay $NAME start [--count N] [--until HH:MM]）" >&2
+    exit 2
+  fi
+  if [ $# -eq 1 ]; then
+    if [[ "$1" != <-> ]] || [ "$1" -lt 1 ]; then
+      echo "エラー：区切りの数は正の整数を指定してください：$1" >&2
+      exit 2
+    fi
+    MAX_LIMIT=$1
+  else
+    MAX_LIMIT=6
+  fi
+  if [ -n "${UNTIL:-}" ]; then
+    if u_parsed=$("$SVC" parse-until --hm "$UNTIL" --base-epoch "$(now_epoch)" 2>&1); then
+      UNTIL_HM=${u_parsed%%$'\t'*}
+      UNTIL_TS=${u_parsed#*$'\t'}
+    else
+      echo "エラー：UNTIL の指定が不正です：$u_parsed" >&2
+      exit 2
+    fi
+  fi
+  RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-fg"
+  LOGIN_SESSION=$("$SVC" login-session)
+fi
+
+count_limit_reached() {
+  [ -n "$MAX_LIMIT" ] && [ "$DISPATCHED" -ge "$MAX_LIMIT" ]
+}
+
 POLL_INTERVAL=${POLL_INTERVAL:-20}
 BACKOFF_SEC=${BACKOFF_SEC:-1800}
 MERGE_RETRY_SEC=${MERGE_RETRY_SEC:-60}
 CLAUDE_BIN=${CLAUDE_BIN:-claude}
-FAILS=0
-STOPS=0
-DISPATCHED=0
 DRAINING=0
 STOP_REASON=""
 STOP_EXIT=0
+COND_SAFETY=""
+COND_SAFETY_CODE=""
+COND_MANUAL=0
+COND_DONE=0
+COND_UNTIL=0
+COND_COUNT=0
+UNTIL_HIT_HM=""
 UNTIL_HIT_MSG=""
 LAST_BARRIER_KEY=""
 LAST_INVALID_EXCL_KEY=""
 
-# UNTIL=HH:MM … この時刻を過ぎたら新しい区切りを始めない（翌日の時刻も可。始めた区切りは最後まで行う）
-UNTIL_TS=""
-if [ -n "${UNTIL:-}" ]; then
-  UNTIL_TS=$(date -j -f "%Y-%m-%d %H:%M" "$(date +%Y-%m-%d) $UNTIL" +%s)
-  [ "$UNTIL_TS" -le "$(date +%s)" ] && UNTIL_TS=$((UNTIL_TS + 86400))
-fi
-
 # 窓口（desk）が書く until（HH:MM）：書いた時刻のあとで最初に来るその時刻を締めにする（毎回計算し直しても翌日にずれない）
 until_from_file() {
-  local f=$DIR/until hm base ts
+  local f=$DIR/until hm base parsed
   [ -s "$f" ] || return 1
   hm=$(head -1 "$f" | tr -cd '0-9:')
   base=$(stat -f %m "$f")
-  ts=$(date -j -f "%Y-%m-%d %H:%M" "$(date -r "$base" +%Y-%m-%d) $hm" +%s 2>/dev/null) || return 1
-  [ "$ts" -le "$base" ] && ts=$((ts + 86400))
-  echo "$ts"
+  parsed=$("$SVC" parse-until --hm "$hm" --base-epoch "$base" 2>/dev/null) || return 1
+  echo "${parsed#*$'\t'}"
 }
 
 link_lane_files() {
@@ -686,7 +801,7 @@ clear_lane_files() {
            review_backend review_rounds review_fix_cycles review_passed_head \
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
-           log logs start model rc commits; do
+           dispatched_run_id log logs start model rc commits; do
     rm -f "$lane_dir/$f"
   done
 }
@@ -1464,6 +1579,7 @@ commit_and_merge_phase() {
 # 子プロセス本体（サブシェルでバックグラウンド実行）
 run_lane_worker() {
   local n=$1 mode=$2
+  [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null
   local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n" work_tmp="$DIR/lanes/$n/work"
   local CPID="" WPID="" TEMP_STASH=""
   trap - EXIT
@@ -1691,7 +1807,7 @@ append_usage_locked() {
 # ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるときに呼ぶ。軽い（会話の記録は読まない）
 refresh_now() {
   [ -f "$DIR/dashboard.json" ] || return 0
-  ( python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
   return 0
 }
 
@@ -1724,14 +1840,17 @@ reap_lane() {
   if [ "$ph" = "merging" ] || [ -f "$lane_dir/stop_paused" ]; then
     rm -f "$lane_dir/waiting_merge" "$lane_dir/stop_paused"
     DRAINING=1
-    STOP_EXIT=4
-    STOP_REASON="CONTINUE"
+    COND_MANUAL=1
+    [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
     return 0
   fi
 
   # すでに HOLD（held）で処理済みなら片付けずに人を待つ
   if [ "$ph" = "held" ]; then
     STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+    COND_SAFETY="$STOP_REASON"
+    COND_SAFETY_CODE="hold"
     STOP_EXIT=2
     DRAINING=1
     return 0
@@ -1795,6 +1914,8 @@ reap_lane() {
       notify "$NAME" "[レーン$n] $item が終わった（コミット $commits 件）$usum$subj$extra"
       if [ -f "$lane_dir/HOLD" ]; then
         STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+        COND_SAFETY="$STOP_REASON"
+        COND_SAFETY_CODE="hold"
         STOP_EXIT=2
         DRAINING=1
         notify "$NAME" "$STOP_REASON"
@@ -1811,6 +1932,8 @@ reap_lane() {
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
         STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+        COND_SAFETY="$STOP_REASON"
+        COND_SAFETY_CODE="hold"
         STOP_EXIT=2
         DRAINING=1
         rm -f "$lane_dir/pid"
@@ -1829,6 +1952,8 @@ reap_lane() {
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
+        COND_SAFETY="$st"
+        COND_SAFETY_CODE="safety_stop"
         STOP_EXIT=2
         DRAINING=1
         clear_lane "$n"
@@ -1845,6 +1970,8 @@ reap_lane() {
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
+        COND_SAFETY="$st"
+        COND_SAFETY_CODE="hold"
         STOP_EXIT=2
         DRAINING=1
         rm -f "$lane_dir/pid"
@@ -1859,6 +1986,8 @@ reap_lane() {
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まった：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
+        COND_SAFETY="$st"
+        COND_SAFETY_CODE="safety_stop"
         STOP_EXIT=2
         DRAINING=1
         clear_lane "$n"
@@ -1866,27 +1995,32 @@ reap_lane() {
     *)
       if [ -e "$STOPFLAG" ] && [ "${rc:-}" = "143" ]; then
         [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+        rm -f "$lane_dir/dispatched_run_id"
         with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "STOP(TERM)" "$lane_dir"
         rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
         echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
       else
         FAILS=$((FAILS + 1))
         [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+        rm -f "$lane_dir/dispatched_run_id"
         with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
         rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
         if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
           STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
+          COND_SAFETY="$STOP_REASON"
+          COND_SAFETY_CODE="max_fails"
           STOP_EXIT=3
           DRAINING=1
           notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）。ログを見て"
         else
-          local bo_until=$(( $(date +%s) + BACKOFF_SEC ))
+          local bo_until=$(( $(now_epoch) + BACKOFF_SEC ))
           echo "$bo_until" > "$DIR/backoff"
           echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
         fi
       fi ;;
   esac
   # clear_lane 完了後にロック外で再生成する（CONTINUE で queue に残る項目を実行中扱いしないため）
+  run_meta_heartbeat
   refresh_dashboard
   refresh_now
 }
@@ -1896,13 +2030,117 @@ update_summary_state() {
   with_lock "$DIR/lock" "$OPS" write-state "$DIR" "$summary"
 }
 
+run_meta_init() {
+  local now=$(now_epoch)
+  local max_json="null"
+  [ -n "$MAX_LIMIT" ] && max_json="$MAX_LIMIT"
+  local until_ts_json="null"
+  [ -n "$UNTIL_TS" ] && until_ts_json="$UNTIL_TS"
+  local until_hm_json="null"
+  [ -n "$UNTIL_HM" ] && until_hm_json=$(jq -Rn --arg v "$UNTIL_HM" '$v')
+  if [ "$IS_MANAGED" -eq 1 ]; then
+    local patch
+    patch=$(jq -cn \
+      --argjson init_ep "$now" \
+      --argjson cpid "$MAIN_PID" \
+      --argjson disp "$DISPATCHED" \
+      --argjson fails "$FAILS" \
+      --argjson stops "$STOPS" \
+      '{initialized: true, initialized_epoch: $init_ep, status: "RUNNING", coordinator_pid: $cpid, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops}')
+    "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" >/dev/null 2>&1
+  else
+    local start_str
+    start_str=$(date -r "$now" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S')
+    local skip_b=false
+    [ "${SKIP_ON_STOP:-0}" = "1" ] && skip_b=true
+    local patch
+    patch=$(jq -cn \
+      --arg proj "$NAME" \
+      --arg home "${HOME_DIR:A}" \
+      --arg ls "$LOGIN_SESSION" \
+      --arg sat "$start_str" \
+      --argjson sep "$now" \
+      --argjson maxc "$max_json" \
+      --argjson disp "$DISPATCHED" \
+      --argjson fails "$FAILS" \
+      --argjson stops "$STOPS" \
+      --argjson uhm "$until_hm_json" \
+      --argjson uts "$until_ts_json" \
+      --argjson skip "$skip_b" \
+      --argjson cpid "$MAIN_PID" \
+      '{project: $proj, home_dir: $home, mode: "direct", login_session: $ls, status: "RUNNING", started_epoch: $sep, started_at: $sat, updated_epoch: $sep, updated_at: $sat, finished_epoch: null, finished_at: null, initialized: true, initialized_epoch: $sep, max_count: $maxc, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, until_hm: $uhm, until_ts: $uts, skip_on_stop: $skip, service_pid: null, coordinator_pid: $cpid, stop_requested: false, stop_code: null, stop_reason: null, stop_conditions: [], wait_reason: null, wait_until_epoch: null, wait_until_at: null, recovery_attempts: 0, recovery_timestamps: [], next_recovery_epoch: null, next_recovery_at: null}')
+    "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --create --json-patch "$patch" >/dev/null 2>&1
+  fi
+}
+
+run_meta_heartbeat() {
+  [ -n "${MAIN_PID:-}" ] || return 0
+  local st_val="RUNNING" w_reason_json="null" w_ep_json="null" w_at_json="null" stop_b=false
+  [ -e "$STOPFLAG" ] && stop_b=true
+  if [ "${IN_BACKOFF:-0}" -eq 1 ] && [ "$DRAINING" -eq 0 ] && [ -n "${BO_TS:-}" ]; then
+    st_val="WAITING"
+    w_reason_json='"一時失敗・使用量上限の待機"'
+    w_ep_json="$BO_TS"
+    local w_at
+    w_at=$(date -r "$BO_TS" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "")
+    [ -n "$w_at" ] && w_at_json=$(jq -Rn --arg v "$w_at" '$v')
+  fi
+  local patch
+  patch=$(jq -cn \
+    --arg st "$st_val" \
+    --argjson disp "$DISPATCHED" \
+    --argjson fails "$FAILS" \
+    --argjson stops "$STOPS" \
+    --argjson cpid "$MAIN_PID" \
+    --argjson sreq "$stop_b" \
+    --argjson wr "$w_reason_json" \
+    --argjson wep "$w_ep_json" \
+    --argjson wat "$w_at_json" \
+    '{status: $st, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, coordinator_pid: $cpid, stop_requested: $sreq, wait_reason: $wr, wait_until_epoch: $wep, wait_until_at: $wat}')
+  "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" >/dev/null 2>&1
+}
+
+run_meta_finalize() {
+  local conds=$1 detail=${2:-}
+  local uhm_val="${UNTIL_HIT_HM:-$UNTIL_HM}"
+  local max_json="null"
+  [ -n "$MAX_LIMIT" ] && max_json="$MAX_LIMIT"
+  local uhm_json="null"
+  [ -n "$uhm_val" ] && uhm_json=$(jq -Rn --arg v "$uhm_val" '$v')
+  local patch
+  patch=$(jq -cn --argjson disp "$DISPATCHED" --argjson maxc "$max_json" --argjson uhm "$uhm_json" \
+    '{dispatched: $disp, max_count: $maxc, until_hm: $uhm, initialized: true}')
+  local upd_args=(update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" --finalize-conditions "$conds")
+  [ -n "$detail" ] && upd_args+=(--detail "$detail")
+  "$SVC" "${upd_args[@]}" >/dev/null 2>&1
+}
+
+is_queue_done_now() {
+  local inbox_files=("$DIR"/inbox/*.md(N))
+  local has_inbox=0
+  (( ${#inbox_files} )) && has_inbox=1
+  local sel st
+  sel=$(with_lock "$DIR/lock" "$OPS" select-item "$DIR" "$has_inbox" 2>/dev/null) || return 1
+  st=$(print -r -- "$sel" | jq -r '.status // empty' 2>/dev/null)
+  [ "$st" = "done" ]
+}
+
+# --- 起動排他ロック（start と従来起動で共通の案件別 run.lock を使い、チェックと確保を一体にする） ---
+if [ "$IS_MANAGED" -eq 0 ]; then
+  : >> "$DIR/run.lock"
+  if ! zsystem flock -t 0 -f RUN_LOCK_FD "$DIR/run.lock" 2>/dev/null; then
+    echo "リレーはもう動いている（案件別ロック $DIR/run.lock が保持中）" >&2
+    exit 1
+  fi
+fi
+
 # --- 二重起動チェック（コマンド名も確かめて PID 使い回しでの誤拒否を防ぐ） ---
-if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")"; then
+if [ -s "$DIR/running.pid" ] && is_relay_pid "$(cat "$DIR/running.pid")" "$NAME"; then
   echo "リレーはもう動いている（pid $(cat "$DIR/running.pid")）"; exit 1
 fi
 for ld in "$DIR"/lanes/*(N/); do
   ln=${ld:t}
-  if [ -s "$ld/pid" ] && is_relay_pid "$(cat "$ld/pid")"; then
+  if [ -s "$ld/pid" ] && is_relay_pid "$(cat "$ld/pid")" "$NAME"; then
     echo "レーン $ln の子がまだ動いている（pid $(cat "$ld/pid")）"; exit 1
   fi
 done
@@ -1914,6 +2152,7 @@ for ld in "$DIR"/lanes/*(N/); do
     h_item=$(cat "$ld/item" 2>/dev/null)
     h_msg="STOP: レーン$ln に HOLD がある（${h_item:-不明}。$ld/HOLD を確認して片付けてから再開）"
     update_summary_state "$h_msg"
+    run_meta_finalize "hold" "$h_msg"
     notify "$NAME" "$h_msg"
     exit 2
   fi
@@ -1921,6 +2160,7 @@ for ld in "$DIR"/lanes/*(N/); do
     o_item=$(cat "$ld/item" 2>/dev/null)
     o_msg="STOP: LANES=$LANES の範囲外のレーン$ln に残りの項目がある（$o_item。片付けるか LANES を戻してから起動）"
     update_summary_state "$o_msg"
+    run_meta_finalize "safety_stop" "$o_msg"
     notify "$NAME" "$o_msg"
     exit 2
   fi
@@ -1935,7 +2175,7 @@ cleanup_all() {
   local n p
   for n in $(seq 1 "$LANES"); do
     p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
-    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+    if [ -n "$p" ] && is_relay_pid "$p" "$NAME"; then
       kill_tree "$p"
     fi
     rm -f "$DIR/lanes/$n/pid"
@@ -1943,10 +2183,11 @@ cleanup_all() {
   if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then
     rm -f "$DIR/running.pid"
   fi
+  [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null
 }
 
 trap 'cleanup_all; exit 130' INT TERM
-trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; refresh_now' EXIT
+trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
 with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
@@ -2014,7 +2255,7 @@ for n in $(seq 1 "$LANES"); do
           :
         elif [ -e "$STOPFLAG" ]; then
           echo "[レーン$n] stop の印があるので、前の回の${ph}再開は見送る（$(cat "$lane_dir/item")）"
-        elif [ -s "$DIR/backoff" ] && [ "$(date +%s)" -lt "$(cat "$DIR/backoff" 2>/dev/null || echo 0)" ]; then
+        elif [ -s "$DIR/backoff" ] && [ "$(now_epoch)" -lt "$(cat "$DIR/backoff" 2>/dev/null || echo 0)" ]; then
           echo "[レーン$n] backoff 中のため、前の回の${ph}再開は backoff 明けに行う（$(cat "$lane_dir/item")）"
         else
           echo "[レーン$n] 前の回の${ph}をやり直す（$(cat "$lane_dir/item")）"
@@ -2048,8 +2289,33 @@ active_count() {
   echo "$cnt"
 }
 
+# 起動時点で空キュー（かつ実行中・途中レーンなし・停止条件なし）なら即時 DONE を確定してから返す
+has_any_lane_item=0
+for n in $(seq 1 "$LANES"); do
+  [ -s "$DIR/lanes/$n/item" ] && has_any_lane_item=1
+done
+if [ "$DRAINING" -eq 0 ] && [ "$has_any_lane_item" -eq 0 ] && [ "$(active_count)" -eq 0 ] && [ ! -e "$STOPFLAG" ]; then
+  if is_queue_done_now; then
+    if [ "$IS_MANAGED" -eq 0 ]; then
+      run_meta_init
+    fi
+    run_meta_finalize "done"
+    update_summary_state "DONE"
+    notify "$NAME" "全部終わった"
+    exit 0
+  fi
+fi
+
+# 初期化完了を run.json に記録（start 呼び出し元への確認完了）
+run_meta_init
+refresh_now
+
 dispatch_lane_locked() {
   local n=$1 lane_dir="$DIR/lanes/$1"
+  if [ -e "$STOPFLAG" ]; then
+    print -r -- '{"status":"stopped"}'
+    return 0
+  fi
   local inbox_files=("$DIR"/inbox/*.md(N))
   local has_inbox=0
   (( ${#inbox_files} )) && has_inbox=1
@@ -2070,13 +2336,23 @@ dispatch_lane_locked() {
     print -r -- "$sel"
     return 0
   fi
+  if [ -e "$STOPFLAG" ]; then
+    print -r -- '{"status":"stopped"}'
+    return 0
+  fi
 
   local item=$(print -r -- "$sel" | jq -r '.item')
   local line=$(print -r -- "$sel" | jq -r '.line')
+  local newnums_val
+  newnums_val=$(allocate_for_lane)
+  if [ -e "$STOPFLAG" ]; then
+    print -r -- '{"status":"stopped"}'
+    return 0
+  fi
   clear_lane_files "$lane_dir"
   printf "%s\n" "$item" > "$lane_dir/item"
   printf "%s\n" "$line" > "$lane_dir/line"
-  allocate_for_lane > "$lane_dir/newnums"
+  printf "%s\n" "$newnums_val" > "$lane_dir/newnums"
   echo work > "$lane_dir/phase"
   print -r -- "$sel"
 }
@@ -2094,55 +2370,95 @@ while true; do
     fi
   done
 
-  # 2. 止める条件の判定（それぞれ独立に確かめる。新しく配らない）
-  if [ "$DRAINING" -eq 0 ] && [ -e "$STOPFLAG" ]; then
-    DRAINING=1; STOP_EXIT=4; STOP_REASON="CONTINUE"
+  # 2. 止める条件の判定（重なりを記録するためそれぞれ独立に確かめる。新しく配らない）
+  if [ -e "$STOPFLAG" ]; then
+    COND_MANUAL=1
+    DRAINING=1
+    [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
   fi
-  if [ "$DRAINING" -eq 0 ]; then
-    if FTS=$(until_from_file); then
-      if [ "$(date +%s)" -ge "$FTS" ]; then
-        DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
-        UNTIL_HIT_MSG="$(head -1 "$DIR/until") を過ぎたので止めた（$DISPATCHED 区切り）"
-        rm -f "$DIR/until"
-      fi
-    elif [ -n "$UNTIL_TS" ] && [ "$(date +%s)" -ge "$UNTIL_TS" ]; then
-      DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
-      UNTIL_HIT_MSG="$UNTIL を過ぎたので止めた（$DISPATCHED 区切り）"
+  if FTS=$(until_from_file); then
+    if [ "$(now_epoch)" -ge "$FTS" ]; then
+      COND_UNTIL=1
+      UNTIL_HIT_HM=$(head -1 "$DIR/until" | tr -cd '0-9:')
+      UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
+      rm -f "$DIR/until"
+      DRAINING=1
+      [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+    fi
+  elif [ -n "$UNTIL_TS" ] && [ "$(now_epoch)" -ge "$UNTIL_TS" ]; then
+    COND_UNTIL=1
+    UNTIL_HIT_HM="${UNTIL_HM:-${UNTIL:-}}"
+    UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
+    DRAINING=1
+    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+  fi
+  if count_limit_reached; then
+    COND_COUNT=1
+    DRAINING=1
+    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+  else
+    # 一時失敗で DISPATCHED が減算されて上限未満に戻った場合、件数上限だけの DRAINING を解除する
+    COND_COUNT=0
+    if [ "$DRAINING" -eq 1 ] && [ -z "$COND_SAFETY" ] && [ "$COND_MANUAL" -eq 0 ] && [ "$COND_UNTIL" -eq 0 ] && [ "$STOP_EXIT" -eq 0 ]; then
+      DRAINING=0
+      STOP_REASON=""
     fi
   fi
-  if [ "$DRAINING" -eq 0 ] && [ "$DISPATCHED" -ge "$MAX" ]; then
-    DRAINING=1; STOP_EXIT=0; STOP_REASON="CONTINUE"
-  fi
 
-  # 3. 停止待ちで全レーンが空になったら終わる
+  # 3. 停止待ちで全レーンが空になったら終わる（優先順位：安全停止 > 手動停止 > 完了 > 期限 > 件数）
   if [ "$DRAINING" -eq 1 ] && [ "$(active_count)" -eq 0 ]; then
-    if [ "$STOP_EXIT" -eq 4 ]; then
+    if [ -z "$COND_SAFETY" ] && [ "$COND_MANUAL" -eq 0 ] && [ "$STOP_EXIT" -eq 0 ]; then
+      if is_queue_done_now; then
+        COND_DONE=1
+      fi
+    fi
+    fin_conds=()
+    [ -n "$COND_SAFETY" ] && fin_conds+=("${COND_SAFETY_CODE:-safety_stop}")
+    [ "$COND_MANUAL" -eq 1 ] && fin_conds+=("manual_stop")
+    [ "$COND_DONE" -eq 1 ] && fin_conds+=("done")
+    [ "$COND_UNTIL" -eq 1 ] && fin_conds+=("until_limit")
+    [ "$COND_COUNT" -eq 1 ] && fin_conds+=("count_limit")
+    fin_conds_csv="${(j:,:)fin_conds}"
+
+    if [ -n "$COND_SAFETY" ] || [ "$STOP_EXIT" -eq 2 ] || [ "$STOP_EXIT" -eq 3 ]; then
+      run_meta_finalize "${fin_conds_csv:-safety_stop}" "$STOP_REASON"
+      update_summary_state "$STOP_REASON"
+      exit "${STOP_EXIT:-2}"
+    elif [ "$COND_MANUAL" -eq 1 ] || [ "$STOP_EXIT" -eq 4 ]; then
       rm -f "$STOPFLAG"
+      run_meta_finalize "${fin_conds_csv:-manual_stop}" "手動停止"
       update_summary_state "CONTINUE"
       notify "$NAME" "止めの印があったので止めた"
       exit 4
-    elif [ "$STOP_EXIT" -eq 2 ] || [ "$STOP_EXIT" -eq 3 ]; then
-      update_summary_state "$STOP_REASON"
-      exit "$STOP_EXIT"
-    else
+    elif [ "$COND_DONE" -eq 1 ]; then
+      run_meta_finalize "${fin_conds_csv:-done}"
+      update_summary_state "DONE"
+      notify "$NAME" "全部終わった"
+      exit 0
+    elif [ "$COND_UNTIL" -eq 1 ]; then
+      run_meta_finalize "${fin_conds_csv:-until_limit}"
       update_summary_state "CONTINUE"
-      if [ -n "$UNTIL_HIT_MSG" ]; then
-        notify "$NAME" "$UNTIL_HIT_MSG"
-      else
-        notify "$NAME" "$MAX 区切り進めた。続けるならもう一度起動"
-      fi
+      notify "$NAME" "${UNTIL_HIT_MSG:-時刻上限に達したため止めた（${DISPATCHED} 区切り）}"
+      exit 0
+    else
+      run_meta_finalize "${fin_conds_csv:-count_limit}"
+      update_summary_state "CONTINUE"
+      notify "$NAME" "${MAX_LIMIT} 区切り進めた。続けるならもう一度起動"
       exit 0
     fi
   fi
 
   # 4. backoff 確認
   IN_BACKOFF=0
+  BO_TS=""
   if [ -s "$DIR/backoff" ]; then
     BO_TS=$(cat "$DIR/backoff")
-    if [ "$(date +%s)" -lt "$BO_TS" ]; then
+    if [ "$(now_epoch)" -lt "$BO_TS" ]; then
       IN_BACKOFF=1
     else
       rm -f "$DIR/backoff"
+      BO_TS=""
     fi
   fi
 
@@ -2150,7 +2466,33 @@ while true; do
   if [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ]; then
     saw_idle_lane=0
     for n in $(seq 1 "$LANES"); do
-      [ "$DISPATCHED" -lt "$MAX" ] || break
+      # 複数レーン配布の途中で stop 要求や時刻期限に達したら後続レーンへ配らない
+      if [ -e "$STOPFLAG" ]; then
+        COND_MANUAL=1
+        DRAINING=1
+        [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+        [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+        break
+      fi
+      if FTS=$(until_from_file); then
+        if [ "$(now_epoch)" -ge "$FTS" ]; then
+          COND_UNTIL=1
+          UNTIL_HIT_HM=$(head -1 "$DIR/until" | tr -cd '0-9:')
+          UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
+          rm -f "$DIR/until"
+          DRAINING=1
+          [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+          break
+        fi
+      elif [ -n "$UNTIL_TS" ] && [ "$(now_epoch)" -ge "$UNTIL_TS" ]; then
+        COND_UNTIL=1
+        UNTIL_HIT_HM="${UNTIL_HM:-${UNTIL:-}}"
+        UNTIL_HIT_MSG="${UNTIL_HIT_HM} を過ぎたので止めた（${DISPATCHED} 区切り）"
+        DRAINING=1
+        [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+        break
+      fi
+      count_limit_reached && break
       [ -z "${LANE_PID[$n]:-}" ] || continue
       saw_idle_lane=1
       lane_dir="$DIR/lanes/$n"
@@ -2158,6 +2500,8 @@ while true; do
       # HOLD（保護中）があれば片付けず、新しく配らずに止める
       if [ -f "$lane_dir/HOLD" ] || [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
         STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+        COND_SAFETY="$STOP_REASON"
+        COND_SAFETY_CODE="hold"
         STOP_EXIT=2
         DRAINING=1
         notify "$NAME" "$STOP_REASON"
@@ -2169,6 +2513,8 @@ while true; do
         if discard_removed_lane_item "$n"; then
           if [ -f "$lane_dir/HOLD" ] || [ "$(cat "$lane_dir/phase" 2>/dev/null)" = "held" ]; then
             STOP_REASON="STOP: レーン$n に HOLD がある（$lane_dir/HOLD を確認して片付けてから再開）"
+            COND_SAFETY="$STOP_REASON"
+            COND_SAFETY_CODE="hold"
             STOP_EXIT=2
             DRAINING=1
             notify "$NAME" "$STOP_REASON"
@@ -2181,7 +2527,18 @@ while true; do
           if [ "$resume_ph" = "reviewing" ] || [ "$resume_ph" = "review_fixing" ] || [ "$resume_ph" = "review_stopped" ] || [ "$resume_ph" = "merging" ]; then
             resume_mode=merge_only
           fi
-          DISPATCHED=$((DISPATCHED + 1))
+          if [ -e "$STOPFLAG" ]; then
+            COND_MANUAL=1
+            DRAINING=1
+            [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+            [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+            break
+          fi
+          prev_disp_run=$(cat "$lane_dir/dispatched_run_id" 2>/dev/null)
+          if [ "$prev_disp_run" != "$RUN_ID" ]; then
+            DISPATCHED=$((DISPATCHED + 1))
+            printf "%s\n" "$RUN_ID" > "$lane_dir/dispatched_run_id"
+          fi
           run_lane_worker "$n" "$resume_mode" &
           w_pid=$!
           LANE_PID[$n]=$w_pid
@@ -2206,9 +2563,24 @@ while true; do
       fi
 
       case "$sel_st" in
+        stopped)
+          COND_MANUAL=1
+          DRAINING=1
+          [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+          [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+          break ;;
         pick)
+          if [ -e "$STOPFLAG" ]; then
+            with_lock "$DIR/lock" clear_lane_files "$lane_dir"
+            COND_MANUAL=1
+            DRAINING=1
+            [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+            [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+            break
+          fi
           LAST_BARRIER_KEY=""
           DISPATCHED=$((DISPATCHED + 1))
+          printf "%s\n" "$RUN_ID" > "$lane_dir/dispatched_run_id"
           run_lane_worker "$n" fresh &
           w_pid=$!
           LANE_PID[$n]=$w_pid
@@ -2216,6 +2588,10 @@ while true; do
         done)
           LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
+            fin_c="done"
+            count_limit_reached && fin_c="${fin_c},count_limit"
+            [ -n "$UNTIL_TS" ] && [ "$(now_epoch)" -ge "$UNTIL_TS" ] && fin_c="${fin_c},until_limit"
+            run_meta_finalize "$fin_c"
             update_summary_state "DONE"
             notify "$NAME" "全部終わった"
             exit 0
@@ -2224,6 +2600,7 @@ while true; do
         blocked)
           LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
+            run_meta_finalize "blocked" "配れる項目がない（依存の輪・書き誤り）"
             update_summary_state "STOP: 配れる項目がない（依存の輪・書き誤り）"
             notify "$NAME" "止まった：配れる項目がない（依存の輪・書き誤り）"
             exit 2
@@ -2232,6 +2609,8 @@ while true; do
         error)
           LAST_BARRIER_KEY=""
           STOP_REASON="STOP: 次の項目の選定（select-item）が失敗した"
+          COND_SAFETY="$STOP_REASON"
+          COND_SAFETY_CODE="safety_stop"
           STOP_EXIT=2
           DRAINING=1
           notify "$NAME" "止まった：次の項目の選定（select-item）が失敗した"
@@ -2277,12 +2656,13 @@ while true; do
     [ "$saw_idle_lane" -eq 0 ] && LAST_BARRIER_KEY=""
   fi
 
-  # 6. $DIR/state の要約を書く
+  # 6. $DIR/state の要約と run.json を書く
   if [ "$DRAINING" -eq 1 ] && [ -n "$STOP_REASON" ] && [ "$STOP_REASON" != "CONTINUE" ]; then
     update_summary_state "$STOP_REASON"
   else
     update_summary_state "RUNNING"
   fi
+  run_meta_heartbeat
 
   refresh_now
   # 子がすぐ終わっているかチェックしつつ POLL_INTERVAL 秒待つ

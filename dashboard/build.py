@@ -46,7 +46,12 @@ def item_id_of(line):
 def relay_usage(relay_dir):
     p = f'{relay_dir}/usage.tsv'
     # 区切りの行だけ（レビューを呼ばなかった印「。⚠ …」はタブのない行で足される）
-    rows = [r for r in (l.split('\t') for l in open(p).read().splitlines()[1:]) if len(r) >= 9] if os.path.exists(p) else []
+    if os.path.exists(p):
+        with open(p, encoding='utf-8', errors='replace') as f:
+            raw_lines = f.read().splitlines()[1:]
+        rows = [r for r in (l.split('\t') for l in raw_lines) if len(r) >= 9]
+    else:
+        rows = []
     by_item = {}
     for r in rows:
         by_item[r[1]] = by_item.get(r[1], 0) + float(r[4])
@@ -145,6 +150,7 @@ def main(name):
     nxt, done, stopped = queue_sections(relay_dir)
     running = running_items(relay_dir)
     nxt_waiting = queue_view.waiting_next(nxt, running)
+    inbox_pending = sorted(glob.glob(f'{relay_dir}/inbox/*.md'))
     n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
     talk = estimate(relay_dir, cfg.get('claude_projects', []))
     code_paths = cfg.get('code_paths', 'src tests')
@@ -215,13 +221,36 @@ function setKpi(id,val){{
 function renderNow(){{
   const d=window.RELAY_NOW; if(!d) return;
   const age=Math.floor(Date.now()/1000-d.at_epoch);
-  let h='<p><small>'+esc(d.at)+' 時点（'+(age<90?age+'秒前':Math.floor(age/60)+'分前')+'）';
-  if(age>180&&d.running_pid) h+=' ⚠ 更新が止まっている。ループが落ちたかもしれない（agent-relay {e(name)} status で確かめる）';
-  h+='</small></p><p>ループ：'+(d.running_pid?'<span class="t ok">動いている</span>':'<span class="t ng">止まっている</span>');
-  if(d.state&&d.state[0]&&d.state[0]!=='RUNNING') h+=' '+esc(d.state[0]);
-  if(d.stop_requested) h+=' <span class="t mid">止める指示あり（区切りの切れ目で止まる）</span>';
-  if(d.backoff_min) h+=' <span class="t mid">使用量の上限の待ち：あと'+d.backoff_min+'分</span>';
+  const staleSec=d.stale_sec||180;
+  let st=d.status||(d.running_pid?'RUNNING':((d.state&&d.state[0]&&d.state[0].startsWith('DONE'))?'DONE':'STOPPED'));
+  const labels={{RUNNING:'作業中',WAITING:'待機中',RECOVERING:'復旧中',STOPPED:'停止',DONE:'完了',UNKNOWN:'確認不能'}};
+  const isActive=(st==='RUNNING'||st==='WAITING'||st==='RECOVERING');
+  const stale=isActive&&age>staleSec;
+  if(stale) st='UNKNOWN';
+  const badgeCls=st==='RUNNING'?'ok':st==='DONE'?'ok':(st==='WAITING'||st==='RECOVERING'||st==='UNKNOWN')?'mid':'ng';
+  const stLabel=labels[st]||st;
+  let h='<p><small>集計時点：'+esc(d.at)+'（'+(age<90?age+'秒前':Math.floor(age/60)+'分前')+'）';
+  if(stale) h+=' ⚠ 更新が途絶えているため確認不能に切り替え（agent-relay {e(name)} status で実プロセスを確認）';
+  h+='</small></p><p>状態：<span class="t '+badgeCls+'">'+esc(st)+'（'+esc(stLabel)+'）</span>';
+  if(!stale&&d.stopping_in_progress) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
+  else if(!stale&&d.stop_requested&&isActive) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
+  if(!stale&&d.backoff_min&&st!=='DONE'&&st!=='STOPPED') h+=' <span class="t mid">待機：あと'+d.backoff_min+'分</span>';
+  if(d.coordinator_alive!=null){{
+    h+=' <small>取りまとめ：'+(stale?'確認不能':(d.coordinator_alive?'生存（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
+  }}
   h+='</p>';
+  const meta=[];
+  if(d.run_id) meta.push('実行ID：'+d.run_id);
+  if(d.condition) meta.push('条件：'+d.condition);
+  if(d.started_at) meta.push('開始：'+d.started_at);
+  if(d.updated_at) meta.push('最終更新：'+d.updated_at);
+  if(d.recovery_attempts>0||st==='RECOVERING') meta.push('復旧回数：'+d.recovery_attempts+'回'+(d.next_recovery_at&&!stale?'（次回 '+d.next_recovery_at+'）':''));
+  if(d.wait_until_at&&!stale&&st==='WAITING') meta.push('次回試行：'+d.wait_until_at+(d.wait_reason?'（'+d.wait_reason+'）':''));
+  if((st==='STOPPED'||st==='DONE'||st==='UNKNOWN')&&d.stop_reason) meta.push('理由：'+d.stop_reason);
+  if(typeof d.queue_stopped_count==='number') meta.push('保留：'+d.queue_stopped_count+'件');
+  if(d.inbox_desc) meta.push('受信箱：'+d.inbox_desc);
+  if(meta.length) h+='<p><small>'+meta.map(esc).join(' ／ ')+'</small></p>';
+  if(d.state&&d.state[0]&&d.state[0]!=='RUNNING'&&st!=='DONE') h+='<p><small>state：'+esc(d.state[0])+'</small></p>';
   if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
   for(const l of d.lanes){{
     h+='<div class="c lane"><b style="font-size:15px">レーン'+l.n+'：'+esc(l.item||'空き')+'</b> ';
@@ -261,12 +290,13 @@ function renderNow(){{
   }}
   if(Array.isArray(d.queue_stopped)) renderQueueList(document.getElementById('queue-stopped'),d.queue_stopped);
   if(typeof d.queue_done_count==='number') setKpi('kpi-queue-done',d.queue_done_count);
+  if(typeof d.inbox_count==='number') setKpi('kpi-inbox',d.inbox_count);
 }}
 function loadNow(){{
   const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
-  s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>s.remove(); document.body.appendChild(s);
+  s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>{{renderNow(); s.remove()}}; document.body.appendChild(s);
 }}
-loadNow(); setInterval(loadNow,30000);
+loadNow(); setInterval(loadNow,30000); setInterval(renderNow,15000);
 // 隠した前の行を出す・また隠す（押すたびに切り替える）
 function unfold(b){{
   const rows=b.closest('.fold').querySelectorAll('[data-fold]'); const open=rows.length&&rows[0].hidden;
@@ -290,6 +320,7 @@ document.addEventListener('click',ev=>{{
 {req_card}
 <div class="c" id="kpi-queue-done"><b>{len(done)}</b><span>queue の済んだ区切り</span></div>
 <div class="c" id="kpi-queue-next"><b>{len(nxt_waiting)}</b><span>queue の残り</span></div>
+<div class="c" id="kpi-inbox"><b>{len(inbox_pending)}</b><span>受信箱（未処理・集計時点 {now}）</span></div>
 <div class="c"><b>{commits}</b><span>{e(code_paths)} のコミット</span></div>
 </div>
 <h2>画面・塊ごと</h2><table><tr><th></th><th>名前</th><th>状態</th><th>メモ</th></tr>{scope_rows}</table>
