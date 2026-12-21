@@ -221,6 +221,7 @@ li{{font-size:13px;margin:3px 0}} small{{color:#59636e}}
 dialog{{max-width:760px;width:90%;border:1px solid #d0d7de;border-radius:8px;padding:16px 20px}} dialog::backdrop{{background:rgba(0,0,0,.35)}}
 dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:12px}} .qid{{font-weight:600}} button.more{{margin:6px 0;font-size:12px}}
 [hidden]{{display:none!important}}
+.cond{{border:2px solid #8c959f;border-radius:6px;padding:6px 12px;margin:8px 0;background:#f6f8fa}} .cond.live{{border-color:#0969da;background:#ddf4ff}} .cond ul{{margin:4px 0 2px;padding-left:18px}} .cond li{{font-size:13px;margin:1px 0}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
@@ -248,6 +249,26 @@ function setKpi(id,val){{
   const c=document.getElementById(id); if(!c) return;
   const b=c.querySelector('b'); if(b) b.textContent=String(val);
 }}
+function renderCondition(d,live){{
+  if(!d.condition) return '';
+  const rows=[];
+  const mc=d.max_count;
+  if(mc==null) rows.push('範囲：全 queue が終わるまで');
+  else{{
+    const rem=d.remaining!=null?d.remaining:Math.max(0,mc-(d.dispatched||0));
+    rows.push('範囲：個数指定（最大 '+mc+' 区切り・残り '+rem+'・着手済み '+(d.dispatched||0)+'）');
+  }}
+  if(d.until_at||d.until_hm){{
+    let u='時刻上限：'+(d.until_at||d.until_hm)+(d.tz?' '+d.tz:'');
+    if(d.until_source==='file') u+='（untilファイルで上書き）';
+    if(mc!=null) u+='（併用：先に達した方で停止）';
+    rows.push(u);
+  }} else rows.push('時刻上限：なし');
+  if(d.skip_on_stop!=null) rows.push('STOP 時：'+(d.skip_on_stop?'その項目を飛ばして次へ進む':'止まる（項目を飛ばさない）'));
+  if(d.mode) rows.push('起動方式：'+(d.mode==='service'?'常駐サービス':d.mode==='direct'?'直接起動':d.mode));
+  const title=live?'いまの実行条件':'前回の実行条件';
+  return '<div class="cond'+(live?' live':'')+'"><b>'+title+'</b><ul>'+rows.map(r=>'<li>'+esc(r)+'</li>').join('')+'</ul></div>';
+}}
 function renderNow(){{
   const d=window.RELAY_NOW; if(!d) return;
   const age=Math.floor(Date.now()/1000-d.at_epoch);
@@ -269,9 +290,9 @@ function renderNow(){{
     h+=' <small>実行管理：'+(stale?'確認不能':(d.coordinator_alive?'稼働中（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
   }}
   h+='</p>';
+  h+=renderCondition(d,isActive&&!stale);
   const meta=[];
   if(d.run_id) meta.push('実行ID：'+d.run_id);
-  if(d.condition) meta.push('条件：'+d.condition);
   if(d.started_at) meta.push('開始：'+d.started_at);
   if(d.updated_at) meta.push('最終更新：'+d.updated_at);
   if(d.recovery_attempts>0||st==='RECOVERING') meta.push('復旧回数：'+d.recovery_attempts+'回'+(d.next_recovery_at&&!stale?'（次回 '+d.next_recovery_at+'）':''));

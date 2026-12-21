@@ -192,7 +192,7 @@ small{{color:#59636e}} a{{color:#0969da}}
 <p><small>集計時点：{e(snap.get("at") or "-")}（{e(note)}）</small></p>
 <p>状態：<span class="t {cls}">{e(st)}（{e(st_label)}）</span>
 {(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}</p>
-<p><small>実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
+<p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
 <h2>レーン</h2>{lanes_html}
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>

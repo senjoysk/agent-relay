@@ -210,17 +210,69 @@ def current_login_session():
     return ''
 
 
-def format_condition(max_count, dispatched, until_hm):
+def tz_label(dt):
+    """ローカルTZの略称+UTCオフセット（例：JST +09:00）。略称が取れなければオフセットだけ"""
+    try:
+        d = dt.astimezone()
+        off = d.utcoffset() or datetime.timedelta(0)
+        mins = int(off.total_seconds() // 60)
+        sign = '+' if mins >= 0 else '-'
+        mins = abs(mins)
+        offs = f'{sign}{mins // 60:02d}:{mins % 60:02d}'
+        name = d.tzname() or ''
+        return f'{name} {offs}'.strip()
+    except (OverflowError, OSError, ValueError):
+        return ''
+
+
+def until_file_limit(relay_dir):
+    """案件フォルダの until（HH:MM）を bin/agent-relay の until_from_file と同じ基準で読む：
+    書いた時刻（mtime）のあとで最初に来るその時刻の epoch。無効・空なら None"""
+    path = f'{relay_dir}/until'
+    try:
+        if os.path.getsize(path) <= 0:
+            return None
+        base = int(os.stat(path).st_mtime)
+    except OSError:
+        return None
+    first = read(path, '').split('\n', 1)[0]
+    hm = re.sub(r'[^0-9:]', '', first)
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', hm)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    cand = datetime.datetime.fromtimestamp(base).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    ts = int(cand.timestamp())
+    if ts <= base:
+        ts = int((cand + datetime.timedelta(days=1)).timestamp())
+    return f'{hh:02d}:{mm:02d}', ts
+
+
+def format_condition(max_count, dispatched, until_hm, until_at=None, tz=None, until_source=None):
     parts = []
     if max_count is None:
-        parts.append('件数上限なし')
+        parts.append('全 queue が終わるまで')
     else:
-        parts.append(f'最大 {max_count} 区切り（消化 {dispatched}/{max_count}）')
-    if until_hm:
-        parts.append(f'時刻上限 {until_hm}')
+        try:
+            remaining = max(0, int(max_count) - int(dispatched or 0))
+        except (TypeError, ValueError):
+            remaining = '不明'
+        parts.append(f'個数指定：最大 {max_count} 区切り（残り {remaining}・着手済み {dispatched}）')
+    if until_at:
+        t = f'時刻上限 {until_at}' + (f' {tz}' if tz else '')
+        if until_source == 'file':
+            t += '（untilファイルで上書き）'
+        parts.append(t)
+    elif until_hm:
+        parts.append(f'時刻上限 {until_hm}' + (f' {tz}' if tz else ''))
     else:
         parts.append('時刻上限なし')
-    return '・'.join(parts)
+    text = '・'.join(parts)
+    if max_count is not None and (until_at or until_hm):
+        text += '（併用：先に達した方で停止）'
+    return text
 
 
 def newest_log(relay_dir, n):
@@ -576,6 +628,29 @@ def snapshot(relay_dir, now=None):
     max_count = meta.get('max_count') if meta else None
     dispatched = int(meta.get('dispatched', 0) or 0) if meta else 0
     until_hm = meta.get('until_hm') if meta else None
+    until_ts = meta.get('until_ts') if meta else None
+    until_source = (meta.get('until_source') or ('arg' if until_hm else None)) if meta else None
+    if status in ('RUNNING', 'WAITING', 'RECOVERING'):
+        # 実行中は案件フォルダの until が有効なら、実効の時刻上限として優先する
+        f_lim = until_file_limit(relay_dir)
+        if f_lim:
+            until_hm, until_ts = f_lim
+            until_source = 'file'
+    until_at = None
+    if isinstance(until_ts, (int, float)) and not isinstance(until_ts, bool):
+        try:
+            udt = datetime.datetime.fromtimestamp(int(until_ts))
+            until_at = udt.strftime('%Y-%m-%d %H:%M')
+            if until_hm and re.fullmatch(r'\d{1,2}:\d{2}', str(until_hm)) and udt.strftime('%H:%M') != '%02d:%s' % (int(str(until_hm).split(':')[0]), str(until_hm).split(':')[1]):
+                # 停止時に until_hm だけ更新され until_ts が古いままのとき：実際の上限と食い違う日付は出さない
+                until_at = None
+                until_ts = None
+        except (OverflowError, OSError, ValueError):
+            until_ts = None
+    else:
+        until_ts = None
+    tz = tz_label(datetime.datetime.fromtimestamp(until_ts) if until_ts else now)
+    remaining = max(0, max_count - dispatched) if isinstance(max_count, int) and not isinstance(max_count, bool) else None
 
     return {
         'at': now.strftime('%Y-%m-%d %H:%M:%S'),
@@ -591,7 +666,14 @@ def snapshot(relay_dir, now=None):
         'max_count': max_count,
         'dispatched': dispatched,
         'until_hm': until_hm,
-        'condition': format_condition(max_count, dispatched, until_hm) if meta else None,
+        'until_ts': until_ts,
+        'until_at': until_at,
+        'until_source': until_source,
+        'remaining': remaining,
+        'tz': tz,
+        'skip_on_stop': meta.get('skip_on_stop') if meta else None,
+        'mode': meta.get('mode') if meta else None,
+        'condition': format_condition(max_count, dispatched, until_hm, until_at, tz, until_source) if meta else None,
         'running_pid': running_pid,
         'coordinator_alive': bool(coord_pid),
         'service_alive': bool(svc_pid),
