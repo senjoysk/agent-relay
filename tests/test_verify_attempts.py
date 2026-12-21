@@ -74,9 +74,9 @@ other_lane_has_fix_priority() { return 1; }
         cmd = 'echo run >> "$DIR/count"; echo "compile error" >&2; exit 1'
         runs = {}
         for policy in ('legacy', 'transient'):
-            (self.root/'count').unlink(missing_ok=True)
+            before = self.count_runs()
             self.assertEqual(self.run_check(cmd, policy), 11)
-            runs[policy] = self.count_runs()
+            runs[policy] = self.count_runs() - before
             self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
             self.assertIn('compile error', (self.lane/'merge_fail_tail').read_text())
         self.assertEqual(runs, {'legacy': 2, 'transient': 1})
@@ -88,7 +88,7 @@ other_lane_has_fix_priority() { return 1; }
     def test_no_stale_verify_out_when_not_recorded(self):
         """記録前に失敗したとき、過去の verify.out を今回の失敗として渡さず、検証も流さない。"""
         (self.lane/'verify.out').write_text('OLD FAILURE\n')
-        (self.lane/'item').unlink()
+        (self.lane/'item').rename(self.lane/'item.off')
         for policy in ('legacy', 'transient'):
             self.assertEqual(self.run_check('echo run >> "$DIR/count"', policy), 11)
             self.assertFalse((self.lane/'verify.out').exists())
@@ -100,8 +100,15 @@ other_lane_has_fix_priority() { return 1; }
         """検証後の verify.out 保存に失敗しても、成功扱い・流し直しをしない。"""
         cmd = 'echo run >> "$DIR/count"; ln -s /nonexistent/x "$DIR/lanes/1/verify.out"'
         for policy in ('legacy', 'transient'):
-            (self.root/'count').unlink(missing_ok=True)
-            (self.lane/'verify.out').unlink(missing_ok=True)
+            before = self.count_runs()
             self.assertEqual(self.run_check(cmd, policy), 11)
-            self.assertEqual(self.count_runs(), 1)
+            self.assertEqual(self.count_runs() - before, 1)
             self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
+
+    def test_previous_output_is_moved_not_deleted(self):
+        (self.lane/'verify.out').write_text('OLD\n')
+        self.assertEqual(self.run_check('echo new'), 0)
+        self.assertEqual((self.lane/'verify.out').read_text(), 'new\n')
+        folder,=(self.root/'log').iterdir()
+        self.assertEqual((folder/'1.prev').read_text(), 'OLD\n')
+        self.assertEqual(oct(folder.stat().st_mode & 0o777), '0o700')
