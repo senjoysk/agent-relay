@@ -104,7 +104,7 @@ agent-relay demo unregister
 出力の見直しのたびにテストやビルドを流し直さないための、言語非依存の軽量CLI（Python 3 標準ライブラリのみ）。
 
 ```
-bin/relay-check run COMMAND [ARGS...]                       # シェルを通さず1回だけ実行。毎回実行する（結果の再利用はしない）
+bin/relay-check run COMMAND [ARGS...]                       # シェルを通さず1回だけ実行。既定は毎回実行（再利用は下の lint の opt-in だけ）
 bin/relay-check show [ID] [--tail N] [--grep PATTERN]       # 保存ログを読むだけ（何も実行しない）
 ```
 
@@ -115,8 +115,30 @@ bin/relay-check show [ID] [--tail N] [--grep PATTERN]       # 保存ログを読
 - 計測メタ（Q71・Q72 以降の集計用）：`run` のメタに固定語の `kind`（test|build|lint|other。引数の文字列は残さない）、`cwd_id`（絶対位置）・`cwd_rel_id`（worktree からの相対位置）のダイジェスト、`input_state`（unset|match|failed|invalid|changed）、`input_id`（match のときだけ）、`judge_seconds`（入力判定にかかった秒）を足す。**既定は何も走査しない**（`input_state=unset`・0秒）。案件が `RELAY_CHECK_INPUT_ID_CMD`（agent-relay の config か環境。worktree で実行・英数字と `._:-` の128字まで・非秘密・30秒以内・コマンド本体は記録しない）を明示したときだけ、検証の前後に1回ずつ実行し、**両方成功して同じ値のときだけ `match`**。契約：その値は検証が読む入力（ソース・依存・設定・環境のうち結果に効くもの。例：それらを含むツリーのハッシュ）を完全に表すこと。失敗・形式違反・前後で変化・未設定は「不明」で、同じコミットだけで同一扱いにしない。`run` は常に検証を1回起動し、出口・要約（`OK id=… exit=0 秒数`）は変えない。限界：識別子が完全かどうかは案件側の責任。
 - 履歴（Q71）：agent-relay は項目の開始時、work を空にする前に `relay-check archive <項目> <案件>/log/relay-check-history` を1回呼び、前の項目の完了済みの実行メタ（ホワイトリストの項目のみ・生の引数・パス・コマンドなし）を `<項目>.jsonl`（0600・フォルダ0700）へ追記する。ID単位で重複を除き、未完了は含めず、旧版の記録（計測項目なし）は `schema=1`、新しい記録は `schema=2` で区別する。失敗しても項目は止めない。限界：保存は「同じレーンで次の項目が始まるとき」なので、各レーンの最新項目は次の開始まで work に残る（集計側は work も読むか判断する）。項目名の印は `<レーン>/relay_item`（work の外）。メタの値は固定形式だけ写す。`seconds` に判定時間は含まれず、`judge_seconds` は別。`kind` は先頭語と代表的なサブコマンドによるヒューリスティック（`./gradlew test`・`uv run pytest` 等は other）。入力判定コマンドは別セッションで新規に起動し30秒で孫ごと停止する。
 - 計測の採否基準：合成入力で 一致・不明（未設定/失敗/形式違反/変更）・別worktree/cwd・旧版互換 を区別でき、検証の起動数が増えないこと。`bin/relay-check run python3 -I tests/test_relay_check_meta.py`（スタブ・一時領域のみ）。電力は測っていない（不明）。
-- 処理効率の集計（Q72・`bin/relay-efficiency update <案件>/log`）：ローカルだけ・常駐も AI 起動も自動介入もしない。`refresh_dashboard`（区切り終了時など）の中で build.py の前に1回走り、`<案件>/log/efficiency/summary.json`（数と秒だけ・0600）を更新する。入力は上の `relay-check-history/<Q>.jsonl` と、検証の `verify-L*/*.meta`（`item=` があれば項目に結ぶ。無い旧記録は項目「?」）。新規分だけ：履歴は項目ファイルの（サイズ, 更新時刻）が同じなら読まず、変わった項目だけファイル全体から数え直して置き換える（足し込まない＝二重集計なし）。検証の記録は数えた印にあるものを読まない。flock と一時ファイル→置き換えで並列でも安全。dashboard は `dashboard/efficiency_view.py` が summary.json を読むだけ（項目・件数・秒数）。区別する3種：**全体再試行**（検証コマンド全体の2回目以降の試行）、**同一条件の反復**（同じ項目・worktree・cwd・コマンド・revision・前後で一致した入力IDの relay-check 実行の2回目以降。入力IDなし・旧履歴は「判定不能」で、同じ revision だけでは数えない）、**ビルド失敗後のテスト候補**（同じ worktree・cwd で直前のビルドが失敗し、revision が同じで双方未コミット変更なし、または入力IDが一致のテスト。それ以外は判定不能。目的や依存は不明なので候補どまり）。秒は実際に使った時間で、**節約は別で常に未測定**（実行を省く機能はまだない）。記録なし（集計がない／対象がない）・判定不能・0件は別の表示。限界：履歴は次の項目の開始時にしか保存されないため最新項目は次まで含まれない（Q76）／検証の項目別は `item=` のある新しい記録だけ／電力は測っていない（不明）。テスト：`bin/relay-check run python3 -I tests/test_relay_efficiency.py`（合成データ・一時領域のみ。既知値・旧履歴・欠損・二重集計・並列・新規分だけ読む・生の値を出さない）。実測（150項目×60行、スタブ）：初回0.07秒、2回目は履歴を読まず0.00秒。
+- 処理効率の集計（Q72・`bin/relay-efficiency update <案件>/log`）：ローカルだけ・常駐も AI 起動も自動介入もしない。`refresh_dashboard`（区切り終了時など）の中で build.py の前に1回走り、`<案件>/log/efficiency/summary.json`（数と秒だけ・0600）を更新する。入力は上の `relay-check-history/<Q>.jsonl` と、検証の `verify-L*/*.meta`（`item=` があれば項目に結ぶ。無い旧記録は項目「?」）。新規分だけ：履歴は項目ファイルの（サイズ, 更新時刻）が同じなら読まず、変わった項目だけファイル全体から数え直して置き換える（足し込まない＝二重集計なし）。検証の記録は数えた印にあるものを読まない。flock と一時ファイル→置き換えで並列でも安全。dashboard は `dashboard/efficiency_view.py` が summary.json を読むだけ（項目・件数・秒数）。区別する3種：**全体再試行**（検証コマンド全体の2回目以降の試行）、**同一条件の反復**（同じ項目・worktree・cwd・コマンド・revision・前後で一致した入力IDの relay-check 実行の2回目以降。入力IDなし・旧履歴は「判定不能」で、同じ revision だけでは数えない）、**ビルド失敗後のテスト候補**（同じ worktree・cwd で直前のビルドが失敗し、revision が同じで双方未コミット変更なし、または入力IDが一致のテスト。それ以外は判定不能。目的や依存は不明なので候補どまり）。秒は実際に使った時間で、**節約した秒は別で常に未測定**（起動を省くのは lint の再利用だけで、件数を示す）。記録なし（集計がない／対象がない）・判定不能・0件は別の表示。限界：履歴は次の項目の開始時にしか保存されないため最新項目は次まで含まれない（Q76）／検証の項目別は `item=` のある新しい記録だけ／電力は測っていない（不明）。テスト：`bin/relay-check run python3 -I tests/test_relay_efficiency.py`（合成データ・一時領域のみ。既知値・旧履歴・欠損・二重集計・並列・新規分だけ読む・生の値を出さない）。実測（150項目×60行、スタブ）：初回0.07秒、2回目は履歴を読まず0.00秒。
 - 実測（`tests/test_relay_check.py`・模擬の Q03 相当の失敗）：出力確認のたびに直接再実行すると起動2回、`run`＋`show`2回だと起動1回。終了値は保持。修正後の `run` は必ず起動する。電力は測っていない（不明）。
+
+#### lint の成功結果の再利用（Q74・案件ごとの opt-in・既定は無効）
+
+案件の config に次の2つを書いたときの、**引数なしの `npm run lint` だけ**が対象（`npm run lint -- …`・`pnpm lint`・テスト・ビルドは毎回実行）。
+
+```sh
+RELAY_CHECK_INPUT_ID_CMD='./scripts/lint-input-id.sh'   # ソース・lint 設定・依存まで含む完全な入力を表す短いIDを出す
+RELAY_CHECK_LINT_REUSE=1                                # lint（pre/post スクリプト含む）に副作用がないと保証する
+```
+
+```console
+$ relay-check run npm run lint     # 1回目：実行
+OK id=20261222T010000Z-1a2b3c exit=0 8.2s warn=1
+$ relay-check run npm run lint     # 条件が同じ2回目：起動しない（警告の表示・show・終了値は同じ）
+OK id=20261222T010100Z-4d5e6f exit=0 0.0s reused=20261222T010000Z-1a2b3c warn=1
+$ RELAY_CHECK_LINT_REUSE=0 relay-check run npm run lint   # 必ず実行したいとき
+```
+
+- 再利用する条件（すべて）：直近の同じ lint（同じ cwd）が正常終了／同じ項目（`<レーン>/relay_item`）・案件・レーン・worktree・cwd・HEAD・`git diff HEAD` と未追跡ファイルの内容・入力ID（直近の実行は前後で一致）と生成コマンド・`package.json`・ロックファイルと `node_modules/.package-lock.json`・`.npmrc`・npm と node の実体と `node --version`・環境変数（`_`・`SHLVL`・`OLDPWD`・`PWD` 以外）・コマンド／記録と保存ログが非公開の通常ファイルで、ダイジェストが一致し、失敗らしい行がない。
+- 実行する（不明に倒す）：直近が失敗・中断・実行中（並行実行で後から失敗したものも含む）、submodule がある、読めない記録がある、項目や依存が分からない、lint・prelint・postlint に `--fix`、実行で作業ツリーが変わった、など。
+- 記録：再利用した回もログと記録を1つ作り（`reused_from` が元の実行ID）、履歴と処理効率の集計では実行に数えず「起動せず再利用 N件（判定秒）」で示す。
+- 限界：`node_modules` 内を手で書き換えた変化と、git が無視するファイル・worktree の外の入力は、入力IDが含めないと分からない。`relay-check` を通さない lint の失敗は記録に残らない。`.npmrc` 以外の npm 設定ファイル（グローバルの `etc/npmrc`・`NPM_CONFIG_USERCONFIG` の指す先）の中身は比べない。成功ログでもファイル名などに `Error` 等を含む行があると再利用しない（実行する）。ダイジェストは破損・書き換えの検出用で、同じユーザーが意図して作り直した記録は見抜けない。呼び出しごとに変わる環境変数がある環境では再利用されない（実行する）。
 
 #### 出力の直接パイプを起動前に止める hook（`bin/relay-check-hook`・案件ごとの opt-in）
 

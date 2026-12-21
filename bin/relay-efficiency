@@ -20,7 +20,7 @@
                        2回目以降に流れた回数と、その実行にかかった秒（実際に使った時間）。入力IDが不明の実行は判定不能で数えない。
   ビルド失敗後のテスト候補  同じ worktree・cwd で、直前のビルドが失敗したあとに流れたテスト。revision が同じで、
                        双方とも未コミット変更なし、または双方とも入力IDが一致のときだけ候補。それ以外は判定不能。
-「節約」は測らない（実行を省く機能はまだない）。再実行にかかった秒と節約は別の値で、節約は常に未測定。
+起動を省いた回（lint の再利用・reused_from のある記録）は実行に数えず、件数と判定秒を別に持つ。「節約」の秒は測らない。再実行にかかった秒と節約は別の値で、節約は常に未測定。
 """
 import fcntl, json, math, os, re, stat, sys, time
 from pathlib import Path
@@ -86,7 +86,8 @@ def full(r):
 def agg_hist(rows, bad):
     a = dict(runs=0, seconds=0.0, aborted=0, legacy=0, judged=0, unjudged=0, unreadable=bad,
              repeat_groups=0, repeat_runs=0, repeat_seconds=0.0,
-             bt_candidates=0, bt_seconds=0.0, bt_unknown=0, bt_with_info=0, bt_builds=0)
+             bt_candidates=0, bt_seconds=0.0, bt_unknown=0, bt_with_info=0, bt_builds=0,
+             reused=0, reuse_judge_seconds=0.0)
     done = []
     for r in rows:
         if r['status'] == 'aborted':
@@ -94,6 +95,10 @@ def agg_hist(rows, bad):
         if not (num(r.get('seconds')) and num(r.get('started')) and isinstance(r.get('exit'), int)
                 and not isinstance(r.get('exit'), bool)):
             a['unreadable'] += 1; continue
+        if r.get('reused_from'):   # 起動していない（Q74）。実行・反復には数えない
+            a['reused'] += 1
+            if num(r.get('judge_seconds')): a['reuse_judge_seconds'] += r['judge_seconds']
+            continue
         a['runs'] += 1; a['seconds'] += r['seconds']
         if r.get('schema') != 2:
             a['legacy'] += 1
@@ -138,6 +143,7 @@ def agg_hist(rows, bad):
             a['bt_candidates'] += 1; a['bt_seconds'] += r['seconds']
         else:
             a['bt_unknown'] += 1
+    a['reuse_judge_seconds'] = round(a['reuse_judge_seconds'], 3)
     a['seconds'] = round(a['seconds'], 3); a['repeat_seconds'] = round(a['repeat_seconds'], 3); a['bt_seconds'] = round(a['bt_seconds'], 3)
     return a
 

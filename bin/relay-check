@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """テスト・ビルドを1回だけ実行し、全文ログを保存して後から読む軽量CLI（言語非依存）。
 
-  relay-check run COMMAND [ARGS...]   シェルを通さず1回だけ実行。毎回実行する（結果の再利用はしない）。
+  relay-check run COMMAND [ARGS...]   シェルを通さず1回だけ実行。既定は毎回実行する（再利用は下の lint の opt-in だけ）。
                                       全文ログ（標準出力・エラー）と完了メタデータを $RELAY_TMP/relay-check/<ID>/ に非公開で保存し、
                                       失敗箇所とIDを短く表示して、元の終了値を返す。
   relay-check show [ID] [--tail N] [--grep PATTERN]
@@ -12,9 +12,12 @@
 追加の計測メタ（Q71）: kind（test|build|lint|other の固定語のみ）、cwd_id/cwd_rel_id（ダイジェスト）、
 input_state（unset|match|failed|invalid|changed）、input_id（match のときだけ）、judge_seconds。
 入力識別は案件が RELAY_CHECK_INPUT_ID_CMD を明示したときだけ、実行の前後に1回ずつ走らせて一致したときだけ採る（既定は何も走査しない）。
+lint の成功結果の再利用（Q74・既定は無効）: RELAY_CHECK_LINT_REUSE=1 と RELAY_CHECK_INPUT_ID_CMD の両方を案件が明示したときの、
+引数なしの `npm run lint` だけ。指定は「この lint は副作用がなく、入力IDが依存・設定まで含む完全な入力を表す」という案件の保証。
+直近の同じ lint が正常終了し、条件がすべて一致し、記録とログが壊れていないときだけ、起動せず要約と終了値 0 を返す。
   relay-check archive ITEM DEST       agent-relay 用。完了済みの実行の軽いメタだけを DEST/<ITEM>.jsonl に非公開で追記する（重複はID単位で除外）。
 """
-import hashlib, json, os, re, resource, secrets, signal, subprocess, sys, time
+import hashlib, json, os, re, resource, secrets, shutil, signal, stat, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -281,6 +284,144 @@ def success_lines(logp):
     if rest: out.append(f'  …ほか{rest}種類。全部は show --grep warning')
     return f' warn={nwarn}', out
 
+# ---- lint の成功結果の再利用（Q74）---------------------------------------------------
+# 判定できないもの（例外・欠け・上限超え）はすべて「実行する」に倒す。
+REUSE_ENV = 'RELAY_CHECK_LINT_REUSE'
+REUSE_ARGV = ['npm', 'run', 'lint']
+REUSE_LOG_MAX = 8_000_000
+UNTRACKED_MAX_FILES, UNTRACKED_MAX_BYTES = 2000, 64_000_000
+ENV_IGNORE = ('_', 'SHLVL', 'OLDPWD', 'PWD')   # 呼び方で変わる値。cwd は別に比べる
+SEAL_FIELDS = ('id', 'status', 'exit', 'project', 'lane', 'worktree', 'item', 'commit', 'argv_digest', 'cwd_id',
+               'input_state', 'input_id', 'started', 'reuse_key', 'log_sha', 'log_size', 'reused_from')
+
+def git_bytes(top, *args):
+    return subprocess.run(['git', *args], cwd=top, check=True, capture_output=True, timeout=30).stdout
+
+def file_digest(path, missing_ok=False):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        if missing_ok: return None
+        raise
+    if not stat.S_ISREG(st.st_mode) or st.st_size > UNTRACKED_MAX_BYTES:
+        raise ValueError('not a small regular file')
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+def relay_item():
+    """agent-relay が work の隣に書く今の項目番号。無ければ不明（例外）。"""
+    v = (Path(os.environ['RELAY_TMP']).parent/'relay_item').read_text().strip()
+    if not ITEM_RE.match(v): raise ValueError('unknown item')
+    return v
+
+def lint_key(ctx, input_id):
+    """(項目, 再利用条件すべてのダイジェスト)。1つでも確定できなければ例外。"""
+    top, cwd = Path(ctx['top']).resolve(), Path.cwd().resolve()
+    if cwd != top and top not in cwd.parents: raise ValueError('cwd outside worktree')
+    dirs = [cwd]
+    while dirs[-1] != top: dirs.append(dirs[-1].parent)
+    scripts = json.loads((cwd/'package.json').read_text())['scripts']
+    for name in ('prelint', 'lint', 'postlint'):
+        body = scripts[name] if name == 'lint' else scripts.get(name, '')
+        if not isinstance(body, str) or '--fix' in body: raise ValueError('lint script')
+    # 依存: ロックファイルと、実際に入っているものの記録（node_modules/.package-lock.json）の両方が要る
+    deps = None
+    for d in dirs:
+        locks = [d/n for n in ('package-lock.json', 'npm-shrinkwrap.json') if (d/n).is_file()]
+        if locks:
+            deps = [str(d), [file_digest(x) for x in locks], file_digest(d/'node_modules/.package-lock.json')]
+            break
+    if deps is None: raise ValueError('unknown dependencies')
+    tools = []
+    for name in ('npm', 'node'):
+        p = os.path.realpath(shutil.which(name) or '')
+        st = os.stat(p)
+        if not stat.S_ISREG(st.st_mode): raise ValueError('tool')
+        tools.append([p, st.st_size, st.st_mtime_ns, st.st_mode])
+    if any(e.startswith(b'160000 ') for e in git_bytes(top, 'ls-files', '-s', '-z').split(b'\0')):
+        raise ValueError('submodule')   # 中の変更は diff・未追跡の一覧に出ない
+    node = subprocess.run(['node', '--version'], cwd=cwd, check=True, capture_output=True, timeout=10).stdout.decode().strip()
+    if not node: raise ValueError('node version')
+    tools.append(node)
+    untracked, total = [], 0
+    names = [n for n in git_bytes(top, 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0') if n]
+    if len(names) > UNTRACKED_MAX_FILES: raise ValueError('too many untracked files')
+    for n in sorted(names):
+        p = top/os.fsdecode(n)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            untracked.append([os.fsdecode(n), 'link', os.readlink(p), file_digest(p)]); continue
+        total += st.st_size
+        if total > UNTRACKED_MAX_BYTES: raise ValueError('untracked files too large')
+        untracked.append([os.fsdecode(n), st.st_mode, file_digest(p)])
+    item = relay_item()
+    parts = dict(
+        item=item, project=ctx['project'], lane=ctx['lane'], worktree=str(top), cwd=str(cwd), argv=REUSE_ARGV,
+        revision=git_bytes(top, 'rev-parse', 'HEAD').decode().strip(),
+        diff=hashlib.sha256(git_bytes(top, 'diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv')).hexdigest(),
+        untracked=untracked, package=file_digest(cwd/'package.json'), deps=deps, tools=tools,
+        npmrc=[file_digest(d/'.npmrc', missing_ok=True) for d in dirs + [Path.home()]],
+        env=sorted((k, v) for k, v in os.environ.items() if k not in ENV_IGNORE),
+        input_cmd=os.environ.get('RELAY_CHECK_INPUT_ID_CMD', ''), input_id=input_id)
+    return item, digest(json.dumps(parts, sort_keys=True))
+
+def seal_of(m):
+    return digest(json.dumps([m.get(k) for k in SEAL_FIELDS], sort_keys=True))
+
+def read_private(p, limit):
+    """自分だけが読み書きできる通常ファイルを読む。リンク・他の権限・上限超えは例外。"""
+    fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > limit:
+            raise ValueError('unsafe file')
+        return f.read()
+
+def healthy_log(logp):
+    """(ダイジェスト, 本文)。終了値 0 でも失敗らしい行があるログは使わない。"""
+    data = read_private(logp, REUSE_LOG_MAX)
+    if scan_log(logp)[3]: raise ValueError('failure lines in log')
+    return hashlib.sha256(data).hexdigest(), data
+
+def find_reusable(ctx, own, meta, item, key):
+    """直近の同じ lint（同じ cwd）が使えるときだけ (meta, ログ本文)。それより古い成功は使わない。"""
+    same = []
+    for d in ctx['store'].iterdir():
+        if not ID_RE.match(d.name) or d.name == own: continue
+        m = read_meta(d)
+        if not isinstance(m, dict): return None   # 読めない記録があると直近の失敗を否定できない
+        if (in_scope(ctx, m) and m.get('argv_digest') == meta['argv_digest'] and m.get('cwd_id') == meta['cwd_id']):
+            same.append((float(m['started']), d.name, d, m))
+    if not same: return None
+    started, name, d, m = max(same, key=lambda e: e[:2])
+    for _, _, _, o in same:   # 先に始まって後から失敗した（または終わっていない）並行実行も直近の失敗として扱う
+        ok = o.get('status') == 'done' and o.get('exit') == 0
+        if not ok and not float(o.get('finished', float('inf'))) <= started: return None
+    if not (m.get('id') == name and m.get('status') == 'done' and type(m.get('exit')) is int and m['exit'] == 0
+            and m.get('input_state') == 'match' and m.get('item') == item and m.get('reuse_key') == key
+            and m.get('seal') == seal_of(m)):
+        return None
+    st = d.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077: return None
+    read_private(d/'meta.json', META_MAX)
+    sha, data = healthy_log(d/'log')
+    if sha != m.get('log_sha') or len(data) != m.get('log_size'): return None
+    return m, data
+
+def reuse_run(d, meta, src, data, item, key, input_id, judge):
+    """起動せずに今回の実行記録を作る（show・履歴はこの記録を読む）。"""
+    meta = dict(meta)   # 途中で失敗しても、実行に戻る側の meta は変えない
+    fd = os.open(d/'log', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    meta.update(status='done', exit=0, seconds=0.0, child_cpu_seconds=0.0, finished=time.time(),
+                input_state='match', input_id=input_id, judge_seconds=round(judge, 3), item=item, reuse_key=key,
+                log_sha=hashlib.sha256(data).hexdigest(), log_size=len(data),
+                reused_from=src.get('reused_from') or src['id'])
+    meta['seal'] = seal_of(meta)
+    write_meta(d, meta)
+    return meta
+
 def cmd_run(argv):
     if not argv:
         die('使い方: relay-check run COMMAND [ARGS...]')
@@ -297,6 +438,28 @@ def cmd_run(argv):
                 started=time.time())
     in_state, in_before, judge = probe_input(ctx['top'])   # 未設定なら走査しない。実行前の判定
     write_meta(d, meta)
+    reuse = None   # 再利用の opt-in の対象で、条件を確定できたときだけ (項目, ダイジェスト)
+    if os.environ.get(REUSE_ENV) == '1' and argv == REUSE_ARGV and in_state == 'pending':
+        t = time.monotonic()
+        hit = None
+        try:
+            reuse = lint_key(ctx, in_before)
+            hit = find_reusable(ctx, rid, meta, *reuse)
+        except Exception:
+            hit = None   # 不明は実行
+        judge += time.monotonic() - t
+        if hit:
+            try:
+                meta = reuse_run(d, meta, *hit, *reuse, in_before, judge)
+            except Exception:   # 再利用の記録を作れないときは、書きかけのログをよけて実行する
+                if os.path.lexists(logp): os.replace(logp, d/'log.stale')
+                hit = None
+        if hit:
+            w, wl = success_lines(logp)
+            print(f'OK id={rid} exit=0 0.0s reused={meta["reused_from"]}{w}')
+            for l in wl:
+                print(l)
+            return 0
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
     code = None
@@ -331,6 +494,15 @@ def cmd_run(argv):
             meta.update(input_state=st, judge_seconds=round(judge, 3))
             if st == 'match': meta['input_id'] = iid
             write_meta(d, meta)
+            if reuse and st == 'match' and code == 0:
+                t = time.monotonic()
+                # 実行の前後で条件が同じ（作業ツリーを書き換えていない）ときだけ、次の回が使える印を付ける
+                if lint_key(ctx, iid) == reuse:
+                    sha, data = healthy_log(logp)
+                    meta.update(item=reuse[0], reuse_key=reuse[1], log_sha=sha, log_size=len(data))
+                meta['judge_seconds'] = round(judge + time.monotonic() - t, 3)
+                if 'reuse_key' in meta: meta['seal'] = seal_of(meta)
+                write_meta(d, meta)
         except BaseException:
             pass   # 後側の判定に失敗しても出口・要約は変えない（meta は不明のまま）
     if code == 0:
@@ -395,6 +567,7 @@ def cmd_show(argv):
         die('ログを読めません')
     print(f'relay-check: id={eid} exit={m.get("exit")} {m.get("seconds")}s commit={m.get("commit") or "-"}'
           + (' (未コミット変更あり)' if m.get('dirty') else '')
+          + (f' [再利用: 起動せず {m["reused_from"]} の結果]' if m.get('reused_from') else '')
           + (f' [この worktree の最新。ほか{n-1}件]' if rid is None and n > 1 else ''))
     if rx is not None:
         lines = [l for l in lines if rx.search(l)]
@@ -410,7 +583,7 @@ def cmd_show(argv):
 
 HIST_FIELDS = ('id', 'status', 'project', 'lane', 'worktree', 'commit', 'dirty', 'argc', 'argv_digest', 'kind',
                'cwd_id', 'cwd_rel_id', 'input_state', 'input_id', 'judge_seconds', 'exit', 'seconds',
-               'child_cpu_seconds', 'started', 'finished')
+               'child_cpu_seconds', 'started', 'finished', 'reused_from')
 HIST_MAX_RUNS = 500
 HEX16 = re.compile(r'^[0-9a-f]{16}$|^$')
 HIST_ENUM = dict(status=('done', 'aborted'), kind=('test', 'build', 'lint', 'other'),
@@ -424,7 +597,7 @@ def hist_ok(k, v):
     if k == 'input_id': return isinstance(v, str) and INPUT_ID_RE.match(v) is not None
     if k in ('project', 'lane'): return isinstance(v, str) and re.match(r'^[0-9A-Za-z._-]{0,40}$', v) is not None
     if k == 'dirty': return isinstance(v, bool)
-    if k == 'id': return isinstance(v, str) and ID_RE.match(v) is not None
+    if k in ('id', 'reused_from'): return isinstance(v, str) and ID_RE.match(v) is not None
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e12
 META_MAX = 65536
 

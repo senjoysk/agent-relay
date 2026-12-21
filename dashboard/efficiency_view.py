@@ -67,7 +67,8 @@ def render(relay_dir):
             un = int(_n(h, 'unreadable'))
             c_run = (_ks(runs, sec) if runs or not un else f'判定不能<br><small>記録が読めない</small>') \
                 + (f'<br><small>旧履歴 {int(_n(h, "legacy"))}件</small>' if _n(h, 'legacy') else '') \
-                + (f'<br><small>読めない記録 {un}件</small>' if un else '')
+                + (f'<br><small>読めない記録 {un}件</small>' if un else '') \
+                + (f'<br><small>起動せず再利用 {int(_n(h, "reused"))}件（判定{_n(h, "reuse_judge_seconds"):.1f}秒）</small>' if _n(h, 'reused') else '')
             tot['pr'] += _n(h, 'repeat_runs'); tot['ps'] += _n(h, 'repeat_seconds'); tot['uj'] += _n(h, 'unjudged')
             if not _n(h, 'judged'):
                 c_rep = f'判定不能<br><small>入力の識別子がなく、{int(_n(h, "unjudged"))}回を数えない</small>' if runs else ('判定不能' if un else '0件')
@@ -99,7 +100,7 @@ def render(relay_dir):
              f'<th>{t_rep}</th><th>{t_bt}'
              + (f'<br><small>判定不能 {int(tot["bu"])}件</small>' if tot['bu'] else '') + '</th></tr>')
     upd = s.get('updated')
-    note = ((f'集計時刻 {time.strftime("%m/%d %H:%M", time.localtime(upd))}。' if isinstance(upd, (int, float)) else '') + '件数と秒は実際に使った時間。節約は未測定（実行を省く機能はまだなく、再実行にかかった時間と同じではない）。'
+    note = ((f'集計時刻 {time.strftime("%m/%d %H:%M", time.localtime(upd))}。' if isinstance(upd, (int, float)) else '') + '件数と秒は実際に使った時間。節約は未測定（起動を省くのは opt-in の lint の再利用だけで件数を示す。再実行にかかった時間と同じではない）。'
             '全体再試行 = 検証コマンド全体の2回目以降。同一条件の反復 = 同じ項目・worktree・cwd・コマンド・revision・案件が示した入力IDのrelay-check実行の2回目以降（入力IDが不明なら判定不能で数えない）。'
             'ビルド失敗後のテスト候補 = 同じ worktree・cwd で直前のビルドが失敗し、revision・入力が変わっていないテスト（目的や依存は不明なので候補どまり）。'
             + (f'直近{MAX_ROWS}項目を表示。' if len(cells) > MAX_ROWS else ''))

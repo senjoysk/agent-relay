@@ -222,9 +222,11 @@ REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
+RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run npm run lint の成功結果の再利用を許す（lint に副作用がなく、入力IDが完全な入力を表すと案件が保証するときだけ）
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
+if [ -n "$RELAY_CHECK_LINT_REUSE" ]; then export RELAY_CHECK_LINT_REUSE; fi
 case "$VERIFY_RETRY" in
   legacy|transient) ;;
   *) echo "VERIFY_RETRY は legacy か transient を指定して" >&2; exit 2 ;;
