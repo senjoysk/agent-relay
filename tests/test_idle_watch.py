@@ -14,11 +14,8 @@ import tempfile
 import time
 import unittest
 
-for _k in [k for k in os.environ if k.startswith(("AGENT_RELAY_", "RELAY_"))]:
-    os.environ.pop(_k)
-for _k in ("IDLE_KILL_MAX", "ITEM_MAX_FAILS", "SKIP_ON_STOP", "UNTIL", "REVIEW_BACKEND"):   # 呼び出し元の agent-relay の設定も持ち込まない
-    os.environ.pop(_k, None)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
 import quiet_notify  # noqa: E402,F401
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

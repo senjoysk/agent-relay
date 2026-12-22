@@ -2,9 +2,8 @@
 import contextlib, datetime, importlib.machinery, importlib.util, io, json, os, pathlib, sys, tempfile, time, unittest
 from types import SimpleNamespace
 
-for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP")]:
-    del os.environ[_k]
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I でも読めるように
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
 import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "dashboard"))

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """クリックで関連ダッシュボードへ戻る macOS 通知ヘルパー（bin/relay-notify・AgentRelayNotifier）のテスト。"""
+import ast
 import importlib.machinery
 import importlib.util
 import json
@@ -13,8 +14,8 @@ import sys
 import tempfile
 import unittest
 
-for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL")]:
-    del os.environ[_k]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I でも読めるように
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
@@ -103,8 +104,17 @@ class NotifierUrlAndDispatchTests(unittest.TestCase):
         """親の AGENT_RELAY_* を外すテスト（agent-relay を起こすもの）は、代わりの通知アプリを必ず使う"""
         for p in sorted((ROOT / "tests").glob("test_*.py")):
             text = p.read_text(encoding="utf-8")
-            if "del os.environ[_k]" in text:
+            if "import clean_env" in text:
                 self.assertTrue("import quiet_notify" in text or "AGENT_RELAY_NOTIFIER_APP" in text, p.name)
+
+    def test_clean_env_covers_settings_passed_to_the_loop(self):
+        """relay-service がループへ渡す設定は、テストの冒頭（clean_env）で外れる"""
+        tree = ast.parse((ROOT / "bin" / "relay-service").read_text(encoding="utf-8"))
+        passed = next(ast.literal_eval(n.value) for n in tree.body
+                      if isinstance(n, ast.Assign) and n.targets[0].id == "ALLOWED_PASSTHROUGH_ENV")
+        leaked = [k for k in (*passed, "SKIP_ON_STOP", "UNTIL")
+                  if not (k.startswith(("GIT_CONFIG_", *clean_env.PREFIXES)) or k in clean_env.NAMES)]
+        self.assertEqual(leaked, [])
 
     def test_send_uses_notifier_app_when_present_and_falls_back_cleanly(self):
         with tempfile.TemporaryDirectory() as td:

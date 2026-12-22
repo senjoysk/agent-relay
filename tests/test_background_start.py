@@ -16,16 +16,8 @@ import tempfile
 import time
 import unittest
 
-# レーン内（agent-relay 配下）で流すと、親の AGENT_RELAY_*（MANAGED・RUN_ID・MAX_COUNT など）と
-# RELAY_NAME/LANE/TMP/REVIEW_EXTERNAL が子の agent-relay に漏れ、件数上限なしの管理起動になって失敗する（Q32）。
-# テストは必要な値を自分で与えるので、読み込み時に取り除く。
-# ループの設定（SKIP_ON_STOP・REVIEW_BACKEND など）も親から漏れるので取り除く。SKIP_ON_STOP=0 で起動した
-# ループのレーンでは、テスト内の start が最初の STOP で全体停止して T10・R03 が落ちる（Q107）。
-_LOOP_ENV = ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL",
-             "SKIP_ON_STOP", "UNTIL", "MAX_FAILS", "ITEM_MAX_FAILS", "IDLE_KILL", "IDLE_KILL_MAX",
-             "REVIEW_BACKEND", "CODEX_BIN", "CODEX_MODEL", "CODEX_EFFORT")
-for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in _LOOP_ENV]:
-    del os.environ[_k]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I でも読めるように
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELAY = ROOT / "bin" / "agent-relay"
@@ -56,7 +48,14 @@ def init_repo(path):
     run_git(path, "commit", "-m", "init")
 
 
+# 待ちの上限は、失敗を打ち切るための値（通るテストは条件がそろった時点で進むので遅くならない）。
+# 負荷平均が数十〜200の端末では、手元の見積もりの8倍まで伸びる（Q127）。新しい待ちもこの2つを通す。
+LOAD_SCALE = 8          # wait_until の timeout に掛ける
+CMD_TIMEOUT = 240       # agent-relay の起動を待つ subprocess の上限（秒）
+
+
 def wait_until(pred, timeout=20.0, interval=0.05, msg="condition not met"):
+    timeout *= LOAD_SCALE
     deadline = time.monotonic() + timeout
     while not pred():
         if time.monotonic() > deadline:
@@ -87,6 +86,14 @@ def _is_run_lock_held(proj_dir):
         return True
     finally:
         os.close(fd)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def wait_run_settled(proj_dir, expected_status, timeout=30.0, msg=None):
@@ -137,7 +144,7 @@ if per_item.get("touch_file"):
     pathlib.Path(per_item["touch_file"]).write_text(f"{os.getpid()}\n", encoding="utf-8")
 if per_item.get("wait_for_file"):
     wf = pathlib.Path(per_item["wait_for_file"])
-    dl = time.time() + float(per_item.get("wait_timeout", 20))
+    dl = time.time() + float(per_item.get("wait_timeout", 160))
     while not wf.exists() and time.time() < dl:
         time.sleep(0.05)
 if per_item.get("advance_clock_to") is not None and os.environ.get("AGENT_RELAY_CLOCK_FILE"):
@@ -238,6 +245,8 @@ class RelayTestBase(unittest.TestCase):
             "MAX_FAILS": "2",
             "RELAY_SERVICE_TICK": "0.1",
             "AGENT_RELAY_RECOVERY_DELAYS": "10,30,60",
+            "AGENT_RELAY_START_TIMEOUT": str(CMD_TIMEOUT - 40),  # subprocess より先に切れて診断を出させる
+            "AGENT_RELAY_STOP_LOCK_TIMEOUT": str(CMD_TIMEOUT),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
         })
@@ -276,14 +285,14 @@ class BackgroundStartAcceptanceTests(RelayTestBase):
             })
             env = self._base_env(home, stub)
 
-            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("件数上限なし", r.stdout)
 
             wait_until(lambda: q02_started.exists(), msg="Q02 started")
             ins = subprocess.run(
                 [str(RELAY), "demo", "queue-edit", "insert", "--after", "Q07", "- Q08 dynamic task 8"],
-                env=env, capture_output=True, text=True, timeout=15,
+                env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT,
             )
             self.assertEqual(ins.returncode, 0, ins.stderr)
             q02_go.write_text("go\n", encoding="utf-8")
@@ -321,7 +330,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             # (1) --count なしの start は run-request.json / run.json に max_count=None（上限なし）を記録する
             home, proj, _ = self._make_project(base, "demo201-start", items=["Q001 a"], lanes=1)
             env = self._base_env(home, stub, extra={"POLL_INTERVAL": "0.05"})
-            r = subprocess.run([str(RELAY), "demo201-start", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo201-start", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             meta = wait_run_settled(proj, "DONE", timeout=30, msg="unlimited start DONE")
             req = json.loads((proj / "service" / "run-request.json").read_text(encoding="utf-8"))
@@ -340,7 +349,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             }), encoding="utf-8")
             env_unlim = dict(env, AGENT_RELAY_MANAGED="1", AGENT_RELAY_RUN_ID=run_id_unlim,
                              AGENT_RELAY_MAX_COUNT="", AGENT_RELAY_INITIAL_DISPATCHED="199", SKIP_ON_STOP="1")
-            ru = subprocess.run([str(RELAY), "demo201", "_managed_run"], env=env_unlim, capture_output=True, text=True, timeout=30)
+            ru = subprocess.run([str(RELAY), "demo201", "_managed_run"], env=env_unlim, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
             meta_u = read_run_json(proj_unlim)
             self.assertEqual(meta_u["status"], "DONE")
@@ -358,7 +367,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             }), encoding="utf-8")
             env_cap = dict(env, AGENT_RELAY_MANAGED="1", AGENT_RELAY_RUN_ID=run_id_cap,
                            AGENT_RELAY_MAX_COUNT="200", AGENT_RELAY_INITIAL_DISPATCHED="199", SKIP_ON_STOP="1")
-            rc = subprocess.run([str(RELAY), "demo200-cap", "_managed_run"], env=env_cap, capture_output=True, text=True, timeout=30)
+            rc = subprocess.run([str(RELAY), "demo200-cap", "_managed_run"], env=env_cap, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
             meta_c = read_run_json(proj_cap)
             self.assertEqual(meta_c["status"], "STOPPED")
@@ -376,7 +385,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             stub = self._make_configured_stub(base, {"per_item": {}})
             env = self._base_env(home, stub)
 
-            r = subprocess.run([str(RELAY), "demo", "start", "--count", "5"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start", "--count", "5"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             meta = wait_run_settled(proj, "STOPPED", timeout=30, msg="T02 count stopped")
             self.assertEqual(meta["stop_code"], "count_limit")
@@ -388,7 +397,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             self.assertIn("件数上限 5/5", st.stdout)
 
             # 残り 5 件ちょうどを --count 5 で実行 → 完了が件数より優先され DONE になる
-            r2 = subprocess.run([str(RELAY), "demo", "start", "--count", "5"], env=env, capture_output=True, text=True, timeout=30)
+            r2 = subprocess.run([str(RELAY), "demo", "start", "--count", "5"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             meta2 = wait_run_settled(proj, "DONE", timeout=30, msg="T02 exact 5 DONE")
             self.assertEqual(meta2["status"], "DONE")
@@ -413,7 +422,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             })
             env = self._base_env(home, stub, clock_file=clock)
 
-            r = subprocess.run([str(RELAY), "demo", "start", "--until", "23:30"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start", "--until", "23:30"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             meta = wait_run_settled(proj, "STOPPED", timeout=30, msg="T03 until stopped")
 
@@ -440,7 +449,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             stub = make_stub_claude(base / "fake-claude", STANDARD_CLAUDE_BODY)
             env = self._base_env(home, stub)
 
-            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("DONE", r.stdout)
             meta = wait_run_settled(proj, "DONE", timeout=10, msg="T04 DONE settled")
@@ -475,7 +484,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             # 親シェル（zsh）から start を呼び、親シェルが完全に終了した後に Q01 完了 → Q02 開始・完了を確認
             parent = subprocess.run(
                 ["zsh", "-c", f'"{RELAY}" demo start'],
-                env=env, capture_output=True, text=True, timeout=30,
+                env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT,
             )
             self.assertEqual(parent.returncode, 0, parent.stdout + parent.stderr)
             wait_until(lambda: q01_started.exists(), msg="Q01 started")
@@ -506,23 +515,23 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             # 同一案件へ同時に 2 回 start を投げる
             p1 = subprocess.Popen([str(RELAY), "proj-a", "start", "--count", "2"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             p2 = subprocess.Popen([str(RELAY), "proj-a", "start", "--count", "9"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            o1, e1 = p1.communicate(timeout=30)
-            o2, e2 = p2.communicate(timeout=30)
+            o1, e1 = p1.communicate(timeout=CMD_TIMEOUT)
+            o2, e2 = p2.communicate(timeout=CMD_TIMEOUT)
             self.assertEqual(p1.returncode, 0, o1 + e1)
             self.assertEqual(p2.returncode, 0, o2 + e2)
             combined = o1 + "\n" + o2
             self.assertIn("既に実行中", combined)
 
             # 従来の直接起動も競合拒否されること
-            fg = subprocess.run([str(RELAY), "proj-a", "1"], env=env, capture_output=True, text=True, timeout=15)
+            fg = subprocess.run([str(RELAY), "proj-a", "1"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertNotEqual(fg.returncode, 0)
 
             # 別案件 proj-b を同時起動し、proj-a を stop しても proj-b は完走すること
-            rb = subprocess.run([str(RELAY), "proj-b", "start"], env=env, capture_output=True, text=True, timeout=30)
+            rb = subprocess.run([str(RELAY), "proj-b", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
             wait_until(lambda: a_started.exists(), msg="Q01 started")
 
-            sa = subprocess.run([str(RELAY), "proj-a", "stop"], env=env, capture_output=True, text=True, timeout=15)
+            sa = subprocess.run([str(RELAY), "proj-a", "stop"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(sa.returncode, 0, sa.stderr)
             a_go.write_text("go\n", encoding="utf-8")
 
@@ -678,12 +687,15 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             env_b = self._base_env(home, stub_b, clock_file=clock)
             subprocess.run([str(RELAY), "demo-bad", "start"], env=env_b, check=True, capture_output=True)
             wait_until(lambda: b_s.exists(), msg="demo-bad Q01 started")
+            lane_pid = proj_bad / "lanes" / "1" / "pid"
+            wait_until(lambda: lane_pid.is_file() and lane_pid.read_text().strip(), msg="demo-bad lane pid")
+            lpid_b = int(lane_pid.read_text().strip())
             cpid_b = read_run_json(proj_bad)["coordinator_pid"]
             os.kill(cpid_b, signal.SIGKILL)
             wait_until(lambda: (read_run_json(proj_bad) or {}).get("status") == "RECOVERING", timeout=20, msg="demo-bad RECOVERING")
             b_g.write_text("go\n", encoding="utf-8")
-            wait_until(lambda: not (proj_bad / "lanes" / "1" / "pid").exists() or True, timeout=5)
-            time.sleep(0.5)
+            # レーンが phase を書き終えてから壊す（固定の秒数だと、負荷が高いと後から上書きされる）
+            wait_until(lambda: not _pid_alive(lpid_b), msg="demo-bad lane exited")
             (proj_bad / "lanes" / "1" / "item").write_text("Q01\n", encoding="utf-8")
             (proj_bad / "lanes" / "1" / "phase").write_text("corrupted_phase\n", encoding="utf-8")
             clock.write_text(f"{t0 + 40}\n", encoding="utf-8")
@@ -751,7 +763,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             (ld1 / "item").write_text("Q01\n", encoding="utf-8")
             (ld1 / "phase").write_text("held\n", encoding="utf-8")
             (ld1 / "HOLD").write_text("manual check needed\n", encoding="utf-8")
-            rh = subprocess.run([str(RELAY), "demo-hold", "start"], env=env_3s, capture_output=True, text=True, timeout=20)
+            rh = subprocess.run([str(RELAY), "demo-hold", "start"], env=env_3s, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(rh.returncode, 2)
             wait_run_settled(proj_h, "STOPPED", timeout=10, msg="hold settled")
             self.assertEqual(read_run_json(proj_h)["stop_code"], "hold")
@@ -813,7 +825,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             # 2) 古い run-request で supervise が呼ばれても 0 件実行で即終了
             sup = subprocess.run(
                 [str(SERVICE), "supervise", "--home", str(home), "--project", "demo"],
-                env=new_env, capture_output=True, text=True, timeout=15,
+                env=new_env, capture_output=True, text=True, timeout=CMD_TIMEOUT,
             )
             self.assertEqual(sup.returncode, 0)
             self.assertIn("自動起動しない", sup.stdout)
@@ -852,7 +864,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             self.assertFalse((proj / "desk" / "resume").exists())
 
             # 4) 手動 start（引数なし）では旧件数制限 5 を持ち越さず全 7 件完走
-            r = subprocess.run([str(RELAY), "demo", "start"], env=new_env_fh, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=new_env_fh, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             meta = wait_run_settled(proj, "DONE", timeout=30, msg="T11 DONE all 7")
             self.assertEqual(list((fake_home / "Library" / "LaunchAgents").glob("*")), [])
@@ -976,7 +988,7 @@ console.log(nowTop.innerHTML);
                 self.assertIsNone(unrelated.poll(), "unrelated process was killed!")
             finally:
                 unrelated.terminate()
-                unrelated.wait(timeout=5)
+                unrelated.wait(timeout=CMD_TIMEOUT)
 
     # --- T13: 1レーン稼働中に inbox に 3件追加 → 受付待ち3件表示 → 取込後に消えて Q番号発行・処理 ---
     def test_T13_inbox_pending_count_and_q_issuance(self):
@@ -1091,7 +1103,7 @@ console.log(nowTop.innerHTML);
                 home_name="relay home with spaces", repo_name="repo with spaces",
             )
             sp_env = self._base_env(sp_home, stub)
-            r_sp = subprocess.run([str(RELAY), "demo", "start"], env=sp_env, capture_output=True, text=True, timeout=30)
+            r_sp = subprocess.run([str(RELAY), "demo", "start"], env=sp_env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r_sp.returncode, 0, r_sp.stdout + r_sp.stderr)
             wait_run_settled(sp_proj, "DONE", timeout=25, msg="space path DONE")
             self.assertIn("finish Q01", run_git(sp_repo, "log", "-1", "--format=%s").stdout)
@@ -1106,7 +1118,7 @@ console.log(nowTop.innerHTML);
             env = self._base_env(home, stub)
 
             # 件数省略の従来フォアグラウンド起動 → 6 件で止まり 7 件目を残す
-            r = subprocess.run([str(RELAY), "demo"], env=env, capture_output=True, text=True, timeout=40)
+            r = subprocess.run([str(RELAY), "demo"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(read_run_json(proj)["dispatched"], 6)
             self.assertEqual(read_run_json(proj)["stop_code"], "count_limit")
@@ -1135,7 +1147,7 @@ console.log(nowTop.innerHTML);
                 f'N=$(head -1 "{desk_proj}/desk/resume" | tr -cd "0-9"); '
                 f'"{RELAY}" demo-desk start --count "${{N:-6}}"'
             )
-            dr = subprocess.run(["zsh", "-c", desk_resume_cmd], env=env, capture_output=True, text=True, timeout=30)
+            dr = subprocess.run(["zsh", "-c", desk_resume_cmd], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(dr.returncode, 0, dr.stdout + dr.stderr)
             wait_run_settled(desk_proj, "STOPPED", timeout=30, msg="desk resume 6 STOPPED")
             self.assertEqual(read_run_json(desk_proj)["dispatched"], 6)
@@ -1178,7 +1190,7 @@ class CodexReviewRegressionTests(RelayTestBase):
             stub = self._make_configured_stub(base, {"call_log": str(call_log)})
             env = self._base_env(home, stub)
 
-            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             meta = wait_run_settled(proj, "STOPPED", timeout=30, msg="R01 STOPPED")
             self.assertEqual(meta["stop_code"], "manual_stop")
@@ -1205,12 +1217,12 @@ class CodexReviewRegressionTests(RelayTestBase):
             })
             env = self._base_env(home, stub, clock_file=clock, extra={"BACKOFF_SEC": "60", "MAX_FAILS": "2"})
 
-            r = subprocess.run([str(RELAY), "demo", "start", "--count", "1"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start", "--count", "1"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
             wait_until(
                 lambda: (read_run_json(proj) or {}).get("status") in ("WAITING", "STOPPED", "DONE"),
-                timeout=20,
+                timeout=30,
                 msg="R02 entered WAITING",
             )
             mid = read_run_json(proj)
@@ -1287,7 +1299,7 @@ class CodexReviewRegressionTests(RelayTestBase):
             env = self._base_env(home, stub)
 
             # (1) バックグラウンド start の起動ログ確認
-            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             wait_run_settled(proj, "DONE", timeout=25, msg="R04 start DONE")
             coord_log = (proj / "service" / "coordinator.log").read_text(encoding="utf-8", errors="replace")
@@ -1297,7 +1309,7 @@ class CodexReviewRegressionTests(RelayTestBase):
 
             # (2) フォアグラウンド起動の標準エラー確認
             _, proj_fg, _ = self._make_project(base, "demo-fg", items=["Q01 ok"], lanes=1)
-            rfg = subprocess.run([str(RELAY), "demo-fg", "1"], env=env, capture_output=True, text=True, timeout=30)
+            rfg = subprocess.run([str(RELAY), "demo-fg", "1"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(rfg.returncode, 0, rfg.stdout + rfg.stderr)
             self.assertNotIn("command not found", rfg.stderr)
             self.assertNotIn("command not found", rfg.stdout)
@@ -1327,17 +1339,17 @@ class CodexReviewRegressionTests(RelayTestBase):
             stub = self._make_configured_stub(base, {
                 "call_log": str(call_log),
                 "per_item": {
-                    "Q01": {"wait_for_file": str(q1_go), "wait_timeout": 20},
+                    "Q01": {"wait_for_file": str(q1_go), "wait_timeout": 160},
                 },
             })
             env = self._base_env(home, stub)
 
-            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(RELAY), "demo", "start"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
             # レーン2の配布処理（ロック保持中・4秒遅延）に入った瞬間に実際の stop コマンドを呼ぶ
             wait_until(lambda: lane2_entered.exists(), timeout=15, msg="lane 2 entered delayed dispatch")
-            stop_res = subprocess.run([str(RELAY), "demo", "stop"], env=env, capture_output=True, text=True, timeout=20)
+            stop_res = subprocess.run([str(RELAY), "demo", "stop"], env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
             self.assertEqual(stop_res.returncode, 0, stop_res.stdout + stop_res.stderr)
 
             q1_go.write_text("go\n", encoding="utf-8")
@@ -1361,7 +1373,7 @@ class CodexReviewRegressionTests(RelayTestBase):
             fd = os.open(str(lock_path), os.O_RDWR)
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                res = subprocess.run([str(RELAY), "demo", "stop"], env=env, capture_output=True, text=True, timeout=10)
+                res = subprocess.run([str(RELAY), "demo", "stop"], env=env, capture_output=True, text=True, timeout=25)  # 指定が無視され既定の30秒待つと落ちる
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
