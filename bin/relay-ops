@@ -7,6 +7,7 @@
   relay-ops select-item       <DIR> <has_inbox(0|1)>
   relay-ops queue-check       <DIR> [--json]   （読むだけ。0＝異常なし・1＝異常あり・2＝判定できない）
   relay-ops queue-diagnose    <DIR>            （配れない原因を {"lines": [...]} で返す。表示用）
+  relay-ops lane-waits        <DIR> <レーン数> [--run <実行ID>|--all] [--json]   （レーンの空きと待ちの集計。読むだけ）
   relay-ops allocate-nums     <DIR> <q_take> [name:prefix:take:repo_max ...]
   relay-ops take-num          <DIR> <name> <prefix> <count> <repo_max> [lane_num]
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
@@ -255,6 +256,14 @@ def cmd_select_item(argv):
     res = select_next(q_text, running, groups, has_inbox, unsafe=unsafe_ids(q_text, running))
     if not early:
         attach_diagnosis(res, q_text, running, groups)
+    if res.get("status") == "wait":
+        # 空きの理由（記録・集計用）。失敗しても選定の結果は変えない
+        try:
+            if early:
+                q_text, groups = read_text(pathlib.Path(d) / "queue.md"), set(load_exclusive_groups(d))
+            res["idle"] = idle_reason(q_text, running, groups, has_inbox)
+        except Exception:
+            pass
     print(json.dumps(res, ensure_ascii=False))
     return 0
 
@@ -1115,6 +1124,11 @@ def _forecast_lines(label, forecast, lanes):
     return out
 
 
+def _hidden_items(section):
+    """「次にやる」に、コードの囲みか、複数行のコメントの中の項目がある（並びを判定できない）。"""
+    return "```" in section or any("\n- " in c for c in re.findall(r"<!--.*?(?:-->|\Z)", section, re.S))
+
+
 def cmd_queue_optimize(argv):
     if len(argv) != 3 or argv[2] not in ("--dry-run", "--apply"):
         print("使い方：queue-optimize --dry-run|--apply", file=sys.stderr)
@@ -1137,8 +1151,7 @@ def cmd_queue_optimize(argv):
     if start is None or "\r" in q_text:
         print("queue.md に「## 次にやる」がないか、改行が CRLF なので判定できない", file=sys.stderr)
         return 2
-    section = q_text[start:end]
-    if "```" in section or any("\n- " in c for c in re.findall(r"<!--.*?(?:-->|\Z)", section, re.S)):
+    if _hidden_items(q_text[start:end]):
         print("「次にやる」に複数行のコメントかコードの囲みの中の項目があるので判定できない", file=sys.stderr)
         return 2
     if mode == "--apply" and (d / "queue.md.edit").exists():
@@ -1187,6 +1200,372 @@ def cmd_queue_optimize(argv):
         print(f"書けなかったので変えていない（{type(e).__name__}）", file=sys.stderr)
         return 2
     print("queue.md を並べ替えた")
+    return 0
+
+
+# --- レーンの空きと待ち（lane-waits）。配分の結果を説明・集計するだけで、選定には使わない ---
+def _wait_name(item_id):
+    """記録に残す名前。番号でない行は本文を出さない。"""
+    return item_id if item_id == "inbox" or _QID_RE.fullmatch(item_id) else "番号なし"
+
+
+def _held_by_barrier(todo, stopped, done, running, allowed_groups, unsafe):
+    """仕切りがなければ今すぐ同時に配れた項目の番号（上から順に配ったとき。仕切りを待つ依存は残す）。
+    select_next を「配れなくなるまで」繰り返したのと同じ結果を1回の走査で出す（テストで照合している。規則を変えたら一緒に直す）。"""
+    r_items = {r[1] for r in running if r[1] != "inbox"}
+    rest = [(i, line) for i, line in todo if i in r_items or not is_barrier_line(i, line)]
+    known = {i for i, _ in todo if i} | r_items | stopped | done
+    pending = {i for i, _ in todo if i} | r_items | stopped
+    todo_map = {i: line for i, line in rest if i}
+    groups, peers, now = {}, {}, set(r_items)
+
+    def occupy(item, line):
+        g_list, q_list, _ = parse_exclusive_tags(line)
+        for g, _ in g_list:
+            if g != "All":
+                groups.setdefault(g, item)
+        for q, raw in q_list:
+            peers.setdefault(q, (item, raw))
+
+    for _, item, line, _ in running:
+        if item != "inbox":
+            occupy(item, line)
+            occupy(item, todo_map.get(item, ""))
+    names, upper = [], {}
+    for i, line in rest:
+        vg, vi, inv = validate_exclusive_tags(line, allowed_groups, known)
+        ok = (i not in now and not inv and i not in unsafe
+              and ("[最後]" not in line or (len(rest) == 1 and len(todo) == 1 and not now))
+              and not any(dep in pending for dep in deps_of(line))
+              and _exclusive_block_reason(i, vg, vi, now, groups, upper, peers) is None)
+        for g, _ in vg:
+            upper.setdefault(g, i)
+        if ok:
+            names.append(_wait_name(i))
+            now.add(i)
+            occupy(i, line)
+    return list(dict.fromkeys(names))
+
+
+def idle_reason(q_text, running, allowed_groups, has_inbox=False):
+    """select_next が wait を返したときの、空きレーンの理由（番号と種類だけ。本文や印の文字は入れない）。
+
+    why：barrier（排他All・仕切り・要承認・inbox）／group（同名排他）／peer（番号指定の排他）／dep（依存）／
+         hold（止めたもの・HOLD を待つだけ）／last（[最後]）／issue（番号や印の異常）／none（配る項目がない）
+    item＝待っている項目、for＝その相手。仕切りが関わるときは barrier・phase（before＝着手前／running＝実行中）と、
+    below＝仕切りがなければ今すぐ同時に配れた項目。
+    理由が重なるときは1つに決める：下に配れる項目がある仕切り → 上から見て排他 → 仕切り自身 → 依存 → 保留 → そのほか。"""
+    _, _, todo = parse_todo_section(q_text)
+    stopped, done = stopped_ids(q_text), done_ids(q_text)
+    r_items = {r[1] for r in running}
+    unsafe = unsafe_ids(q_text, running)
+    known = {i for i, _ in todo if i} | r_items | stopped | done
+
+    wall, phase = next((i for _, i, line, _ in running if is_barrier_line(i, line)), None), "running"
+    idx = len(todo)
+    if wall is None:
+        phase = "before"
+        if has_inbox:
+            wall, idx = "inbox", 0
+        else:
+            for n, (i, line) in enumerate(todo):
+                if (i not in r_items and is_barrier_line(i, line)
+                        and not validate_exclusive_tags(line, allowed_groups, known)[2]):
+                    wall, idx = i, n
+                    break
+    todo_map = dict(reversed(todo))
+    held = stopped | {r[1] for r in running if r[3] == "HOLD"}
+
+    def held_roots(item_id, seen):
+        """依存を先までたどって着く「止めたもの」・HOLD の番号。"""
+        out = []
+        for dep in deps_of(todo_map.get(item_id, "")):
+            if dep in seen:
+                continue
+            seen.add(dep)
+            out += [dep] if dep in held else ([] if dep in r_items else held_roots(dep, seen))
+        return out
+
+    pending = set(todo_map) | r_items | stopped
+    extra = {}
+    if wall is not None:
+        below = _held_by_barrier(todo, stopped, done, running, allowed_groups, unsafe)
+        extra = {"barrier": _wait_name(wall), "phase": phase, "below": below}
+        waits = []
+        if phase == "before":
+            # 仕切り自身が依存や保留で待つなら、その相手を残す
+            waits = (held_roots(wall, {wall}) or [x for x in deps_of(todo_map.get(wall, "")) if x in pending]
+                     or [_wait_name(r[1]) for r in running])
+        by_wall = {"why": "barrier", "item": _wait_name(wall), "for": waits, **extra}
+        if below or phase == "running" or wall == "inbox":
+            return by_wall
+
+    res = select_next(q_text, running, allowed_groups, unsafe=unsafe)
+    ew = res.get("exclusive_wait")
+    if ew:
+        why = "group" if ew["kind"] == "group" else "peer"
+        # 相手が動いておらず、止めたもの・HOLD を待っているなら、本当の理由は保留
+        roots = [] if ew["blocker"] in r_items else held_roots(ew["blocker"], {ew["blocker"]})
+        if roots:
+            return {"why": "hold", "item": _wait_name(ew["item"]), "for": roots, **extra}
+        return {"why": why, "item": _wait_name(ew["item"]), "for": [_wait_name(ew["blocker"])], **extra}
+
+    first = {}
+    for n, (i, line) in enumerate(todo[:idx + 1]):
+        if i in r_items:
+            continue
+        if i in unsafe or validate_exclusive_tags(line, allowed_groups, known)[2]:
+            first.setdefault("issue", {"item": _wait_name(i), "for": []})
+            continue
+        deps = [x for x in deps_of(line) if x in pending]
+        roots = held_roots(i, {i}) if deps else []
+        if roots:
+            first.setdefault("hold", {"item": _wait_name(i), "for": roots})
+        elif deps:
+            first.setdefault("dep", {"item": _wait_name(i), "for": deps})
+        elif n == idx:
+            return by_wall
+        elif "[最後]" in line:
+            first.setdefault("last", {"item": _wait_name(i), "for": []})
+    for why in ("dep", "hold", "last", "issue"):
+        if why in first:
+            return {"why": why, **first[why], **extra}
+    return {"why": "none"}
+
+
+# 理由の表示名と順。先頭の5つは 0 でも出す
+WAIT_LABELS = [
+    ("barrier", "排他All"), ("group", "同名排他"), ("dep", "依存"), ("hold", "保留/HOLD"), ("none", "項目なし"),
+    ("peer", "番号指定の排他"), ("last", "[最後] の順番待ち"), ("issue", "queue の異常"),
+    ("stopping", "停止待ち"), ("backoff", "一時失敗の待機"), ("unknown", "判定不能"),
+]
+_RUN_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")
+
+
+def _union_seconds(spans):
+    total, end = 0, None
+    for a, b in sorted(spans):
+        if end is None or a > end:
+            total, end = total + b - a, b
+        elif b > end:
+            total, end = total + b - end, b
+    return total
+
+
+def lane_wait_summary(text, alive_until=None):
+    """1つの実行の記録（log/lane-wait/<実行ID>.jsonl）を数える。時間は秒。
+    終わりの記録がない区間は、最後の記録の時刻（動いている実行は alive_until）までだけ数える。"""
+    lanes, idle, results, spans = {}, {}, {}, {}
+    current = {}   # レーン → (始まり, 記録)
+    first = last = seg = None
+    span = breaks = bad = 0
+    lane_total = None
+
+    def close(lane, t):
+        if lane not in current:
+            return
+        a, r = current.pop(lane)
+        rec = lanes.setdefault(lane, {"busy": 0, "idle": 0})
+        rec[r["ev"]] += t - a
+        if r["ev"] == "idle":
+            idle.setdefault(r["why"], {"seconds": 0, "count": 0})["seconds"] += t - a
+        if r.get("barrier"):
+            ph = "run" if r.get("phase") == "running" else "wait"
+            s = spans.setdefault(r["barrier"], {"wait": [], "wait_held": [], "wait_items": {},
+                                                "run": [], "run_held": [], "run_items": {}})
+            s[ph].append((a, t))
+            if r["below"]:
+                s[ph + "_held"].append((a, t))
+                s[ph + "_items"].update(dict.fromkeys(r["below"]))
+
+    def close_all(t):
+        nonlocal span, seg
+        for lane in list(current):
+            close(lane, t)
+        if seg is not None:
+            span += t - seg
+        seg = None
+
+    for raw in text.splitlines():
+        try:
+            r = json.loads(raw)
+            t, name = r["t"], r["ev"]
+            if type(t) is not int or name not in ("start", "busy", "idle", "finish", "end"):
+                raise ValueError
+            if name in ("busy", "idle"):
+                if type(r["lane"]) is not int:
+                    raise ValueError
+                if name == "idle" and not isinstance(r["why"], str):
+                    raise ValueError
+                below = r.setdefault("below", [])
+                if not isinstance(below, list) or not all(isinstance(x, str) for x in below):
+                    raise ValueError
+                if not isinstance(r.get("barrier", ""), str):
+                    raise ValueError
+            if name == "finish" and not isinstance(r["result"], str):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError):
+            bad += 1
+            continue
+        if last is not None:
+            if name == "start" and seg is not None:
+                breaks += 1
+                close_all(last)
+            t = max(t, last)   # 時計が戻っても負の時間にしない
+        if first is None:
+            first = t
+        last = t
+        if seg is None and name != "end":
+            seg = t
+        if name == "start":
+            lane_total = r.get("lanes") if type(r.get("lanes")) is int else lane_total
+        elif name == "finish":
+            results[r["result"]] = results.get(r["result"], 0) + 1
+        elif name == "end":
+            close_all(t)
+        else:
+            lane = str(r["lane"])
+            prev = current.get(lane, (0, {}))[1]
+            close(lane, t)
+            current[lane] = (t, r)
+            if name == "idle":
+                rec = idle.setdefault(r["why"], {"seconds": 0, "count": 0})
+                if (prev.get("ev"), prev.get("why")) != ("idle", r["why"]):
+                    rec["count"] += 1
+    end = "recorded"
+    if seg is not None:
+        end = "unknown"
+        if alive_until is not None:
+            end, last = "running", max(last, alive_until)
+        close_all(last)
+    barriers = {
+        item: {"wait": _union_seconds(s["wait"]), "wait_held": _union_seconds(s["wait_held"]),
+               "wait_held_items": list(s["wait_items"]),
+               "run": _union_seconds(s["run"]), "run_held": _union_seconds(s["run_held"]),
+               "run_held_items": list(s["run_items"])}
+        for item, s in spans.items()
+    }
+    return {"start": first, "last": last, "end": end, "span": span, "lane_count": lane_total, "lanes": lanes,
+            "idle": idle, "barriers": barriers, "results": results, "breaks": breaks, "bad": bad}
+
+
+def _mins(sec):
+    return f"{sec / 60:.1f}分"
+
+
+def _wait_lines(a):
+    """集計の表示（実測）。"""
+    def at(t):
+        return datetime.datetime.fromtimestamp(t).strftime("%m/%d %H:%M") if t is not None else "不明"
+    tail = {"recorded": "", "running": "（実行中。最終更新まで）", "unknown": "（終わりの記録なし。最後の記録まで）"}[a["end"]]
+    busy = sum(v["busy"] for v in a["lanes"].values())
+    empty = sum(v["idle"] for v in a["lanes"].values())
+    out = [f"実行 {a['run_id']}：{at(a['start'])}〜{at(a['last'])}{tail}・{_mins(a['span'])}・レーン {a['lane_count'] or '不明'}"]
+    res = a["results"]
+    out.append("  区切り：" + "・".join([f"完了 {res.get('ok', 0)} 件"] + [
+        f"{label} {res[k]} 件" for k, label in (("kept", "続きを残して終了"), ("inbox", "inbox の回"), ("approve", "要承認で止まった"),
+                                               ("stop", "止まった"), ("manual", "人が止めた"), ("fail", "終えられなかった")) if res.get(k)]))
+    par = f"・平均の並列度 {busy / a['span']:.2f}" if a["span"] else ""
+    out.append(f"  レーンの稼働 {_mins(busy)}・空き {_mins(empty)}（全レーンの合計{par}）")
+    if a["lanes"]:
+        out.append("  レーン別の空き：" + "・".join(
+            f"レーン{k} {_mins(v['idle'])}" for k, v in sorted(a["lanes"].items(), key=lambda x: int(x[0]))))
+    out.append("  空きの理由：")
+    labels = dict(WAIT_LABELS)
+    for n, (k, label) in enumerate(WAIT_LABELS):
+        rec = a["idle"].get(k)
+        if rec or n < 5:
+            rec = rec or {"seconds": 0, "count": 0}
+            out.append(f"    {label}：{_mins(rec['seconds'])}（{rec['count']}回）")
+    other = [v for k, v in a["idle"].items() if k not in labels]
+    if other:
+        out.append(f"    知らない種類：{_mins(sum(v['seconds'] for v in other))}（{sum(v['count'] for v in other)}回）")
+    if a["barriers"]:
+        out.append("  [排他:All] の項目ごと（空きレーンがあった時間だけ。複数のレーンの重なりは1回）：")
+    for item, b in a["barriers"].items():
+        for ph, label in (("wait", "着手前に待った時間"), ("run", "実行中に空きがあった時間")):
+            if b[ph] or b[ph + "_held_items"]:
+                ids = b[ph + "_held_items"]
+                held = f"{len(ids)}件・{_mins(b[ph + '_held'])}" + (f"（{_names(ids)}）" if ids else "")
+                out.append(f"    {_wait_name(item)}：{label} {_mins(b[ph])}、うち配れる項目を待たせた {held}")
+    if a["breaks"]:
+        out.append(f"  注意：取りまとめが {a['breaks']} 回途切れた。途切れた間は数えていない")
+    if a["bad"]:
+        out.append(f"  注意：読めない記録が {a['bad']} 行ある")
+    return out
+
+
+def _wait_forecast(d, lanes):
+    """今の queue.md の並びの見込み（queue-optimize の「今の並び」と同じ計算）。出せなければ None。"""
+    try:
+        q_text = (d / "queue.md").read_bytes().decode("utf-8")
+        start, end, _ = parse_todo_section(q_text)
+        if start is None or "\r" in q_text or _hidden_items(q_text[start:end]):
+            return None
+        running, groups = active_lanes(d), set(load_exclusive_groups(d))
+        if not check_queue(q_text, running, groups)["ok"]:
+            return None
+        rounds, _, peak, total = _forecast(q_text, running, lanes, groups)[0]
+        return {"rounds": len(rounds), "parallel": round(total / len(rounds), 2) if rounds else 0, "peak": peak}
+    except Exception:
+        return None
+
+
+def cmd_lane_waits(argv):
+    usage = "使い方：lane-waits [--run <実行ID>|--all] [--json]"
+    args = argv[2:]
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    want = None
+    if len(args) == 2 and args[0] == "--run" and _RUN_ID_RE.fullmatch(args[1]):
+        want = args[1]
+    elif args not in ([], ["--all"]):
+        print(usage, file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    folder = d / "log" / "lane-wait"
+    files = sorted((p for p in folder.glob("*.jsonl") if _RUN_ID_RE.fullmatch(p.stem) and p.is_file()),
+                   key=lambda p: p.stem) if folder.is_dir() else []
+    if want:
+        files = [p for p in files if p.stem == want]
+        if not files:
+            print(f"実行 {want} の記録なし", file=sys.stderr)
+            return 2
+    elif not args:
+        # 何も配らずに終わった実行（レーンの記録がない）は飛ばす。全部そうなら最後のもの
+        files = next(([p] for p in reversed(files) if '"lane":' in read_text(p)), files[-1:])
+    alive = None
+    try:
+        meta = json.loads(read_text(d / "run.json"))
+        if meta.get("status") in ("RUNNING", "WAITING"):
+            os.kill(int(meta["coordinator_pid"]), 0)   # 強制終了で RUNNING のまま残ったものは「実行中」にしない
+            alive = (meta["run_id"], int(meta["updated_epoch"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    runs = []
+    for p in files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            print(f"実行 {p.stem} の記録を読めない", file=sys.stderr)
+            continue
+        until = alive[1] if alive and alive[0] == p.stem else None
+        runs.append({"run_id": p.stem, **lane_wait_summary(text, until)})
+    forecast = _wait_forecast(d, int(argv[1]))
+    if as_json:
+        print(json.dumps({"runs": runs, "forecast": forecast}, ensure_ascii=False))
+        return 0
+    print("■ 実測（log/lane-wait の記録）")
+    if not runs:
+        print("記録なし（この記録に対応した agent-relay で動いた実行がまだない。空き 0 分という意味ではない）")
+    for a in runs:
+        print("\n".join(_wait_lines(a)))
+    print("■ 見込み（実測ではない。今の queue.md の並びで、どの区切りも同じ時間で終わり、すべて成功すると仮定）")
+    if forecast is None:
+        print("出せない（queue.md を読めないか、異常がある。queue-check で確かめる）")
+    else:
+        print(f"{forecast['rounds']} 段（平均の並列度 {forecast['parallel']:.2f}・最大 {forecast['peak']}・レーン {argv[1]}）。"
+              "並べ替えの余地は queue-optimize で見る")
     return 0
 
 
@@ -2370,6 +2749,7 @@ def main(argv):
         "queue-check": cmd_queue_check,
         "queue-diagnose": cmd_queue_diagnose,
         "queue-optimize": cmd_queue_optimize,
+        "lane-waits": cmd_lane_waits,
         "allocate-nums": cmd_allocate_nums,
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,

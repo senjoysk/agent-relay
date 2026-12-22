@@ -13,6 +13,7 @@
 #   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top|--after Qnn [--exclusive <名|Qnn>] [--barrier] "<行>"）
 #   agent-relay <案件> queue-check [--json] … queue.md を最後まで配れるかを読むだけで調べる（循環・重複・逆依存など。0＝異常なし・1＝異常あり・2＝判定できない）
 #   agent-relay <案件> queue-optimize [--dry-run|--apply] … 全部同じ時間と仮定して配分の段数が減る並べ替えを探す（既定は見るだけ。--apply で反映）
+#   agent-relay <案件> lane-waits [--run <実行ID>|--all] [--json] … レーンの空き時間を理由別に、[排他:All] の項目ごとの待ちと合わせて出す（読むだけ）
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -262,6 +263,11 @@ if [ "${1:-}" = "queue-optimize" ]; then
       exit $rc ;;
     *) echo "使い方：agent-relay $NAME queue-optimize [--dry-run|--apply]" >&2; exit 2 ;;
   esac
+fi
+if [ "${1:-}" = "lane-waits" ]; then
+  shift
+  "$OPS" lane-waits "$DIR" "$LANES" "$@"
+  exit $?
 fi
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
@@ -565,6 +571,67 @@ else
   RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-fg"
   LOGIN_SESSION=$("$SVC" login-session)
 fi
+
+# --- レーンの空きと待ちの記録（lane-waits が集計する）---
+# $DIR/log/lane-wait/<実行ID>.jsonl に、レーンの様子が変わったときだけ1行足す。書くのは時刻・レーン・種類・Q番号だけ。
+# 配分には使わない。書けなくても黙って続ける（フォルダを作れなければその実行では記録しない）
+LANE_WAIT_LOG=""
+typeset -A LANE_WAIT_KEY
+IDLE_WHY=""
+
+lane_wait_put() {
+  [ -n "$LANE_WAIT_LOG" ] || return 1
+  { [ ! -e "$LANE_WAIT_LOG" ] || [ -f "$LANE_WAIT_LOG" ]; } || return 1
+  { print -r -- "{\"t\":$(now_epoch),$1}" >> "$LANE_WAIT_LOG"; } 2>/dev/null
+}
+
+lane_wait_name() {
+  if [[ "$1" == Q<-> || "$1" == inbox ]]; then print -r -- "$1"; else print -r -- "番号なし"; fi
+}
+
+lane_wait_start() {
+  mkdir -p "$DIR/log/lane-wait" 2>/dev/null || return 0
+  LANE_WAIT_LOG="$DIR/log/lane-wait/$RUN_ID.jsonl"
+  lane_wait_put "\"ev\":\"start\",\"lanes\":$LANES"
+  return 0
+}
+
+# 終わった区切り：ok＝完了、kept＝done.md が空で項目が残る、inbox、approve＝要承認、stop、manual＝人が止めた、fail
+lane_wait_finish() {
+  local r=fail
+  case "$3" in
+    CONTINUE*|DONE*)
+      if [ "$2" = inbox ]; then r=inbox; elif [ -s "$DIR/lanes/$1/done.md" ]; then r=ok; else r=kept; fi ;;
+    "STOP: 要承認"*|"STOP:要承認"*) r=approve ;;
+    STOP*) r=stop ;;
+    *) [ -e "$STOPFLAG" ] && [ "${4:-}" = 143 ] && r=manual ;;
+  esac
+  lane_wait_put "\"ev\":\"finish\",\"lane\":$1,\"item\":\"$(lane_wait_name "$2")\",\"result\":\"$r\""
+  return 0
+}
+
+# 配り終えたあとの全レーンの様子。IDLE_WHY は、この回の select-item が返した空きの理由（{"why":…} の JSON）
+lane_wait_sync() {
+  [ -n "$LANE_WAIT_LOG" ] || return 0
+  local n body
+  for n in $(seq 1 "$LANES"); do
+    if [ -n "${LANE_PID[$n]:-}" ]; then
+      body="\"ev\":\"busy\",\"lane\":$n,\"item\":\"$(lane_wait_name "$(cat "$DIR/lanes/$n/item" 2>/dev/null)")\""
+    else
+      body="\"ev\":\"idle\",\"lane\":$n,"
+      if [ -f "$DIR/lanes/$n/HOLD" ]; then body+='"why":"hold"'
+      elif [ "$DRAINING" -eq 1 ]; then body+='"why":"stopping"'
+      elif [ "$IN_BACKOFF" -eq 1 ]; then body+='"why":"backoff"'
+      elif [[ "$IDLE_WHY" == \{*\} ]]; then body+="${${IDLE_WHY#\{}%\}}"
+      elif count_limit_reached; then body+='"why":"stopping"'
+      else body+='"why":"unknown"'
+      fi
+    fi
+    [ "$body" = "${LANE_WAIT_KEY[$n]:-}" ] && continue
+    lane_wait_put "$body" && LANE_WAIT_KEY[$n]="$body"
+  done
+  return 0
+}
 
 count_limit_reached() {
   [ -n "$MAX_LIMIT" ] && [ "$DISPATCHED" -ge "$MAX_LIMIT" ]
@@ -2012,6 +2079,7 @@ reap_lane() {
     fi
   fi
 
+  lane_wait_finish "$n" "$item" "$st" "$rc"
   case "$st" in
     CONTINUE*|DONE*)
       FAILS=0; STOPS=0
@@ -2289,6 +2357,7 @@ done
 
 MAIN_PID=$$
 echo "$MAIN_PID" > "$DIR/running.pid"
+lane_wait_start
 
 typeset -A LANE_PID
 
@@ -2308,7 +2377,7 @@ cleanup_all() {
 }
 
 trap 'cleanup_all; exit 130' INT TERM
-trap 'if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
+trap 'lane_wait_put "\"ev\":\"end\""; if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
 with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
@@ -2585,6 +2654,7 @@ while true; do
   fi
 
   # 5. 新しく配る（DRAINING=0 かつ backoff でないとき）
+  IDLE_WHY=""
   if [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ]; then
     saw_idle_lane=0
     for n in $(seq 1 "$LANES"); do
@@ -2750,6 +2820,7 @@ while true; do
           notify "$NAME" "止まった：次の項目の選定（select-item）が失敗した"
           break ;;
         wait)
+          IDLE_WHY=$(print -r -- "$sel_json" | jq -c '.idle // empty' 2>/dev/null)
           b_item=$(print -r -- "$sel_json" | jq -r '.barrier_item // empty' 2>/dev/null)
           b_cnt=$(print -r -- "$sel_json" | jq -r '.blocked_runnable // 0' 2>/dev/null)
           ew_item=$(print -r -- "$sel_json" | jq -r '.exclusive_wait.item // empty' 2>/dev/null)
@@ -2789,6 +2860,8 @@ while true; do
     done
     [ "$saw_idle_lane" -eq 0 ] && LAST_BARRIER_KEY=""
   fi
+
+  lane_wait_sync
 
   # 6. $DIR/state の要約と run.json を書く
   if [ "$DRAINING" -eq 1 ] && [ -n "$STOP_REASON" ] && [ "$STOP_REASON" != "CONTINUE" ]; then
