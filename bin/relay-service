@@ -59,6 +59,7 @@ ALLOWED_PASSTHROUGH_ENV = (
     "BACKOFF_SEC",
     "MERGE_RETRY_SEC",
     "MAX_FAILS",
+    "ITEM_MAX_FAILS",
     "IDLE_KILL",
     "IDLE_KILL_MAX",
     "REVIEW_BACKEND",
@@ -959,7 +960,8 @@ def active_lane_summary(proj_dir, cfg_lanes):
             "waiting_merge": (ld / "waiting_merge").exists(),
             "model": read_text(ld / "model").strip(),
             "start": read_text(ld / "start").strip(),
-            "idle_kills": read_text(ld / "idle_kills").strip(),
+            "item_fails": read_text(ld / "item_fails").strip(),
+            "item_fail_why": read_text(ld / "item_fail_why").strip(),
         })
     return lanes
 
@@ -1137,6 +1139,7 @@ def compute_status_report(norm_home, project):
         "state": state_first,
         "lanes": lanes,
         "stopped_count": len(qi["stopped"]),
+        "failed_items": _dashboard_module("queue_view").failed_items(qi["stopped"]),
         "todo_count": len(qi["todo"]),
         "next_item": qi["todo"][0][:120] if qi["todo"] else None,
         "inbox_count": inbox_count,
@@ -1685,8 +1688,9 @@ def cmd_status(args):
             tag = "起こし直し"
         elif ph == "merged":
             tag = "取り込み済み・後始末"
-        if l["idle_kills"]:   # 見張りが止めたあとの続き
-            tag = "・".join(x for x in (tag, f"見張りが止めて起こし直し{l['idle_kills']}回") if x)
+        if l["item_fails"]:   # その項目だけの失敗のあとの続き
+            why = f"：{l['item_fail_why']}" if l["item_fail_why"] else ""
+            tag = "・".join(x for x in (tag, f"起こし直し{l['item_fails']}回{why}") if x)
 
         lane_live = bool(
             rep["coordinator_alive"]
@@ -1718,6 +1722,8 @@ def cmd_status(args):
         print(f"レーン{n}：{item}{tag_s}{md}{st0}{age}")
 
     print(f"保留件数：{rep['stopped_count']} 件")
+    for it in rep["failed_items"]:
+        print(f"⚠ 失敗が続いて止めた項目：{it}" + ("（ほかの項目は続けている）" if rep["status"] == "RUNNING" else ""))
     print(f"受信箱：{rep['inbox_desc']}")
 
     ho = read_text(os.path.join(proj_dir, "handover")).strip()

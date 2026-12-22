@@ -92,6 +92,17 @@ def done_recent_ids(done_lines, limit=20):
     return out
 
 
+# bin/agent-relay の stop_failed_item が書く理由
+FAILED_RE = re.compile(r'(Q\d+) この項目だけ止めた：(.*)】')
+
+
+def failed_items(stopped_lines):
+    """「止めたもの」のうち、失敗が上限に達して agent-relay が移した項目を「Qnn：理由」で返す。
+    「次にやる」へ戻した行には前の理由が残るので、最後の理由だけを見る。"""
+    return [f'{m.group(1)}：{m.group(2)}'
+            for m in (FAILED_RE.match(x.rpartition('【止めた理由：')[2]) for x in stopped_lines) if m]
+
+
 def deps_of(line):
     """行に含まれる「Qnn のあと」の依存先 ID を出現順（重複除外）で返す。"""
     deps = []

@@ -16,7 +16,7 @@ import unittest
 
 for _k in [k for k in os.environ if k.startswith(("AGENT_RELAY_", "RELAY_"))]:
     os.environ.pop(_k)
-for _k in ("IDLE_KILL_MAX", "SKIP_ON_STOP", "UNTIL", "REVIEW_BACKEND"):   # 呼び出し元の agent-relay の設定も持ち込まない
+for _k in ("IDLE_KILL_MAX", "ITEM_MAX_FAILS", "SKIP_ON_STOP", "UNTIL", "REVIEW_BACKEND"):   # 呼び出し元の agent-relay の設定も持ち込まない
     os.environ.pop(_k, None)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import quiet_notify  # noqa: E402,F401
@@ -269,7 +269,7 @@ prompt = args[args.index("-p") + 1]
 with (D / "prompts.jsonl").open("a") as f: f.write(json.dumps(prompt) + "\\n")
 nth = len((D / "prompts.jsonl").read_text().splitlines())
 lane = pathlib.Path(re.search(r"レーンのフォルダ：([^（\\n]+)", prompt).group(1).strip())
-item = re.search(r"^- 項目：(?:-\\s+)?(Q\\d+)", prompt, re.M).group(1)
+item = re.search(r"^- 項目：(?:-\\s+)?(Q\\d+|inbox)", prompt, re.M).group(1)
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-" + item}), flush=True)
 def result(): print(%r, flush=True)
 def finish():
@@ -280,8 +280,8 @@ def loop(name):
 """ % (RESULT, LOOP)
 
 
-class RelayTest(Base):
-    """agent-relay ごと動かし、止めた理由・待ち時間・起こし直しを確かめる。"""
+class RelayBase(Base):
+    """agent-relay ごと動かす土台（tests/test_item_failure.py も使う）。"""
 
     def project(self, body, items=("Q01",), **extra):
         repo, self.proj = self.dir / "repo", self.dir / "home" / "demo"
@@ -310,6 +310,10 @@ class RelayTest(Base):
 
     def prompts(self):
         return [json.loads(x) for x in (self.dir / "prompts.jsonl").read_text().splitlines()]
+
+
+class RelayTest(RelayBase):
+    """止めた理由・待ち時間・起こし直しを確かめる。"""
 
     def test_long_background_test_completes_in_one_run(self):
         self.project("result()\nsubprocess.run([sys.executable,'-c',%r,str(D/'b.pid'),'7'])\nfinish(); result()\n" % BUSY)
@@ -378,14 +382,12 @@ class RelayTest(Base):
         (self.proj / "stop").touch()
         self.assertEqual(p.wait(timeout=30), 4)
 
-    def test_repeated_cut_stops_by_max_fails(self):
+    def test_repeated_cut_stops_only_the_item(self):
         self.project("result(); loop('w').wait()\n")
         p = self.start()
-        self.assertEqual(p.wait(timeout=60), 3, self.out())
+        self.assertEqual(p.wait(timeout=60), 0, self.out())
         self.assertEqual(len(self.prompts()), 2)
-        state = (self.proj / "state").read_text()
-        self.assertIn("Q01", state)
-        self.assertIn("見張りが止めた", state)
+        self.assertRegex((self.proj / "queue.md").read_text(), r"## 止めたもの[^#]*Q01[^#]*2回[^#]*見張りが止めた")
         self.assertNotIn("使用量", self.out())
         st = subprocess.run([str(RELAY), "demo", "status"], env=self.env, capture_output=True, text=True).stdout
         self.assertIn("見張りが止めた", st)
@@ -395,9 +397,9 @@ class RelayTest(Base):
                      IDLE_KILL_MAX="4", )
         self.env["MAX_FAILS"] = "1"
         p = self.start()
-        self.assertEqual(p.wait(timeout=60), 3, self.out())
+        self.assertEqual(p.wait(timeout=60), 0, self.out())
         self.assertGone(self.pid("b"))
-        self.assertIn("上限", (self.proj / "state").read_text())
+        self.assertIn("上限（IDLE_KILL_MAX）", (self.proj / "queue.md").read_text())
 
     def test_unmarked_143_still_backs_off_without_blaming_usage(self):
         self.project("sys.exit(143)\n")

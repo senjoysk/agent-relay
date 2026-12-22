@@ -32,6 +32,7 @@ REVIEW_BACKEND=claude   # claude（既定：会話内 Agent）| codex（本体�
 # REVIEW_TIMEOUT=600           # Codex 実行の無進捗タイムアウト秒
 # IDLE_KILL=600         # 最後の結果のあと、会話も裏の作業も動かないときに止めるまでの秒
 # IDLE_KILL_MAX=3600    # 裏の作業が動いていても、会話が進まなければ止める上限の秒
+# ITEM_MAX_FAILS=2      # その項目だけの失敗が何回になったら「止めたもの」へ移すか（README「区切りを終えられなかったとき」）
 QUEUE_NOTIFY=1          # 0 で、キューの通常の変更の通知を出さない（承認待ち・保留が増えた通知は出る。README「キューの変化の記録と通知」）
 QUEUE_ADVICE=0          # 1 で、必要なときだけ Claude を読むだけの権限で呼び、queue の直し方を提案させる（提案だけ。README「queue の直し方の提案」）
 # QUEUE_ADVICE_IDLE_MIN=10   # 排他All のためにレーンが空き続けてから呼ぶまでの分

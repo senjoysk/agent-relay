@@ -629,6 +629,10 @@ def snapshot(relay_dir, now=None):
             lane['tag'] = '再開待ち' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'再開待ち（{base_tag}）'
         else:
             lane['tag'] = '停止中（途中）' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'停止中（{base_tag}）'
+        fails = read(f'{ld}/item_fails').strip() if item and not hold else ''
+        if fails:
+            why = read(f'{ld}/item_fail_why').strip()
+            lane['tag'] += f'・起こし直し{fails}回' + (f'（{why}）' if why else '')
         if log:
             st = started_at(log)
             mtime = os.path.getmtime(log)
@@ -731,6 +735,7 @@ def snapshot(relay_dir, now=None):
         'queue_next': [queue_view.format_item(x) for x in waiting],
         'queue_stopped': [queue_view.format_item(x) for x in stopped],
         'queue_stopped_count': len(stopped),
+        'failed_items': queue_view.failed_items(stopped),
         'queue_done_count': len(done),
         **_loop_usage_field(relay_dir, todo, done, stopped),
         **inbox_info,

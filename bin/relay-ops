@@ -12,6 +12,7 @@
   relay-ops take-num          <DIR> <name> <prefix> <count> <repo_max> [lane_num]
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
   relay-ops item-in-todo      <DIR> <item_id>
+  relay-ops classify-failure  <phase> <終了コード> <会話のログ>   （区切りを終えられなかった失敗を global・item・error・unknown に分ける。「種類<TAB>理由」）
   relay-ops write-state       <DIR> <summary_line>
   relay-ops migrate-handover  <DIR>
   relay-ops queue-edit        <DIR> <begin|end|insert [--top|--after <Qnn>] [--exclusive <名|Qnn>]... [--barrier] <line>>
@@ -2285,6 +2286,89 @@ def cmd_finish_lane(argv):
     return 0
 
 
+# --- 区切りを終えられなかった失敗の分け方 ---
+# 会話の文に「usage limit」などが出てくるだけでは決めない。Claude Code が書いたエラーの行（is_error の result、
+# error つきの assistant、api_retry、拒否された rate_limit_event）と、result の文の始まりだけを見る
+LIMIT_START = re.compile(r"(you've hit your|you're out of|claude (ai )?usage limit|\S+ limit reached|credit balance|api error: 429\b)", re.I)
+AUTH_START = re.compile(r"(not logged in|invalid api key|please run /login|oauth token|failed to authenticate|api error: 40[13]\b)", re.I)
+API_START = re.compile(r"(api error(?!: 4\d\d)|unable to connect to api|rate limit|overloaded)", re.I)
+CRASH_SIGNALS = {4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 8: "SIGFPE", 10: "SIGBUS", 11: "SIGSEGV"}
+
+
+def _global_reason(text, code="", status=None):
+    """全体に関わるエラーなら理由の文、違えば空。ログの文は個人の情報を含みうるので、そのままは返さない。"""
+    text = text.strip() if isinstance(text, str) else ""
+    if code in ("rate_limit", "billing_error") or status == 429 or LIMIT_START.match(text):
+        return "使用量の上限"
+    if code == "authentication_failed" or status in (401, 403) or AUTH_START.match(text):
+        return "認証のエラー"
+    if code in ("server_error", "overloaded") or (isinstance(status, int) and status >= 500) or API_START.match(text):
+        return "通信・サーバーのエラー"
+    return ""
+
+
+def classify_failure(phase, rc, lines):
+    """(種類, 理由)。global＝全体に関わる、item＝その項目だけ、error＝エラーで終わったが理由が分からない、
+    unknown＝手がかりがない。error と unknown は呼び出し側が全体として扱う（unknown は見張りの印があれば項目）。"""
+    if phase == "reviewing":        # Codex のレビューの一時失敗。会話のログには出ない
+        return "unknown", ""
+    last, pending = None, ""        # 最後の result と、そのあとまだ立ち直っていないエラー
+    for raw in lines:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or ev.get("parent_tool_use_id"):
+            continue
+        kind = ev.get("type")
+        if kind == "result":
+            last, pending = ev, ""
+        elif kind == "assistant":
+            code = ev.get("error")
+            pending = (_global_reason("", code if isinstance(code, str) else "") or "?") if code else ""
+        elif kind == "system" and ev.get("subtype") == "api_retry":
+            pending = _global_reason("", str(ev.get("error") or ""), ev.get("error_status")) or "通信・サーバーのエラー"
+        elif kind == "rate_limit_event":
+            info = ev.get("rate_limit_info")
+            if isinstance(info, dict) and info.get("status") == "rejected" and not info.get("isUsingOverage"):
+                pending = "使用量の上限"
+    if pending:
+        return ("error", "") if pending == "?" else ("global", pending)
+    if last is not None:
+        text, subtype = last.get("result"), str(last.get("subtype") or "")
+        failed = bool(last.get("is_error")) or subtype != "success"
+        if isinstance(text, str) and text.startswith("Prompt is too long"):
+            return "item", "会話が長くなりすぎて続けられなかった"
+        # 正常に終わった会話の文は、上限の知らせだけを見る（「API Error の表示を直した」などを取り違えない）
+        limited = isinstance(text, str) and LIMIT_START.match(text.strip())
+        why = _global_reason(text, "", last.get("api_error_status")) if failed or limited else ""
+        if why:
+            return "global", why
+        if subtype.startswith("error_max_"):
+            return "item", "会話が手番などの上限で終わった"
+        if failed:
+            return "error", ""
+        if rc == 0:
+            return "item", "会話は終わったが state が書かれていない"
+    if rc - 128 in CRASH_SIGNALS:
+        return "item", f"会話のプロセスが {CRASH_SIGNALS[rc - 128]} で落ちた"
+    return "unknown", ""
+
+
+def cmd_classify_failure(argv):
+    if len(argv) < 3:
+        sys.exit(2)
+    rc = int(argv[1]) if argv[1].isdigit() else -1
+    kind, why = "unknown", ""
+    try:
+        with open(argv[2], encoding="utf-8", errors="replace") as f:
+            kind, why = classify_failure(argv[0], rc, f)
+    except OSError:
+        pass
+    print(f"{kind}\t{why}")
+    return 0
+
+
 def cmd_item_in_todo(argv):
     """指定の項目が queue.md の「## 次にやる」にあれば 0、なければ 1 を返す。
     queue.md または「## 次にやる」が存在しない場合・inbox の場合は安全側で 0 を返す。"""
@@ -2801,6 +2885,7 @@ def main(argv):
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
         "item-in-todo": cmd_item_in_todo,
+        "classify-failure": cmd_classify_failure,
         "write-state": cmd_write_state,
         "migrate-handover": cmd_migrate_handover,
         "queue-edit": cmd_queue_edit,

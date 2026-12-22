@@ -55,7 +55,8 @@
 # 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、
 #           IDLE_KILL=秒（最後の結果のあと、会話も裏の作業も動かないときに止めるまで。既定600）、
 #           IDLE_KILL_MAX=秒（裏の作業が動いていても止めるまで。既定3600。IDLE_KILL より短ければ IDLE_KILL に上げる）、
-#           MAX_FAILS=回（区切りを終えられないのが何回続いたら止めるか。既定2。使用量の上限を待って続けるなら大きく。30分ごとにやり直す）
+#           MAX_FAILS=回（全体に関わる失敗が何回続いたらループを止めるか。既定2。使用量の上限を待って続けるなら大きく。30分ごとにやり直す）、
+#           ITEM_MAX_FAILS=回（その項目だけの失敗が何回になったら「止めたもの」へ移すか。既定2。MAX_FAILS=1 なら1）
 set -u
 zmodload zsh/system || { echo "zsh/system が使えない" >&2; exit 1; }
 
@@ -198,6 +199,7 @@ WATCH_ID=""
 # レーンごとに違うよう、サブシェル自身の PID を入れる（$$ と RANDOM はレーンどうしで同じになりうる）。末尾の . は番号の前方一致よけ
 watch_prepare() {
   : > "$1/idle_kill"
+  : > "$1/rc"   # 会話の途中で子が落ちたとき、前の会話の終了コードで失敗を分けない
   WATCH_ID="${RELAY_WATCH_ID:+$RELAY_WATCH_ID:}relay-${sysparams[pid]}-$(date +%s)-${RANDOM}."
 }
 # 使い方：watch_start 会話のPID ログ レーンのフォルダ（WPID に見張りの PID を入れる）
@@ -213,11 +215,11 @@ watch_end() {
   # 起動直後に USR1 が届くと、その信号で終わる（128+30）
   [ "$wrc" -eq 0 ] || [ "$wrc" -eq 158 ] || echo "⚠ 会話の見張り（relay-watch）が途中で落ちていた（終了コード ${wrc}）。裏に残ったものがあるかもしれない" >&2
 }
-# 会話が state を書き終えていたら呼ぶ。見張りが止めていても終わった区切りなので、印・回数・終了コードを残さない
-# （残すと、あとのレビューや取り込みの失敗を、見張りや外からの停止のせいと取り違える）
+# 会話が state を書き終えていたら呼ぶ。見張りが止めていても終わった区切りなので、印と終了コードを残さない
+# （残すと、あとのレビューや取り込みの失敗を、見張りや外からの停止のせいと取り違える）。
+# 項目ごとの失敗の回数（item_fails）は消さない。消すと、起こし直しだけが毎回落ちる項目を限りなくやり直す
 watch_forget() {
   : > "$1/idle_kill"
-  : > "$1/idle_kills"
   echo 0 > "$1/rc"
 }
 # 見張りが止めた理由の文（止めていなければ空）
@@ -866,9 +868,11 @@ save_to_branch() {
   if git -C "$wt" show-ref --verify --quiet "refs/heads/${prefix}/${item}-${stamp}"; then
     stamp=$(date +%m%d-%H%M%S)
   fi
-  git -C "$wt" add -A >/dev/null 2>&1
   local sha base commits target kind
-  sha=$(git -C "$wt" stash create "$msg" 2>/dev/null)
+  # git が動かない（index.lock が残っているなど）のを「変更なし」と取り違えて、作業を消さない
+  git -C "$wt" add -A >/dev/null 2>&1 || return 1
+  sha=$(git -C "$wt" stash create "$msg" 2>/dev/null) || return 1
+  [ -n "$sha" ] || git -C "$wt" diff --cached --quiet HEAD 2>/dev/null || return 1
   base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
   commits=0
   [ -n "$base" ] && commits=$(git -C "$wt" rev-list --count "${base}..HEAD" 2>/dev/null || echo 0)
@@ -1049,7 +1053,8 @@ clear_lane_files() {
            review_backend review_rounds review_fix_cycles review_passed_head \
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
-           dispatched_run_id log logs start model rc commits idle_kill idle_kills; do
+           dispatched_run_id log logs start model rc commits idle_kill idle_kills \
+           item_fails item_fail_why item_failed; do
     rm -f "$lane_dir/$f"
   done
 }
@@ -1899,7 +1904,7 @@ run_lane_worker() {
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   local line=$(cat "$lane_dir/line" 2>/dev/null)
   local newnums=$(cat "$lane_dir/newnums" 2>/dev/null)
-  local cut_why=$(idle_kill_text "$lane_dir")
+  local cut_why=$(idle_kill_text "$lane_dir") fail_why=$(cat "$lane_dir/item_fail_why" 2>/dev/null)
   : > "$lane_dir/idle_kill"
 
   if [ "$mode" = "merge_only" ]; then
@@ -1926,6 +1931,7 @@ run_lane_worker() {
     rm -f "$lane_dir/state" "$lane_dir/extra" "$lane_dir/review_warn" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind" \
           "$lane_dir/leftover_ref" "$lane_dir/leftover_kind" "$lane_dir/save_failed" "$lane_dir/waiting_merge" \
           "$lane_dir/warnings" "$lane_dir/fix_priority" "$lane_dir/rc"
+    : > "$lane_dir/item_failed"
   fi
   echo work > "$lane_dir/phase"
 
@@ -1979,6 +1985,8 @@ run_lane_worker() {
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
     [ -n "$cut_why" ] && PROMPT="$PROMPT
 - 切れた理由：${cut_why}。終わらない待ち（until・sleep のループなど）を裏に残さず、長いテストは分けて流す。"
+    [ -z "$cut_why" ] && [ -n "$fail_why" ] && PROMPT="$PROMPT
+- 切れた理由：${fail_why}。終わるときは必ず state の1行目を書く。"
     if [ -s "$lane_dir/temp_stash" ]; then
       PROMPT="$PROMPT
 - コミットしなかった変更は agent-relay が退避していて、作業ツリーには出ていない（取り込みのあとで relay/leftover の枝に残す）。作り直さない。"
@@ -2151,6 +2159,45 @@ finish_and_upkeep_locked() {
   fi
 }
 
+# --- 区切りを終えられなかったときの扱い ---
+# 全体に関わる失敗（使用量の上限・認証・通信、見分けられないもの）は全レーンで待ち、FAILS で数える。
+# その項目だけの失敗（見張りの打ち切り・会話の異常終了）は項目ごとに数え（lanes/N/item_fails）、上限でその項目だけを止める。
+# 完了を挟まずに別々の項目が ITEM_FAIL_SPREAD 件失敗したら（案件の item_fails に「時刻 項目」で残す）、全体の不調とみなす
+ITEM_FAIL_SPREAD=3
+
+# 項目ごとの上限。MAX_FAILS は「使用量の上限を待つ」ために大きくすることがあり、そのまま使うと待たずに何度も起こし直してしまう
+item_fail_limit() {
+  if [[ "${ITEM_MAX_FAILS:-}" == <1-> ]]; then echo "$ITEM_MAX_FAILS"
+  elif [ "${MAX_FAILS:-2}" -lt 2 ] 2>/dev/null; then echo 1
+  else echo 2
+  fi
+}
+
+# その項目だけの失敗を案件の item_fails に足し、続けて失敗した別々の項目を「・」でつないで返す。
+# 記録は完了のたびに空にする。1日（全体で待つ BACKOFF_SEC の分は足す）より前のものは、古い起動の残りとして落とす
+item_fail_spread() {
+  local item=$1 f="$DIR/item_fails" now=$(now_epoch) kept
+  kept=$(awk -v from=$(( now - 86400 - BACKOFF_SEC )) '$1 >= from' "$f" 2>/dev/null)
+  { [ -n "$kept" ] && print -r -- "$kept"; print -r -- "$now $item"; } > "$f.tmp" && mv -f "$f.tmp" "$f"
+  awk '!seen[$2]++ { printf "%s%s", (n++ ? "・" : ""), $2 }' "$f"
+}
+
+# 上限に達した項目を、会話が STOP と書いたときと同じ形にする（退避して phase=finished）。後始末は reap_lane の STOP の枝。
+# 先に state・印・review_stopped を書くので、途中で落ちても次の起動で退避からやり直す
+stop_failed_item() {
+  local n=$1 item=$2 why=$3 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" TEMP_STASH=""
+  printf "STOP: %s この項目だけ止めた：%s\n" "$item" "$why" > "$lane_dir/state"
+  restore_saved_pub "$lane_dir"
+  echo 1 > "$lane_dir/item_failed"
+  echo review_stopped > "$lane_dir/phase"
+  abort_rebase_if_any "$wt"
+  if restore_temp_stash "$n" "$item" \
+     && ! save_to_branch "$wt" "relay/stopped" "$item" "relay: $item" "$lane_dir/stopped_ref" "$lane_dir/stopped_kind"; then
+    write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
+  fi
+  echo finished > "$lane_dir/phase"
+}
+
 reap_lane() {
   local n=$1 lane_dir="$DIR/lanes/$1"
   local ph=$(cat "$lane_dir/phase" 2>/dev/null)
@@ -2190,11 +2237,55 @@ reap_lane() {
   if { [ "$ph" = "reviewing" ] || [ "$ph" = "review_fixing" ]; } && [ ! -f "$lane_dir/HOLD" ]; then
     st=""
   fi
-  local pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
   local log=$(cat "$lane_dir/log" 2>/dev/null)
   local model=$(cat "$lane_dir/model" 2>/dev/null)
   local start=$(cat "$lane_dir/start" 2>/dev/null)
   local rc=$(cat "$lane_dir/rc" 2>/dev/null)
+
+  # 区切りを終えられなかった：止めの印（stop）・全体（global）・この項目だけ（item）に分ける
+  local fail_kind="" fail_why="" fail_n=0
+  case "$st" in
+    CONTINUE*|DONE*|STOP*) ;;
+    *)
+      local cut_why=$(idle_kill_text "$lane_dir") judged="" rc_why="終了コード ${rc:-?}" spread=""
+      if [ "${rc:-}" = "143" ]; then rc_why="終了コード 143＝外から止められた"
+      else rc_why="${rc_why}。使用量の上限かもしれない"
+      fi
+      if [ -e "$STOPFLAG" ] && { [ "${rc:-}" = "143" ] || [ -n "$cut_why" ]; }; then
+        fail_kind=stop
+      else
+        judged=$("$OPS" classify-failure "$ph" "${rc:--}" "$(tail -1 "$lane_dir/logs" 2>/dev/null)" 2>/dev/null)
+        fail_kind=${judged%%$'\t'*}
+        fail_why=${judged#*$'\t'}
+        # エラーで終わった会話の後始末を見張りがしただけなら、項目のせいにしない
+        if [ "$fail_kind" != global ] && [ "$fail_kind" != error ] && [ -n "$cut_why" ]; then
+          fail_kind=item; fail_why=$cut_why
+        fi
+        [ "$fail_kind" = item ] || { fail_kind=global; fail_why=${fail_why:-$rc_why}; }
+      fi
+      if [ "$fail_kind" = item ]; then
+        spread=$(item_fail_spread "$item")
+        local -a spread_items=( ${(s:・:)spread} )
+        if [ "${#spread_items}" -ge "$ITEM_FAIL_SPREAD" ]; then
+          fail_kind=global
+          fail_why="別々の項目（${spread}）が続けて失敗したので全体の不調とみなす。最後の失敗は、${fail_why}"
+        else
+          spread=""
+          fail_n=$(cat "$lane_dir/item_fails" 2>/dev/null)
+          [[ "$fail_n" == <-> ]] || fail_n=0
+          fail_n=$((fail_n + 1))
+          echo "$fail_n" > "$lane_dir/item_fails"
+          print -r -- "$fail_why" > "$lane_dir/item_fail_why"
+          # inbox は「止めたもの」に移せない（移さず続けると配り直しが終わらない）ので、下の枝で全体を止める
+          if [ "$fail_n" -ge "$(item_fail_limit)" ] && [ "$item" != inbox ]; then
+            stop_failed_item "$n" "$item" "${fail_n}回区切りを終えられなかった（${fail_why}）"
+            st=$(head -1 "$lane_dir/state" 2>/dev/null)
+          fi
+        fi
+      fi
+      [ "$fail_kind" = global ] && : > "$lane_dir/item_fail_why" ;;
+  esac
+  local pub=$(sed -n '2,$p' "$lane_dir/state" 2>/dev/null)
   local commits=$(cat "$lane_dir/commits" 2>/dev/null)
   [ -n "$commits" ] || commits=0
   local extra=$(cat "$lane_dir/extra" 2>/dev/null)
@@ -2218,6 +2309,7 @@ reap_lane() {
   case "$st" in
     CONTINUE*|DONE*)
       FAILS=0; STOPS=0
+      : > "$DIR/item_fails"   # 1つでも終われば、全体の不調ではない
       local fkind=continue
       [[ "$st" = DONE* ]] && fkind=done
       rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
@@ -2299,6 +2391,24 @@ reap_lane() {
         STOP_EXIT=2
         DRAINING=1
         rm -f "$lane_dir/pid"
+      elif [ -s "$lane_dir/item_failed" ]; then
+        # この項目だけの失敗が上限に達した：人の判断待ちの STOP ではないので、SKIP_ON_STOP・STOPS に関わらず次へ進む
+        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
+        [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
+        if with_lock "$DIR/lock" "$OPS" item-in-todo "$DIR" "$item"; then
+          STOP_REASON="STOP: $item を「止めたもの」へ移せなかった（${st#STOP: }）"
+          COND_SAFETY="$STOP_REASON"
+          COND_SAFETY_CODE="max_fails"
+          STOP_EXIT=3
+          DRAINING=1
+          notify "$NAME" "[レーン$n] ${STOP_REASON#STOP: }$usum$extra"
+        else
+          local go_on="ほかの項目は続ける"
+          { [ "$DRAINING" -eq 1 ] || [ -e "$STOPFLAG" ]; } && go_on="「止めたもの」に移した"
+          notify "$NAME" "[レーン$n] ${st#STOP: }。${go_on}$usum$extra"
+        fi
+        clear_lane "$n"
       elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
@@ -2318,52 +2428,50 @@ reap_lane() {
         clear_lane "$n"
       fi ;;
     *)
-      local cut_why=$(idle_kill_text "$lane_dir") rc_why="終了コード ${rc:-?}"
-      [ "${rc:-}" = "143" ] && rc_why="終了コード 143＝外から止められた"
-      local by_stop=0 ures="${st:-FAIL}"
-      if [ -e "$STOPFLAG" ] && { [ "${rc:-}" = "143" ] || [ -n "$cut_why" ]; }; then
-        by_stop=1; ures="STOP(TERM)"
-      fi
+      local ures="${st:-FAIL}"
+      [ "$fail_kind" = stop ] && ures="STOP(TERM)"
       [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
       rm -f "$lane_dir/dispatched_run_id"
       with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "$ures" "$lane_dir"
       rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
-      if [ "$by_stop" -eq 1 ]; then
+      local waiting=0 bo_now=$(cat "$DIR/backoff" 2>/dev/null)
+      [[ "$bo_now" == <-> ]] && [ "$(now_epoch)" -lt "$bo_now" ] && waiting=1
+      if [ "$fail_kind" = stop ]; then
         if [ -n "$cut_why" ]; then
           echo "[レーン$n] $item：${cut_why}。止めの印があるので起こし直さない"
         else
           echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
         fi
-      elif [ -n "$cut_why" ]; then
-        # 見張りが止めた：使用量の上限ではないので待たない。ほかのレーンの完了で消える FAILS ではなく、項目ごとに数える
-        local cuts=$(cat "$lane_dir/idle_kills" 2>/dev/null)
-        cuts=$(( ${cuts:-0} + 1 ))
-        echo "$cuts" > "$lane_dir/idle_kills"
-        if [ "$cuts" -ge "${MAX_FAILS:-2}" ]; then
-          : > "$lane_dir/idle_kills"   # 人が見たあとの起動では数え直す
-          STOP_REASON="STOP: $item で${cuts}回続けて、${cut_why}"
-          COND_SAFETY="$STOP_REASON"
-          COND_SAFETY_CODE="max_fails"
-          STOP_EXIT=3
-          DRAINING=1
-          notify "$NAME" "[レーン$n] $item で${cuts}回続けて、${cut_why}。ログを見て"
-        else
-          notify "$NAME" "[レーン$n] $item：${cut_why}。待たずに続きから起こし直す（${cuts}回目）"
-        fi
+      elif [ "$fail_kind" = item ] && [ "$fail_n" -ge "$(item_fail_limit)" ]; then   # ここに来るのは inbox だけ
+        : > "$lane_dir/item_fails"   # 人が見たあとの起動では数え直す
+        STOP_REASON="STOP: $item が${fail_n}回区切りを終えられなかった（${fail_why}）"
+        COND_SAFETY="$STOP_REASON"
+        COND_SAFETY_CODE="max_fails"
+        STOP_EXIT=3
+        DRAINING=1
+        notify "$NAME" "[レーン$n] ${STOP_REASON#STOP: }。ログを見て"
+      elif [ "$fail_kind" = item ]; then
+        local again="待たずに続きから起こし直す（${fail_n}回目）。ほかのレーンは続ける"
+        [ "$waiting" -eq 1 ] && again="全体の待ちが明けたら続きから起こし直す（${fail_n}回目）"
+        # 件数の上限だけで止まりかけているときは、失敗した分を戻すので、この起動のうちに起こし直す
+        { [ -n "$COND_SAFETY" ] || [ "$COND_MANUAL" -eq 1 ] || [ "$COND_UNTIL" -eq 1 ] || [ -e "$STOPFLAG" ]; } && again="次の起動で続きから起こし直す（${fail_n}回目）"
+        notify "$NAME" "[レーン$n] $item：${fail_why}。${again}"
       else
-        FAILS=$((FAILS + 1))
-        if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
-          STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（${rc_why}）"
+        # 待っている間に、先に始まっていたほかのレーンも落ちたのは同じ不調なので、数えない（数えるとレーンの数だけで上限に届く）
+        [ "$waiting" -eq 1 ] || FAILS=$((FAILS + 1))
+        if [ "$waiting" -eq 0 ] && [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
+          : > "$DIR/item_fails"   # 人が見たあとの起動では数え直す
+          STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（$item：${fail_why}）"
           COND_SAFETY="$STOP_REASON"
           COND_SAFETY_CODE="max_fails"
           STOP_EXIT=3
           DRAINING=1
-          notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（${rc_why}）。ログを見て"
+          notify "$NAME" "[レーン$n] ${STOP_REASON#STOP: }。ログを見て"
         else
-          local bo_until=$(( $(now_epoch) + BACKOFF_SEC ))
-          echo "$bo_until" > "$DIR/backoff"
-          [ "${rc:-}" = "143" ] || rc_why="${rc_why}。使用量の上限かもしれない"
-          echo "[レーン$n] 区切りを終えられなかった（${rc_why}）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+          [ "$waiting" -eq 1 ] || print -r -- "全体で待機（$item：${fail_why}）" > "$DIR/backoff_why"
+          echo $(( $(now_epoch) + BACKOFF_SEC )) > "$DIR/backoff"
+          local wait_msg="[レーン$n] $item：区切りを終えられなかった（${fail_why}）。全レーンで$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+          if [ "$waiting" -eq 1 ]; then print -r -- "$wait_msg"; else notify "$NAME" "$wait_msg"; fi
         fi
       fi ;;
   esac
@@ -2429,7 +2537,8 @@ run_meta_heartbeat() {
   [ -e "$STOPFLAG" ] && stop_b=true
   if [ "${IN_BACKOFF:-0}" -eq 1 ] && [ "$DRAINING" -eq 0 ] && [ -n "${BO_TS:-}" ]; then
     st_val="WAITING"
-    w_reason_json='"一時失敗・使用量上限の待機"'
+    local w_why=$(cat "$DIR/backoff_why" 2>/dev/null)
+    w_reason_json=$(jq -Rn --arg v "${w_why:-一時失敗・使用量上限の待機}" '$v')
     w_ep_json="$BO_TS"
     local w_at
     w_at=$(date -r "$BO_TS" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "")
@@ -2827,6 +2936,7 @@ while true; do
       IN_BACKOFF=1
     else
       rm -f "$DIR/backoff"
+      : > "$DIR/backoff_why"
       BO_TS=""
     fi
   fi
