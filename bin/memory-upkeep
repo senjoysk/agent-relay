@@ -11,6 +11,8 @@
 数えるのは usage.tsv の行（区切りの数）。前の棚卸しを足したときの行数を <案件のフォルダ>/memory-inventory.at に持つ。
 """
 import datetime
+import importlib.machinery
+import importlib.util
 import os
 import pathlib
 import re
@@ -26,6 +28,16 @@ def active_part(text):
     return text if i < 0 else text[:i]
 
 
+def relay_ops():
+    """queue の更新前後の検査は relay-ops のものを使う。"""
+    path = str(pathlib.Path(__file__).with_name("relay-ops"))
+    loader = importlib.machinery.SourceFileLoader("relay_ops", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("relay_ops", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
 def add_item(queue, item_for):
     text = queue.read_text(encoding="utf-8")
     if MARK in active_part(text):
@@ -37,8 +49,15 @@ def add_item(queue, item_for):
         return None
     n = int(m.group(1))
     q = f"Q{n:02d}"
+    before = text
     text = text[:head.end()] + item_for(q) + "\n" + text[head.end():]
     text = re.sub(r"^次の番号：Q\d+$", f"次の番号：Q{n + 1:02d}", text, count=1, flags=re.M)
+    ops = relay_ops()
+    errors = ops.new_errors(before, text, ops.active_lanes(queue.parent), set(ops.load_exclusive_groups(queue.parent)))
+    if errors:
+        causes = " / ".join(e["cause"] for e in errors)
+        print(f"⚠ 整合性の異常が増えるので棚卸しの項目を足さなかった（{causes}）")
+        return False
     tmp = queue.with_name(".queue.md.new")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, queue)
@@ -81,6 +100,8 @@ def main(argv):
                 f"一覧を `{out}` に書く。消す・直すのは人の了承のあと監督が行う")
 
     q = add_item(d / "queue.md", item_for)
+    if q is False:  # 次の区切りでもう一度試す
+        return 0
     at.write_text(f"{rows}\n")
     if q:
         print(f"{MARK}の項目 {q} を「次にやる」の一番上に足した")

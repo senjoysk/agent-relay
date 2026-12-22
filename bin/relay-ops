@@ -16,6 +16,7 @@
   relay-ops code-patch-changed <WT> <pre_base> <pre_head> <post_base> <post_head> <code_paths...>
   relay-ops count-review-rounds <review_model> <log_file...>
 """
+import collections
 import datetime
 import hashlib
 import json
@@ -545,9 +546,10 @@ def _move_candidate(queue, items, info, edges, anchor, moving, done, allowed_gro
     return ordered
 
 
-def check_queue(q_text, running, allowed_groups):
+def check_queue(q_text, running, allowed_groups, moves=None):
     """queue を最後まで配れるかを調べる（副作用なし）。
-    異常（issues）と、人の答え・片付けを待っているだけの保留（held）を分けて返す。"""
+    異常（issues）と、人の答え・片付けを待っているだけの保留（held）を分けて返す。
+    moves に list を渡すと、並べ替え案を (異常の項目, 移し先の行, 移す [(id, 行)]) で足す。"""
     _, _, todo = parse_todo_section(q_text)
     s_ids, d_ids = stopped_ids(q_text), done_ids(q_text)
     hold_ids = {item for _, item, _, tag in running if tag == "HOLD" and item != "inbox"}
@@ -659,6 +661,8 @@ def check_queue(q_text, running, allowed_groups):
                                       d_ids | run_ids | held_ids, allowed_groups,
                                       found[0] if found else None)
         if ordered:
+            if moves is not None:
+                moves.append((names, broken[anchor][1], [broken[m] for m in ordered]))
             fix = (f"{'・'.join(_label(broken[m][0], m) for m in ordered)} をこの順で "
                    f"{_label(broken[anchor][0], anchor)} の直前へ移す（移す項目を先に実行してよいかは確かめる）")
         elif kind == "last_conflict":
@@ -1130,6 +1134,154 @@ def append_handoff(memory_index, raw_handoff):
     atomic_write(idx_path, existing + sep + "\n".join(to_add) + "\n")
 
 
+# --- queue の更新の前後比較（確定直前の検査）。queue.md の項目を増やす・直す経路はすべてここを通す ---
+def _id_counts(q_text):
+    """番号ごとの出現数。次にやる・止めたものは行ごと、済んだものは有無で数える。"""
+    _, _, todo = parse_todo_section(q_text)
+    stopped = re.search(r"^## 止めたもの[^\n]*\n(.*?)(?=^## |\Z)", q_text, re.M | re.S)
+    ids = [i for i, _ in todo] + list(done_ids(q_text))
+    if stopped:
+        ids += [l[2:].split()[0].rstrip("：:") for l in stopped.group(1).splitlines()
+                if l.startswith("- ") and l[2:].split()]
+    return collections.Counter(i for i in ids if _QID_RE.fullmatch(i))
+
+
+def _issue_names(issue):
+    return {"番号なしの項目" if n.startswith("番号なしの項目") else n for n in issue["items"]}
+
+
+def new_errors(before, after, running, allowed_groups, moves=None):
+    """before から after への更新で新しく増える異常を返す。元からある異常・保留は数えない。
+    不正な排他の印は、その項目が配られないだけなのでここでは止めない。"""
+    if parse_todo_section(before)[0] is not None and parse_todo_section(after)[0] is None:
+        return [{"type": "no_todo_section", "items": [], "cause": "「## 次にやる」の見出しがなくなる"}]
+    old = [i for i in check_queue(before, running, allowed_groups)["issues"] if i["severity"] == "error"]
+    cur = [i for i in check_queue(after, running, allowed_groups, moves)["issues"] if i["severity"] == "error"]
+    broken = set().union(*[_issue_names(i) for i in old])
+    counts_old, counts_cur = _id_counts(before), _id_counts(after)
+    out = [{"type": "duplicate", "items": [i], "cause": f"{i} が重複する"}
+           for i, n in sorted(counts_cur.items()) if n > 1 and n > counts_old[i]]
+    for issue in cur:
+        kind, names = issue["type"], _issue_names(issue)
+        if kind in ("duplicate", "invalid_tag", "blocked_by_issue"):
+            continue
+        if kind in ("missing_dependency", "dependency_cycle"):
+            known = any(o["type"] == kind and names <= _issue_names(o) for o in old)
+        else:
+            known = names <= broken
+        if not known:
+            out.append(issue)
+    return out
+
+
+def _move_before(q_text, anchor_line, moving_lines):
+    start, end, _ = parse_todo_section(q_text)
+    body = [l if l.endswith("\n") else l + "\n" for l in q_text[start:end].splitlines(keepends=True)]
+    body = [l for l in body if l.rstrip("\n") not in moving_lines]
+    at = [l.rstrip("\n") for l in body].index(anchor_line)
+    body[at:at] = [l + "\n" for l in moving_lines]
+    return q_text[:start] + "".join(body) + q_text[end:]
+
+
+def _place_new_prerequisites(before, after, new_ids, running, allowed_groups):
+    """今回足した項目（new_ids）だけを動かせば解消する逆依存は、依存順で必要な項目の直前へ移す。
+    (本文, 残る新しい異常, 移したことの説明) を返す。既存の行の順は変えない。"""
+    notes = []
+    for _ in range(len(new_ids) + 1):
+        moves = []
+        errors = new_errors(before, after, running, allowed_groups, moves)
+        wanted = [e.get("items") for e in errors]
+        move = next((m for m in moves if m[0] in wanted and all(i in new_ids for i, _ in m[2])), None)
+        if move is None:
+            break
+        _, anchor_line, moving = move
+        after = _move_before(after, anchor_line, [l for _, l in moving])
+        anchor_id = anchor_line[2:].split()[0].rstrip("：:")
+        notes.append(f"前提の {'・'.join(i for i, _ in moving)} を {anchor_id} の直前に入れた")
+    return after, errors, notes
+
+
+def save_rejected(d, label, sections):
+    """反映しなかった案を <DIR>/rejected/ に残し、DIR からの相対パスを返す。"""
+    folder = pathlib.Path(d) / "rejected"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y%m%d-%H%M%S")
+    path, n = folder / f"{stamp}-{label}.md", 1
+    while path.exists():
+        n += 1
+        path = folder / f"{stamp}-{label}-{n}.md"
+    atomic_write(path, "".join(f"## {title}\n{body.rstrip()}\n\n" for title, body in sections if body.strip()))
+    return f"rejected/{path.name}"
+
+
+def _apply_additions(base, raw_new, raw_notes, kind, item):
+    """new.md と notes.md を base に反映した案と、付随する情報を返す。"""
+    info = {"new_ids": [], "rejected": [], "legacy": [], "held": [], "note_issues": []}
+    text = base
+    if raw_new.strip():
+        if kind in ("approve_halt", "approve_skip"):
+            text, info["rejected"], info["legacy"], info["held"] = insert_new_items_pending_approval(text, raw_new, item)
+            info["new_ids"] = list(info["held"])
+        else:
+            info["new_ids"] = [iid for iid, _, _ in _parse_new_items(raw_new)[0]]
+            text, info["rejected"], info["legacy"] = insert_new_items(text, raw_new)
+    if raw_notes.strip():
+        text, info["note_issues"] = apply_notes(text, raw_notes, self_item=item)
+    return text, info
+
+
+def _hold_additions(base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref):
+    """不整合な案の代わりに作る本文。追加の項目は「止めたもの」に置き、追記は1行ずつ確かめて反映する。
+    反映できない追記の対象（前提や印が欠けたまま配られる）と、置き換え先が保留になる取り消しの対象は
+    「止めたもの」へ移す（実行中は触らない）。"""
+    parsed, _, _ = _parse_new_items(raw_new)
+    new_ids = {iid for iid, _, _ in parsed}
+    bad = {n for e in errors for n in e["items"]}
+    running_ids = {r[1] for r in running}
+    used = set(_id_counts(base)) | running_ids
+    reason = f"整合性の保留。詳しくは {ref}"
+    pending = ""
+    if kind in ("approve_halt", "approve_skip"):
+        pending = f" 【承認待ち：{item or '要承認の区切り'}が足した。人が了承したら「次にやる」へ移す】"
+    held = []
+    for iid, line, _ in parsed:
+        if iid not in used:
+            used.add(iid)
+            held.append(f"{line}{pending} 【{reason}】")
+    text = insert_stopped_lines(base, held)
+    note_issues, hold_targets = [], {}
+    for raw in raw_notes.splitlines():
+        s = raw.strip()
+        s = s[2:].strip() if s.startswith("- ") else s
+        if not s:
+            continue
+        target = s.split()[0].rstrip("：:")
+        if target in new_ids:
+            continue
+        if re.match(r"^Q\d+\s+取り消し", s):
+            unsafe = bool(new_ids)
+        else:
+            deps = set(deps_of(s[len(s.split()[0]):]))
+            unsafe = bool(deps) and (target in bad or bool(deps & (new_ids | bad)))
+        if not unsafe:
+            candidate, issues = apply_notes(text, raw, self_item=item)
+            try:
+                unsafe = bool(new_errors(text, candidate, running, allowed_groups))
+            except Exception:
+                unsafe = True
+            if not unsafe:
+                text = candidate
+                note_issues += issues
+        if unsafe:
+            hold_targets.setdefault(target, []).append(s.replace("【", "（").replace("】", "）"))
+    moved = []
+    for target, notes in hold_targets.items():
+        if target not in running_ids and find_item_in_todo(text, target):
+            text = skip_item_in_queue(text, target, f"{reason}。反映していない追記：{' ／ '.join(notes)}")
+            moved.append(target)
+    return text, note_issues, moved
+
+
 def cmd_finish_lane(argv):
     if len(argv) < 3:
         sys.exit(2)
@@ -1174,26 +1326,52 @@ def cmd_finish_lane(argv):
                 formatted_done.append(line)
             q_text = insert_done_lines(q_text, formatted_done)
 
-        issued_new_ids = []
-        if raw_new.strip():
-            if kind in ("approve_halt", "approve_skip"):
-                q_text, rejected_new, legacy_barrier_ids, held_ids = insert_new_items_pending_approval(
-                    q_text, raw_new, item
-                )
-                issued_new_ids = list(held_ids)
-                if held_ids:
-                    joined_ids = "・".join(held_ids)
-                    prefix = f"要承認 {item} が足した" if item else "要承認が足した"
-                    warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
-            else:
-                parsed_new, _, _ = _parse_new_items(raw_new)
-                issued_new_ids = [iid for iid, _, _ in parsed_new]
-                q_text, rejected_new, legacy_barrier_ids = insert_new_items(q_text, raw_new)
-            for rej in rejected_new:
-                append_handover_lines(d, [f"NEW（形式外）：{rej}"])
-                warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
-            for bid in legacy_barrier_ids:
-                warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
+        running = [r for r in active_lanes(d) if r[0] != lane_dir.name]
+        allowed_groups = set(load_exclusive_groups(d))
+        # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
+        def skip_self(text):
+            if kind == "approve_skip" and not done_lines and item and item != "inbox":
+                st_first = (state_text.splitlines() or [""])[0].strip()
+                why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+                return skip_item_in_queue(text, item, why)
+            return text
+
+        base = q_text
+        proposal, info = _apply_additions(base, raw_new, raw_notes, kind, item)
+        issued_new_ids = info["new_ids"]
+        note_issues = info["note_issues"]
+        try:
+            q_text, errors, moved_notes = _place_new_prerequisites(
+                skip_self(base), skip_self(proposal), set(issued_new_ids), running, allowed_groups
+            )
+        except Exception as e:  # 検査の失敗で完了の記録や追加依頼を失わない
+            errors = [{"items": [], "cause": f"整合性を検査できない（{type(e).__name__}）"}]
+        if errors:
+            causes = " / ".join(e["cause"] for e in errors)
+            ref = save_rejected(d, f"lane{lane_dir.name}-{item or 'item'}",
+                                [("原因", causes), ("new.md", raw_new), ("notes.md", raw_notes)])
+            q_text, note_issues, stopped = _hold_additions(
+                base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
+            )
+            q_text = skip_self(q_text)
+            tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
+            msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
+            warnings.append(msg)
+            append_handover_lines(d, [msg])
+        else:
+            warnings.extend(moved_notes)
+            if info["held"]:
+                joined_ids = "・".join(info["held"])
+                prefix = f"要承認 {item} が足した" if item else "要承認が足した"
+                warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
+        for rej in info["rejected"]:
+            append_handover_lines(d, [f"NEW（形式外）：{rej}"])
+            warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
+        for bid in info["legacy"]:
+            warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
+        for label, unm in note_issues:
+            append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
+            warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
 
         if item == "inbox":
             now_ep = _now_epoch()
@@ -1203,18 +1381,6 @@ def cmd_finish_lane(argv):
                 "issued_ids": issued_new_ids,
             }
             atomic_write(d / "inbox_last.json", json.dumps(inbox_info, ensure_ascii=False) + "\n")
-
-        if raw_notes.strip():
-            q_text, note_issues = apply_notes(q_text, raw_notes, self_item=item)
-            for label, unm in note_issues:
-                append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
-                warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
-
-        # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
-        if kind == "approve_skip" and not done_lines and item and item != "inbox":
-            st_first = (state_text.splitlines() or [""])[0].strip()
-            why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
-            q_text = skip_item_in_queue(q_text, item, why)
 
         if q_path.exists() or q_text:
             atomic_write(q_path, q_text)
@@ -1453,8 +1619,20 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
     cur_text = read_text(q_path)
     base_sha = read_text(sha_path).strip()
     cur_sha = sha256_text(cur_text)
+    d = q_path.parent
+
+    def rejected(new_text):
+        errors = new_errors(cur_text, new_text, active_lanes(d), set(load_exclusive_groups(d)))
+        if errors:
+            print("整合性の異常が増えるため queue.md は変えていない（queue.md.edit は残した）", file=sys.stderr)
+            for e in errors:
+                print(f"[異常] {e['cause']}", file=sys.stderr)
+        return bool(errors)
+
     if cur_sha == base_sha:
         edit_text = read_text(edit_path)
+        if rejected(edit_text):
+            return 3
         atomic_write(q_path, edit_text)
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
         print("queue.md を更新した")
@@ -1467,6 +1645,8 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     if res.returncode == 0:
+        if rejected(res.stdout):
+            return 3
         atomic_write(q_path, res.stdout)
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
         print("begin からの変更とマージして queue.md を更新した")
@@ -1639,6 +1819,11 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         raise
 
     rc = _queue_edit_end(q_path, edit_path, base_path, sha_path)
+    if rc == 3:
+        ref = save_rejected(d, "insert", [("行", raw_line), ("指定", " ".join(args))])
+        _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+        print(f"挿入しなかった行は {ref} に残した（queue.md.edit は残していない・番号は進めていない）", file=sys.stderr)
+        return 1
     if rc == 0:
         if assigned_id:
             print(assigned_id)
@@ -1663,7 +1848,8 @@ def cmd_queue_edit(argv):
         return _queue_edit_begin(q_path, edit_path, base_path, sha_path)
 
     if sub == "end":
-        return _queue_edit_end(q_path, edit_path, base_path, sha_path)
+        rc = _queue_edit_end(q_path, edit_path, base_path, sha_path)
+        return 1 if rc == 3 else rc
 
     if sub == "insert":
         return _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, argv[2:])
