@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""agent-relay リポジトリ専用の混入防止ガード（commit-msg / pre-commit）。
+
+このリポジトリに別案件の情報・個人パス・他案件の項目番号が混入するのをコミット前に止める。
+案件名はリポジトリ内に直書きせず、実行時に AGENT_RELAY_HOME 配下（config を持つ案件フォルダ・
+各 config の REPO 名）および任意のローカル除外ファイル（~/.agent-relay/.repo-guard-deny）から
+動的に取得する。Python 3.9 互換・標準ライブラリのみ。
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+# テスト・ドキュメントの例示として許容する汎用名（小文字比較）
+GENERIC_NAMES = frozenset({
+    "demo", "sample", "example", "examples", "test", "tests",
+    "proj", "proj-a", "proj-b", "project", "projects",
+    "alpha", "beta", "gamma", "foo", "bar", "baz",
+    "tmp", "temp", "work", "repo", "app", "src", "main", "docs",
+    "name", "item", "lane", "lanes", "queue", "relay",
+})
+
+GENERIC_USER_NAMES = frozenset({
+    "user", "example", "alice", "bob", "you", "yourname", "username",
+})
+
+# ~/.agent-relay/<name> で許容するプレースホルダ・汎用名
+RELAY_HOME_PATH_RE = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\})/\.agent-relay/([A-Za-z0-9][A-Za-z0-9._-]*)"
+)
+
+# マシン依存のホーム絶対パス
+ABS_HOME_PATH_RE = re.compile(r"(?:/Users|/home)/([A-Za-z0-9._-]+)/")
+
+# 個人ワークスペース配下の具体パス（~/Work/<org>/...）
+WORK_DIR_PATH_RE = re.compile(r"~/Work/([A-Za-z0-9._-]+)/")
+
+# コミットメッセージ内の Q 番号
+QNUM_RE = re.compile(r"(?<![A-Za-z0-9_])Q(\d+)(?![A-Za-z0-9_])")
+
+# config ファイルから REPO=... を安全に読み取る（シェル実行しない）
+REPO_LINE_RE = re.compile(r'^\s*(?:export\s+)?REPO\s*=\s*(.+?)\s*$')
+
+# 現在の queue.md の「次の番号：Q123」を読む
+NEXT_Q_RE = re.compile(r"次の番号[：:]\s*Q(\d+)")
+
+DEFAULT_MAX_Q = 300
+MAX_Q_MARGIN = 50
+
+
+def parse_repo_basename_from_config(config_path):
+    """config テキストから REPO の末尾ディレクトリ名だけをシェル実行なしで取り出す。"""
+    try:
+        with open(config_path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    for line in lines:
+        m = REPO_LINE_RE.match(line)
+        if not m:
+            continue
+        val = m.group(1).strip()
+        # 末尾コメントをざっくり落とす（引用符外）
+        if val and val[0] in ("'", '"'):
+            q = val[0]
+            end = val.find(q, 1)
+            if end != -1:
+                val = val[1:end]
+        else:
+            val = val.split("#", 1)[0].strip()
+        val = val.rstrip("/")
+        if not val or "$" in val:
+            continue
+        base = os.path.basename(val)
+        if base and base not in (".", ".."):
+            return base
+    return None
+
+
+def discover_external_terms(home_dir, self_repo_root, deny_file=None):
+    """ローカル環境から他案件名・他リポ名・任意拒否語を動的に収集する。
+
+    戻り値: [(term, source_label), ...]
+    """
+    self_name = os.path.basename(os.path.realpath(self_repo_root)).lower()
+    terms = {}
+
+    def add_term(raw, source):
+        t = (raw or "").strip()
+        if len(t) < 3:
+            return
+        low = t.lower()
+        if low == self_name or low in GENERIC_NAMES:
+            return
+        terms.setdefault(low, (t, source))
+
+    norm_home = os.path.realpath(os.path.expanduser(home_dir)) if home_dir else ""
+    if norm_home and os.path.isdir(norm_home):
+        try:
+            entries = sorted(os.listdir(norm_home))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            pdir = os.path.join(norm_home, entry)
+            cfg = os.path.join(pdir, "config")
+            if not os.path.isfile(cfg):
+                continue
+            if entry.lower() == self_name:
+                continue
+            add_term(entry, "登録済みの別案件名")
+            repo_base = parse_repo_basename_from_config(cfg)
+            if repo_base:
+                add_term(repo_base, "登録済みの別案件リポジトリ名")
+
+    deny_path = deny_file
+    if deny_path is None and norm_home:
+        deny_path = os.path.join(norm_home, ".repo-guard-deny")
+    if deny_path and os.path.isfile(deny_path):
+        try:
+            with open(deny_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    add_term(s, "ローカル拒否リスト(.repo-guard-deny)")
+        except OSError:
+            pass
+
+    return list(terms.values())
+
+
+def detect_self_max_q(home_dir, self_repo_root):
+    """自案件の queue.md から妥当な Q 番号上限を推定する（なければ既定値）。"""
+    self_name = os.path.basename(os.path.realpath(self_repo_root))
+    if home_dir:
+        qpath = os.path.join(os.path.expanduser(home_dir), self_name, "queue.md")
+        try:
+            with open(qpath, encoding="utf-8", errors="replace") as f:
+                head = f.read(4096)
+            m = NEXT_Q_RE.search(head)
+            if m:
+                return max(DEFAULT_MAX_Q, int(m.group(1)) + MAX_Q_MARGIN)
+        except OSError:
+            pass
+    return DEFAULT_MAX_Q
+
+
+def check_text_lines(lines_with_loc, external_terms, self_name, max_q=None):
+    """[(loc, text), ...] を検査し、違反メッセージのリストを返す。"""
+    violations = []
+    compiled_terms = [
+        (
+            term,
+            source,
+            re.compile(r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])", re.I),
+        )
+        for term, source in external_terms
+    ]
+    self_low = self_name.lower()
+
+    for loc, line in lines_with_loc:
+        # 1) 動的検出した別案件名・他リポ名・ローカル拒否語
+        for term, source, rx in compiled_terms:
+            if rx.search(line):
+                violations.append(f"{loc}: {source}に一致する語が含まれています（対象を一般化してください）")
+
+        # 2) マシン依存のホーム絶対パス
+        for m in ABS_HOME_PATH_RE.finditer(line):
+            uname = m.group(1).lower()
+            if uname not in GENERIC_USER_NAMES:
+                violations.append(f"{loc}: マシン依存のホームパス（{m.group(0)}）が含まれています（/path/to/... 等に一般化してください）")
+
+        # 3) ~/Work/<org>/... 形式の個人ワークスペースパス
+        for m in WORK_DIR_PATH_RE.finditer(line):
+            org = m.group(1).lower()
+            if org not in GENERIC_NAMES:
+                violations.append(f"{loc}: 個人ワークスペースパス（~/Work/...）が含まれています（/path/to/... 等に一般化してください）")
+
+        # 4) ~/.agent-relay/<具体案件名> の直接記載
+        for m in RELAY_HOME_PATH_RE.finditer(line):
+            proj = m.group(1)
+            low = proj.lower()
+            if low == self_low or low in GENERIC_NAMES:
+                continue
+            if proj.startswith("."):
+                continue
+            violations.append(f"{loc}: 具体的な案件パス（~/.agent-relay/{proj}）が含まれています（~/.agent-relay/<案件> 等に一般化してください）")
+
+        # 5) コミットメッセージ時の別案件由来と疑われる高番号 Q
+        if max_q is not None:
+            for m in QNUM_RE.finditer(line):
+                num = int(m.group(1))
+                if num > max_q:
+                    violations.append(
+                        f"{loc}: 自案件の採番範囲を超える項目番号（Q{num} > Q{max_q}）が含まれています（別案件の番号は書かないでください）"
+                    )
+
+    return violations
+
+
+def strip_commit_comments(raw_msg):
+    """git commit-msg からコメント行（# 始まり）と Co-Authored-By / scissor 以降を除く。"""
+    out = []
+    for lineno, line in enumerate(raw_msg.splitlines(), 1):
+        if line.startswith("# ------------------------ >8 ------------------------"):
+            break
+        if line.startswith("#"):
+            continue
+        if line.startswith("Co-Authored-By:"):
+            continue
+        out.append((f"commit-msg:{lineno}", line))
+    return out
+
+
+def parse_staged_diff(diff_text):
+    """git diff --cached -U0 の出力から追加行（+ 行）と新規パスを抽出する。"""
+    lines = []
+    cur_file = ""
+    cur_line = 0
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:]
+            lines.append((f"path:{cur_file}", cur_file))
+        elif raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw)
+            cur_line = int(m.group(1)) if m else 1
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            lines.append((f"{cur_file}:{cur_line}", raw[1:]))
+            cur_line += 1
+    return lines
+
+
+def repo_root_of(cwd):
+    r = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if r.returncode == 0 and r.stdout.strip():
+        return os.path.realpath(r.stdout.strip())
+    return os.path.realpath(cwd)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="agent-relay リポジトリ用の別案件情報混入ガード")
+    parser.add_argument("mode", choices=["commit-msg", "pre-commit"])
+    parser.add_argument("target", nargs="?", help="commit-msg 時のメッセージファイルパス")
+    parser.add_argument("--home", default=os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay")))
+    parser.add_argument("--deny-file", default=os.environ.get("RELAY_REPO_GUARD_DENY_FILE") or None)
+    parser.add_argument("--repo-root", default=None)
+    args = parser.parse_args(argv)
+
+    root = os.path.realpath(args.repo_root) if args.repo_root else repo_root_of(os.getcwd())
+    self_name = os.path.basename(root)
+    external_terms = discover_external_terms(args.home, root, deny_file=args.deny_file)
+
+    if args.mode == "commit-msg":
+        if not args.target:
+            print("エラー：commit-msg ファイルパスを指定してください", file=sys.stderr)
+            return 2
+        with open(args.target, encoding="utf-8", errors="replace") as f:
+            raw_msg = f.read()
+        lines = strip_commit_comments(raw_msg)
+        max_q = detect_self_max_q(args.home, root)
+        violations = check_text_lines(lines, external_terms, self_name, max_q=max_q)
+    else:
+        r = subprocess.run(
+            ["git", "diff", "--cached", "--unified=0", "--no-color", "--diff-filter=ACMR"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        if r.returncode != 0:
+            print(f"エラー：git diff --cached に失敗しました：{r.stderr}", file=sys.stderr)
+            return 2
+        lines = parse_staged_diff(r.stdout)
+        violations = check_text_lines(lines, external_terms, self_name, max_q=None)
+
+    if violations:
+        print("⛔ [relay-repo-guard] 別案件情報またはマシン依存パスの混入を検知したためコミットを止めました：", file=sys.stderr)
+        for v in violations[:20]:
+            print(f"  - {v}", file=sys.stderr)
+        if len(violations) > 20:
+            print(f"  …ほか {len(violations) - 20} 件", file=sys.stderr)
+        print("→ agent-relay 自身の開発事項・一般表現（<案件> / demo / /path/to/...）に直してからコミットしてください。", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

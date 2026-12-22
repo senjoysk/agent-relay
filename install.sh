@@ -11,6 +11,9 @@ link() { local src="$REPO/$1" dst="$2"
 mkdir -p ~/.local/bin "$HOME_DIR"
 link bin/agent-relay ~/.local/bin/agent-relay
 for f in common.md desk.md desk.py; do link "$f" "$HOME_DIR/$f"; done
+if [ -d "$REPO/.githooks" ] && git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$REPO" config core.hooksPath .githooks && echo "hook    core.hooksPath -> .githooks"
+fi
 command -v jq >/dev/null || echo "注意：jq が要る（brew install jq）"
 command -v python3 >/dev/null || echo "注意：python3 が要る"
 command -v claude >/dev/null || echo "注意：Claude Code（claude）が要る"
