@@ -111,7 +111,7 @@ result(f"sess-{item}", f"done {item}")
 
 
 class FixPromptTest(unittest.TestCase):
-    def _run_conflict(self, base, verify_cmd, extra_env=None):
+    def _run_conflict(self, base, verify_cmd, extra_env=None, config_extra="", fix_item="Q02"):
         home = base / "relay-home"
         repo = base / "repo"
         sync_dir = base / "sync"
@@ -122,6 +122,7 @@ class FixPromptTest(unittest.TestCase):
         config = f'REPO="{repo}"\nMODEL=sonnet\nLANES=2\nLANE_ROOT="{base / "lanes"}"\n'
         if verify_cmd:
             config += f"VERIFY_CMD='{verify_cmd}'\n"
+        config += config_extra
         (proj / "config").write_text(config, encoding="utf-8")
         (proj / "queue.md").write_text(
             "次の番号：Q90\n\n## 次にやる\n- Q01 項目A\n- Q02 項目B\n\n## 済んだもの\n", encoding="utf-8"
@@ -162,7 +163,7 @@ class FixPromptTest(unittest.TestCase):
                     p.wait(timeout=5)
         out = out_path.read_text(encoding="utf-8", errors="replace")
         self.assertEqual(rc, 0, out)
-        prompt_path = sync_dir / "fix_prompt_Q02.txt"
+        prompt_path = sync_dir / f"fix_prompt_{fix_item}.txt"
         self.assertTrue(prompt_path.exists(), "起こし直しが行われなかった:\n" + out)
         self.assertIn("commit Q02", run_git(repo, "log", "--format=%s", "main").stdout, out)
         return prompt_path.read_text(encoding="utf-8"), sync_dir
@@ -204,6 +205,21 @@ class FixPromptTest(unittest.TestCase):
             self.assertIn("レビューにかける", prompt)
             # 落ちた2回（流し直しを含む）のあと、起こし直しのあとにもう一度流れて通っている
             self.assertGreaterEqual(len(ran.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_verify_always_checks_item_without_rebase(self):
+        """VERIFY_ALWAYS=1：先に終わって rebase しない Q01 も検証し、落ちたら main に入れずに起こし直す。"""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            fixed = base / "sync" / "verify_fixed"
+            ran = base / "sync" / "verify_ran"
+            verify = f"git log -1 --format=%s main >> {ran}; test -f {fixed}"
+            prompt, _ = self._run_conflict(
+                base, verify, {"TEST_SEPARATE_FILES": "1", "TEST_VERIFY_FIXED": str(fixed)},
+                config_extra="VERIFY_ALWAYS=1\n", fix_item="Q01",
+            )
+            self.assertIn("VERIFY_CMD が落ちた", prompt)
+            # Q01：落ちた2回（流し直しを含む）＋起こし直しのあと1回。その間 main は動かない。Q02：rebase のあと1回だけ
+            self.assertEqual(ran.read_text(encoding="utf-8").splitlines(), ["init"] * 3 + ["commit Q01"])
 
 
 if __name__ == "__main__":

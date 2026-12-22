@@ -1,5 +1,5 @@
 """実際の取り込み関数を一時リポジトリで動かす。外部サービスは使わない。"""
-import os, subprocess as sp, tempfile, unittest
+import os, subprocess as sp, tempfile, unittest, unittest.mock
 from pathlib import Path
 
 class Verify(unittest.TestCase):
@@ -21,7 +21,7 @@ class Verify(unittest.TestCase):
 zmodload zsh/system
 NAME=trial DIR=$PWD REPO=$PWD LANE_ROOT=$PWD/wt STOPFLAG=$PWD/stop
 other_lane_has_fix_priority() { return 1; }
-""" + s[s.index('verify_attempt() {') if 'verify_attempt() {' in s else s.index('merge_lane_once() {'):s.index('\n}\n',s.index('merge_lane_once() {'))+3] + '\nmerge_lane_once 1\n'
+""" + s[s.index('verify_attempt() {'):s.index('\n}\n',s.index('merge_lane_once() {'))+3] + '\nmerge_lane_once 1\n'
 
     def git(self,*args):
         return sp.check_output(['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args],cwd=self.root,text=True).strip()
@@ -172,6 +172,143 @@ sys.exit(run_steps([
         self.assertEqual(self.run_check('python3 "$DIR/verify.py"', 'transient'), 0)
         self.assertEqual((self.root/'count').read_text().split(), ['db', 'backend', 'front', 'db', 'front'])
         self.assertEqual(self.git('log', '-1', '--format=%s'), 'candidate')
+
+class VerifyAlways(Verify):
+    """VERIFY_ALWAYS=1：rebase しなくても取り込みの前に1回流す。親のテストも、この設定のまま同じ結果になることを確かめる。"""
+    COUNT = 'echo run >> "$DIR/count"'
+
+    def setUp(self):
+        super().setUp()
+        p = unittest.mock.patch.dict(os.environ, {'VERIFY_ALWAYS': '1'})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def no_marker(self):
+        (self.lane/'need_verify').rename(self.lane/'need_verify.off')
+
+    def test_runs_once_without_rebase(self):
+        self.no_marker()
+        self.assertEqual(self.run_check(self.COUNT), 0)
+        self.assertEqual(self.count_runs(), 1)
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'candidate')
+
+    def test_off_does_not_run_without_rebase(self):
+        self.no_marker()
+        for value in ('', '0'):
+            os.environ['VERIFY_ALWAYS'] = value
+            self.git('-C', 'wt/1', 'commit', '--allow-empty', '-qm', 'off' + value)
+            self.assertEqual(self.run_check(self.COUNT), 0)
+            self.assertEqual(self.git('log', '-1', '--format=%s'), 'off' + value)
+        self.assertEqual(self.count_runs(), 0)
+
+    def test_failure_blocks_merge(self):
+        self.no_marker()
+        self.assertEqual(self.run_check(self.COUNT + '; exit 1', 'transient'), 11)
+        self.assertEqual(self.count_runs(), 1)
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
+        self.assertTrue((self.lane/'need_verify').exists())
+        self.assertEqual((self.lane/'merge_fail_reason').read_text(), 'verify\n')
+
+    def test_unrecorded_blocks_merge(self):
+        self.no_marker()
+        (self.lane/'item').rename(self.lane/'item.off')
+        self.assertEqual(self.run_check(self.COUNT), 11)
+        self.assertEqual(self.count_runs(), 0)
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'base')
+
+    def test_rebase_runs_once(self):
+        self.no_marker()
+        self.git('commit', '--allow-empty', '-qm', 'moved')
+        self.assertEqual(self.run_check(self.COUNT), 0)
+        self.assertEqual(self.count_runs(), 1)
+        self.assertEqual(self.git('log', '-2', '--format=%s').split(), ['candidate', 'moved'])
+
+    def test_no_commits_does_not_run(self):
+        self.no_marker()
+        self.git('merge', '-q', '--ff-only', 'relay/lane1')
+        self.assertEqual(self.run_check(self.COUNT), 0)
+        self.assertEqual(self.count_runs(), 0)
+
+    def test_branch_differs_from_verified_commit(self):
+        """検証した HEAD と取り込むブランチの先が違えば、検証が通っても取り込まない。"""
+        self.no_marker()
+        self.git('-C', 'wt/1', 'checkout', '-q', '--detach', 'main')
+        self.assertEqual(self.run_check(self.COUNT), 11)
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'main'), 'base')
+        self.git('-C', 'wt/1', 'checkout', '-q', 'relay/lane1')
+        commit = 'git -c user.name=T -c user.email=t@example.invalid commit --allow-empty -qm sneaked'
+        self.assertEqual(self.run_check(commit), 11)
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'main'), 'base')
+        self.assertIn('取り込まない', (self.lane/'merge_fail_tail').read_text())
+
+    def test_waiting_for_repo_does_not_rerun(self):
+        """検証のあと REPO の直しかけで取り込めないとき、待ちのやり直しでは流し直さず、main が動けば流す。"""
+        self.no_marker()
+        (self.root/'wt/1/a.txt').write_text('lane\n')
+        self.git('-C', 'wt/1', 'add', 'a.txt')
+        self.git('-C', 'wt/1', 'commit', '-qm', 'file')
+        (self.root/'a.txt').write_text('dirty\n')
+        # 待ちの sleep を差し替え、3回目に main を進め、5回目に直しかけをどかす
+        hook = """MERGE_RETRY_SEC=1 NAME=trial
+notify() { :; }
+sleep() { echo w >> $DIR/waits; case $(wc -l < $DIR/waits | tr -d ' ') in
+  3) cp $DIR/count $DIR/count3; git -c user.name=T -c user.email=t@example.invalid commit --allow-empty -qm moved ;;
+  5) mv $DIR/a.txt $DIR/a.off ;; esac }
+"""
+        self.script = hook + self.script
+        with unittest.mock.patch.dict(os.environ, {'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}):
+            self.assertEqual(self.run_check(self.COUNT), 0)
+        self.assertEqual((self.root/'count3').read_text().split(), ['run'])
+        self.assertEqual(self.count_runs(), 2)
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'file')
+        self.assertEqual(len((self.root/'merge-wait.tsv').read_text().splitlines()), 2)
+
+    def test_wait_for_other_lane_is_recorded(self):
+        lock = self.root/'merge.lock'
+        lock.touch()
+        holder = sp.Popen(['zsh', '-f', '-c', 'zmodload zsh/system; zsystem flock -f fd "$1"; echo held; sleep 1.5', 'x', str(lock)],
+                          stdout=sp.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.assertEqual(holder.stdout.readline(), 'held\n')
+        self.assertEqual(self.run_check(self.COUNT), 0)
+        head, row = (self.root/'merge-wait.tsv').read_text().splitlines()
+        self.assertEqual(head.split('\t'), ['日時', '項目', 'レーン', '待ち秒'])
+        self.assertEqual(row.split('\t')[1:3], ['Q01', '1'])
+        self.assertGreaterEqual(float(row.split('\t')[3]), 1.0)
+
+
+class VerifyAlwaysConfig(unittest.TestCase):
+    def run_relay(self, config, *args):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)/'proj'
+            proj.mkdir()
+            (Path(td)/'repo').mkdir()
+            (proj/'config').write_text(f'REPO="{td}/repo"\n' + config)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'RELAY_'))}
+            return sp.run([str(Path(__file__).resolve().parents[1]/'bin/agent-relay'), 'proj', *args],
+                          env=dict(env, AGENT_RELAY_HOME=td, CLAUDE_BIN='/usr/bin/false'),
+                          capture_output=True, text=True, timeout=20)
+
+    def test_empty_cmd_refuses_to_start(self):
+        for cmd in ('', 'VERIFY_CMD="  "\n'):
+            for args in (['1'], ['start', '--count', '1']):
+                r = self.run_relay('VERIFY_ALWAYS=1\n' + cmd, *args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('VERIFY_CMD が空', r.stderr)
+
+    def test_bad_value_refuses_to_start(self):
+        r = self.run_relay('VERIFY_ALWAYS=yes\nVERIFY_CMD=true\n', '1')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('VERIFY_ALWAYS は', r.stderr)
+
+    def test_status_and_stop_still_work(self):
+        for cmd in ('status', 'stop'):
+            bad, good = (self.run_relay(c, cmd) for c in ('VERIFY_ALWAYS=1\n', ''))
+            self.assertEqual(bad.returncode, good.returncode, bad.stderr)
+            self.assertNotEqual(bad.returncode, 2, bad.stderr)
+            self.assertNotIn('VERIFY_ALWAYS', bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@
 #                           LANE_LINK=（REPO から worktree に symlink する相対パスの並び）・
 #                           LANE_SETUP=（worktree を作ったとき1回流すコマンド）・
 #                           VERIFY_CMD=（rebase 後にレーンで流す検証コマンド。CHANGED を環境変数で渡す）・
+#                           VERIFY_ALWAYS=（1 で、rebase しなかったときも取り込みの前に必ず VERIFY_CMD を流す。既定は空＝流さない）・
 #                           EXCLUSIVE_GROUPS=（[排他:名前] に使える名前の一覧。空白区切り。例："マイグレーション 画面の枠"）・
 #                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
@@ -273,7 +274,7 @@ REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_
 REVIEW_BACKEND="claude"; CODEX_MODEL="gpt-6.2-sol"; CODEX_EFFORT="medium"; REVIEW_MAX_FIX_CYCLES=2
 REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
 REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
-LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy
+LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy; VERIFY_ALWAYS=""
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
 RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run npm run lint の成功結果の再利用を許す（lint に副作用がなく、入力IDが完全な入力を表すと案件が保証するときだけ）
@@ -289,6 +290,18 @@ case "$VERIFY_RETRY" in
   legacy|transient) ;;
   *) echo "VERIFY_RETRY は legacy か transient を指定して" >&2; exit 2 ;;
 esac
+# VERIFY_ALWAYS の確認。取りまとめを始めるときだけ呼ぶ（設定を間違えても stop・status は使えるように、読み込みのときには止めない）。
+# 必ず検証する約束なのに流すものがないまま main に入れないよう、VERIFY_CMD が空なら始めない
+check_verify_always() {
+  case "$VERIFY_ALWAYS" in
+    ""|0) return 0 ;;
+    1) ;;
+    *) echo "VERIFY_ALWAYS は 1 か 0（空も可）を指定して：$VERIFY_ALWAYS" >&2; return 1 ;;
+  esac
+  [[ "$VERIFY_CMD" == *[^[:space:]]* ]] && return 0
+  echo "VERIFY_ALWAYS=1 なのに VERIFY_CMD が空なので始めない（検証なしで main に入るのを防ぐ）。$DIR/config に VERIFY_CMD を書くか、VERIFY_ALWAYS を外して" >&2
+  return 1
+}
 [ -n "$ENV_REVIEW_BACKEND" ] && REVIEW_BACKEND="$ENV_REVIEW_BACKEND"
 [ -n "$ENV_CODEX_MODEL" ] && CODEX_MODEL="$ENV_CODEX_MODEL"
 [ -n "$ENV_CODEX_EFFORT" ] && CODEX_EFFORT="$ENV_CODEX_EFFORT"
@@ -389,6 +402,7 @@ take_num_locked() {
 case "${1:-}" in
   start)
     shift
+    check_verify_always || exit 2
     st_count="" st_until="" st_has_count=0 st_has_until=0
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -609,6 +623,8 @@ $(cat "$D/sending.md")"
 esac
 
 # --- ここから取りまとめ本体 ---
+
+check_verify_always || exit 2
 
 IS_MANAGED=0
 MAX_LIMIT=""
@@ -1160,6 +1176,17 @@ verify_attempt() {
   return "$rc"
 }
 
+# ほかのレーンの取り込み・検証が終わるのを待った秒を <案件>/merge-wait.tsv に1行残す（検証は merge.lock の中で流れるため）。
+# 引数：レーン 待ち始めの時刻（EPOCHREALTIME） この秒未満なら残さない。記録できなくても取り込みは続ける
+record_merge_wait() {
+  local tsv="$DIR/merge-wait.tsv"
+  [ -n "$2" ] && (( EPOCHREALTIME - $2 >= $3 )) || return 0
+  { [ -f "$tsv" ] || printf '日時\t項目\tレーン\t待ち秒\n' > "$tsv"
+    printf '%s\t%s\t%s\t%.1f\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(cat "$DIR/lanes/$1/item")" "$1" "$(( EPOCHREALTIME - $2 ))" >> "$tsv"
+  } 2>/dev/null
+  return 0
+}
+
 # 戻り値：
 #   0 = 取り込み成功（phase=merged）
 #   3 = stop 印で待ちを中断（phase=merging のまま）
@@ -1168,6 +1195,8 @@ verify_attempt() {
 merge_lane_once() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1" work_tmp="$DIR/lanes/$1/work"
   local fd M cur_br wait_reason notified=0 waited yield_cnt=0 rebase_out changed vrc verify_infra=0
+  local wait_from="" wait_min=0 head verified=""
+  zmodload zsh/datetime 2>/dev/null && wait_from=$EPOCHREALTIME
   echo merging > "$lane_dir/phase"
   while true; do
     if [ -e "$STOPFLAG" ]; then
@@ -1187,6 +1216,9 @@ merge_lane_once() {
 
     : >> "$DIR/merge.lock"
     zsystem flock -f fd "$DIR/merge.lock" || return 1
+    # 最初の1回は 0 秒でも残す。下の「取り込み待ち」のやり直しでは、1秒以上待ったときだけ足す（やり直しのたびに行を増やさない）
+    record_merge_wait "$n" "$wait_from" "$wait_min"
+    wait_min=1
     cur_br=$(git -C "$REPO" symbolic-ref -q HEAD 2>/dev/null)
     if [ "$cur_br" = "refs/heads/main" ]; then
       M=$(git -C "$REPO" rev-parse main)
@@ -1208,7 +1240,15 @@ merge_lane_once() {
       elif [ -f "$lane_dir/need_verify" ] || [ -f "$lane_dir/fix_priority" ]; then
         need_verify=1
       fi
-      # rebase した、または VERIFY 待ち（need_verify / fix_priority）のときは VERIFY_CMD をロックの中で流す（設定に応じて最大1回再試行）
+      head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+      if [ "${VERIFY_ALWAYS:-}" = 1 ]; then
+        # main に足すコミットがあれば、rebase していなくても流す
+        [ "$head" = "$M" ] || need_verify=1
+        # 検証は通ったが REPO の直しかけなどで取り込めず待っているあいだは、main もコミットも同じなら流し直さない
+        # （この呼び出しの中だけで覚える。止めて再開したときは流し直す）
+        [ "$verified" != "$M $head" ] || need_verify=0
+      fi
+      # rebase した、VERIFY 待ち（need_verify / fix_priority）、または VERIFY_ALWAYS=1 のときは VERIFY_CMD をロックの中で流す（設定に応じて最大1回再試行）
       if [ "$need_verify" -eq 1 ] && [ -n "$VERIFY_CMD" ]; then
         mkdir -p "$work_tmp"
         changed=$(git -C "$wt" diff --name-only "${M}..HEAD" 2>/dev/null)
@@ -1240,6 +1280,18 @@ merge_lane_once() {
           zsystem flock -u "$fd" 2>/dev/null
           return 11
         fi
+        verified="$M $head"
+      fi
+      # 必ず検証する設定では、検証したコミットと取り込むブランチの先が違えば取り込まない
+      # （worktree が別のブランチや detached になっている、検証コマンドがコミットを足した、など）
+      if [ "${VERIFY_ALWAYS:-}" = 1 ] && [ "$(git -C "$wt" rev-parse "refs/heads/$br" 2>/dev/null)" != "$head" ]; then
+        echo 1 > "$lane_dir/need_verify"
+        rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority"
+        printf "verify\n" > "$lane_dir/merge_fail_reason"
+        printf "%s\n" "$M" > "$lane_dir/merge_fail_m"
+        echo "検証したコミット（$head）と $br の先が違うため取り込まない。worktree を $br に戻し、コミットをそこにそろえる" > "$lane_dir/merge_fail_tail"
+        zsystem flock -u "$fd" 2>/dev/null
+        return 11
       fi
       if git -C "$REPO" merge --ff-only "$br" >/dev/null 2>&1; then
         git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
@@ -1268,6 +1320,7 @@ merge_lane_once() {
       sleep 1
       waited=$((waited + 1))
     done
+    [ -z "$wait_from" ] || wait_from=$EPOCHREALTIME
   done
 }
 

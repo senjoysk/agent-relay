@@ -13,6 +13,8 @@ LANE_SETUP=""           # worktree を作ったとき1回だけ流すコマン�
 VERIFY_RETRY=legacy
 VERIFY_CMD=""           # rebase 後にレーンで流す検証コマンド（CHANGED に変わったファイル一覧を渡す。0 で通る）
                         # 流し直しで成功工程を使い回すには templates/verify_steps.py の run_steps（RELAY_VERIFY_ID・ATTEMPT・DIR を渡す）
+VERIFY_ALWAYS=""        # 1 で、rebase しなかったときも取り込みの前に必ず VERIFY_CMD を流す（VERIFY_CMD が空なら始めない）。空か 0 は、
+                        # rebase したとき・起こし直したあとだけ流す。検証中はほかのレーンの取り込みが待つ（待ち秒は <案件>/merge-wait.tsv）
 EXCLUSIVE_GROUPS=""     # [排他:名前] に使える名前の一覧（空白区切り。例："マイグレーション 画面の枠"。All は予約名のため不要）
 COUNTERS=""             # 配るときに番号を払い出すカウンタ名（空白区切り。例："hear"）
 # COUNTER_hear_MAX=""   # repo の今の最大の番号を出すコマンド
