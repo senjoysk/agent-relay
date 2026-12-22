@@ -1,31 +1,48 @@
 #!/usr/bin/env python3
-"""agent-relay リポジトリ専用の混入防止ガード（commit-msg / pre-commit）。
+"""agent-relay リポジトリ専用の混入防止ガード（commit-msg / pre-commit / pre-push / check-range）。
 
-このリポジトリに別案件の情報・個人パス・他案件の項目番号が混入するのをコミット前に止める。
-案件名はリポジトリ内に直書きせず、実行時に AGENT_RELAY_HOME 配下（config を持つ案件フォルダ・
-各 config の REPO 名）および任意のローカル除外ファイル（~/.agent-relay/.repo-guard-deny）から
+このリポジトリに別案件の情報・個人パス・他案件の項目番号が混入するのをコミット前・push 前・
+取り込み前（VERIFY_CMD）・CI で止める。案件名はリポジトリ内に直書きせず、実行時にローカル環境から
 動的に取得する。Python 3.9 互換・標準ライブラリのみ。
 """
 import argparse
+import getpass
 import os
 import re
 import subprocess
 import sys
 
-# テスト・ドキュメントの例示として許容する汎用名（小文字比較）
+ZERO_SHA = "0" * 40
+
+# テスト・ドキュメントの例示や一般語として許容する語（小文字比較）
 GENERIC_NAMES = frozenset({
     "demo", "sample", "example", "examples", "test", "tests",
     "proj", "proj-a", "proj-b", "project", "projects",
     "alpha", "beta", "gamma", "foo", "bar", "baz",
-    "tmp", "temp", "work", "repo", "app", "src", "main", "docs",
+    "tmp", "temp", "work", "works", "workspace", "workspaces",
+    "repo", "repos", "app", "apps", "src", "main", "docs", "doc", "dev", "code",
     "name", "item", "lane", "lanes", "queue", "relay",
+    "home", "users", "var", "opt", "etc", "bin", "lib",
+    "desktop", "documents", "downloads", "github", "git", "gitlab",
+    "personal", "private", "public", "oss", "sandbox", "scratch",
+    "worktrees", "worktree", "external", "internal", "client", "clients",
+    "company", "corp", "local", "archive", "backup", "tools", "tool",
+    "misc", "other", "shared", "common", "lab", "labs", "ops", "web", "api", "cli",
+    "and", "for", "the", "not", "all", "new", "old", "run", "set", "get", "add",
+    "use", "out", "end", "top", "log", "env", "ref", "tag", "msg", "key", "val",
+    "dir", "ext", "sub", "pre", "pro", "check", "build",
 })
 
 GENERIC_USER_NAMES = frozenset({
     "user", "example", "alice", "bob", "you", "yourname", "username",
+    "root", "admin", "nobody", "runner", "github", "actions", "ubuntu", "ci", "mac",
 })
 
-# ~/.agent-relay/<name> で許容するプレースホルダ・汎用名
+WORKSPACE_CONTAINERS = frozenset({
+    "work", "works", "workspace", "workspaces", "repos", "projects", "dev", "code", "src",
+})
+
+# ~/.agent-relay/<name> で具体案件名を検出
 RELAY_HOME_PATH_RE = re.compile(
     r"(?:~|\$HOME|\$\{HOME\})/\.agent-relay/([A-Za-z0-9][A-Za-z0-9._-]*)"
 )
@@ -40,7 +57,7 @@ WORK_DIR_PATH_RE = re.compile(r"~/Work/([A-Za-z0-9._-]+)/")
 QNUM_RE = re.compile(r"(?<![A-Za-z0-9_])Q(\d+)(?![A-Za-z0-9_])")
 
 # config ファイルから REPO=... を安全に読み取る（シェル実行しない）
-REPO_LINE_RE = re.compile(r'^\s*(?:export\s+)?REPO\s*=\s*(.+?)\s*$')
+REPO_LINE_RE = re.compile(r"^\s*(?:export\s+)?REPO\s*=\s*(.+?)\s*$")
 
 # 現在の queue.md の「次の番号：Q123」を読む
 NEXT_Q_RE = re.compile(r"次の番号[：:]\s*Q(\d+)")
@@ -49,8 +66,25 @@ DEFAULT_MAX_Q = 300
 MAX_Q_MARGIN = 50
 
 
-def parse_repo_basename_from_config(config_path):
-    """config テキストから REPO の末尾ディレクトリ名だけをシェル実行なしで取り出す。"""
+def _expand_home_only(val):
+    """$HOME / ${HOME} / ~ だけをシェル実行なしで展開する。他の変数やコマンド置換があれば None。"""
+    s = (val or "").strip()
+    if not s:
+        return None
+    home = os.path.expanduser("~")
+    if s.startswith("~/"):
+        s = home + s[1:]
+    elif s.startswith("$HOME/"):
+        s = home + s[5:]
+    elif s.startswith("${HOME}/"):
+        s = home + s[7:]
+    if "$" in s or "`" in s:
+        return None
+    return s.rstrip("/") or None
+
+
+def parse_repo_path_from_config(config_path):
+    """config（または隣接 source.path）から REPO パスをシェル実行なしで取り出す。"""
     try:
         with open(config_path, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
@@ -61,7 +95,6 @@ def parse_repo_basename_from_config(config_path):
         if not m:
             continue
         val = m.group(1).strip()
-        # 末尾コメントをざっくり落とす（引用符外）
         if val and val[0] in ("'", '"'):
             q = val[0]
             end = val.find(q, 1)
@@ -69,21 +102,99 @@ def parse_repo_basename_from_config(config_path):
                 val = val[1:end]
         else:
             val = val.split("#", 1)[0].strip()
-        val = val.rstrip("/")
-        if not val or "$" in val:
-            continue
-        base = os.path.basename(val)
-        if base and base not in (".", ".."):
-            return base
+        expanded = _expand_home_only(val)
+        if expanded:
+            return expanded
+        # REPO=$(<"$HOME/.agent-relay/<proj>/source.path") 形式のフォールバック
+        sp = os.path.join(os.path.dirname(config_path), "source.path")
+        if "source.path" in val and os.path.isfile(sp):
+            try:
+                with open(sp, encoding="utf-8", errors="replace") as sf:
+                    raw = sf.read().strip()
+                return _expand_home_only(raw)
+            except OSError:
+                return None
     return None
 
 
-def discover_external_terms(home_dir, self_repo_root, deny_file=None):
-    """ローカル環境から他案件名・他リポ名・任意拒否語を動的に収集する。
+def _read_word_file(path):
+    words = []
+    if not path or not os.path.isfile(path):
+        return words
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                words.append(s)
+    except OSError:
+        pass
+    return words
+
+
+def _has_git_marker(path):
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def _scan_dir_for_repos(scan_dir, add_term, self_name, self_parent):
+    """指定ディレクトリ直下の git リポ（および 1 段下の org/repo）を収集する。"""
+    norm = os.path.realpath(os.path.expanduser(scan_dir))
+    if not os.path.isdir(norm):
+        return
+    base = os.path.basename(norm)
+    if base.lower() not in (self_name, self_parent) and base.lower() not in GENERIC_NAMES:
+        add_term(base, "スキャン対象の組織/案件フォルダ名")
+    try:
+        entries = sorted(os.listdir(norm))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        child = os.path.join(norm, entry)
+        if not os.path.isdir(child):
+            continue
+        if _has_git_marker(child):
+            add_term(entry, "スキャン対象の別リポジトリ名")
+            continue
+        # 1 段下（例：~/Work/<org>/<repo>）も確認
+        if entry.lower() == self_parent:
+            continue
+        try:
+            sub_entries = sorted(os.listdir(child))
+        except OSError:
+            continue
+        sub_repos = [s for s in sub_entries if not s.startswith(".") and _has_git_marker(os.path.join(child, s))]
+        if sub_repos:
+            add_term(entry, "別組織のワークスペースフォルダ名")
+            for sr in sub_repos:
+                add_term(sr, "別組織のリポジトリ名")
+
+
+def discover_external_terms(
+    home_dir,
+    primary_repo_root,
+    deny_file=None,
+    allow_file=None,
+    scan_dirs=None,
+    include_os_user=True,
+):
+    """ローカル環境から他案件名・他リポ名・別組織名・OS ユーザー名・任意拒否語を動的に収集する。
 
     戻り値: [(term, source_label), ...]
     """
-    self_name = os.path.basename(os.path.realpath(self_repo_root)).lower()
+    norm_self = os.path.realpath(primary_repo_root)
+    self_name = os.path.basename(norm_self).lower()
+    self_parent_dir = os.path.dirname(norm_self)
+    self_parent = os.path.basename(self_parent_dir).lower()
+    norm_home = os.path.realpath(os.path.expanduser(home_dir)) if home_dir else ""
+
+    allow_path = allow_file
+    if allow_path is None and norm_home:
+        allow_path = os.path.join(norm_home, ".repo-guard-allow")
+    allow_set = {w.lower() for w in _read_word_file(allow_path)}
+
     terms = {}
 
     def add_term(raw, source):
@@ -91,11 +202,25 @@ def discover_external_terms(home_dir, self_repo_root, deny_file=None):
         if len(t) < 3:
             return
         low = t.lower()
-        if low == self_name or low in GENERIC_NAMES:
+        if low == self_name or low in GENERIC_NAMES or low in allow_set:
             return
         terms.setdefault(low, (t, source))
 
-    norm_home = os.path.realpath(os.path.expanduser(home_dir)) if home_dir else ""
+    # 1) OS ログインユーザー名（CI 環境や汎用名でない場合）
+    if include_os_user and not os.environ.get("CI") and not os.environ.get("GITHUB_ACTIONS"):
+        candidates = set()
+        try:
+            candidates.add(getpass.getuser())
+        except Exception:
+            pass
+        home_base = os.path.basename(os.path.expanduser("~").rstrip("/"))
+        if home_base:
+            candidates.add(home_base)
+        for u in sorted(candidates):
+            if len(u) >= 3 and u.lower() not in GENERIC_USER_NAMES and u.lower() not in GENERIC_NAMES:
+                add_term(u, "OS のログインユーザー名")
+
+    # 2) $AGENT_RELAY_HOME 配下の登録済み別案件名・REPO 名・REPO 親組織名
     if norm_home and os.path.isdir(norm_home):
         try:
             entries = sorted(os.listdir(norm_home))
@@ -111,30 +236,63 @@ def discover_external_terms(home_dir, self_repo_root, deny_file=None):
             if entry.lower() == self_name:
                 continue
             add_term(entry, "登録済みの別案件名")
-            repo_base = parse_repo_basename_from_config(cfg)
-            if repo_base:
-                add_term(repo_base, "登録済みの別案件リポジトリ名")
+            repo_path = parse_repo_path_from_config(cfg)
+            if repo_path:
+                repo_base = os.path.basename(repo_path)
+                if repo_base and repo_base not in (".", ".."):
+                    add_term(repo_base, "登録済みの別案件リポジトリ名")
+                repo_parent = os.path.basename(os.path.dirname(repo_path))
+                if repo_parent and repo_parent.lower() != self_parent:
+                    add_term(repo_parent, "登録済みの別案件の組織フォルダ名")
 
+    # 3) 親ワークスペース配下の他組織フォルダと配下リポ（例：~/Work/<other-org>/<repo>）
+    grandparent_dir = os.path.dirname(self_parent_dir)
+    if os.path.basename(grandparent_dir).lower() in WORKSPACE_CONTAINERS and os.path.isdir(grandparent_dir):
+        try:
+            org_entries = sorted(os.listdir(grandparent_dir))
+        except OSError:
+            org_entries = []
+        for org in org_entries:
+            if org.startswith(".") or org.lower() == self_parent:
+                continue
+            org_path = os.path.join(grandparent_dir, org)
+            if not os.path.isdir(org_path):
+                continue
+            try:
+                sub_entries = sorted(os.listdir(org_path))
+            except OSError:
+                continue
+            sub_repos = [s for s in sub_entries if not s.startswith(".") and _has_git_marker(os.path.join(org_path, s))]
+            if sub_repos:
+                add_term(org, "別組織のワークスペースフォルダ名")
+                for sr in sub_repos:
+                    add_term(sr, "別組織のリポジトリ名")
+
+    # 4) 明示指定のスキャン対象ディレクトリ（環境変数 + ~/.agent-relay/.repo-guard-scan-dirs）
+    extra_scan = []
+    if scan_dirs:
+        extra_scan.extend(scan_dirs)
+    env_scan = os.environ.get("RELAY_REPO_GUARD_SCAN_DIRS", "").strip()
+    if env_scan:
+        extra_scan.extend(p for p in env_scan.split(os.pathsep) if p.strip())
+    if norm_home:
+        extra_scan.extend(_read_word_file(os.path.join(norm_home, ".repo-guard-scan-dirs")))
+    for d in extra_scan:
+        _scan_dir_for_repos(d, add_term, self_name, self_parent)
+
+    # 5) 任意のローカル拒否リスト（終了済み案件・固有名など）
     deny_path = deny_file
     if deny_path is None and norm_home:
         deny_path = os.path.join(norm_home, ".repo-guard-deny")
-    if deny_path and os.path.isfile(deny_path):
-        try:
-            with open(deny_path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    s = line.strip()
-                    if not s or s.startswith("#"):
-                        continue
-                    add_term(s, "ローカル拒否リスト(.repo-guard-deny)")
-        except OSError:
-            pass
+    for w in _read_word_file(deny_path):
+        add_term(w, "ローカル拒否リスト(.repo-guard-deny)")
 
     return list(terms.values())
 
 
-def detect_self_max_q(home_dir, self_repo_root):
+def detect_self_max_q(home_dir, primary_repo_root):
     """自案件の queue.md から妥当な Q 番号上限を推定する（なければ既定値）。"""
-    self_name = os.path.basename(os.path.realpath(self_repo_root))
+    self_name = os.path.basename(os.path.realpath(primary_repo_root))
     if home_dir:
         qpath = os.path.join(os.path.expanduser(home_dir), self_name, "queue.md")
         try:
@@ -162,8 +320,8 @@ def check_text_lines(lines_with_loc, external_terms, self_name, max_q=None):
     self_low = self_name.lower()
 
     for loc, line in lines_with_loc:
-        # 1) 動的検出した別案件名・他リポ名・ローカル拒否語
-        for term, source, rx in compiled_terms:
+        # 1) 動的検出した別案件名・他リポ名・別組織名・ユーザー名・ローカル拒否語
+        for _, source, rx in compiled_terms:
             if rx.search(line):
                 violations.append(f"{loc}: {source}に一致する語が含まれています（対象を一般化してください）")
 
@@ -176,7 +334,7 @@ def check_text_lines(lines_with_loc, external_terms, self_name, max_q=None):
         # 3) ~/Work/<org>/... 形式の個人ワークスペースパス
         for m in WORK_DIR_PATH_RE.finditer(line):
             org = m.group(1).lower()
-            if org not in GENERIC_NAMES:
+            if org not in ("demo", "sample", "example", "user", "org"):
                 violations.append(f"{loc}: 個人ワークスペースパス（~/Work/...）が含まれています（/path/to/... 等に一般化してください）")
 
         # 4) ~/.agent-relay/<具体案件名> の直接記載
@@ -201,7 +359,7 @@ def check_text_lines(lines_with_loc, external_terms, self_name, max_q=None):
     return violations
 
 
-def strip_commit_comments(raw_msg):
+def strip_commit_comments(raw_msg, prefix="commit-msg"):
     """git commit-msg からコメント行（# 始まり）と Co-Authored-By / scissor 以降を除く。"""
     out = []
     for lineno, line in enumerate(raw_msg.splitlines(), 1):
@@ -211,85 +369,201 @@ def strip_commit_comments(raw_msg):
             continue
         if line.startswith("Co-Authored-By:"):
             continue
-        out.append((f"commit-msg:{lineno}", line))
+        out.append((f"{prefix}:{lineno}", line))
     return out
 
 
-def parse_staged_diff(diff_text):
-    """git diff --cached -U0 の出力から追加行（+ 行）と新規パスを抽出する。"""
+def parse_unified_diff(diff_text, commit_prefix=""):
+    """git diff / diff-tree (-U0) の出力から追加行（+ 行）と新規/変更パスを抽出する。"""
     lines = []
     cur_file = ""
     cur_line = 0
+    pfx = f"{commit_prefix}:" if commit_prefix else ""
     for raw in diff_text.splitlines():
         if raw.startswith("+++ b/"):
             cur_file = raw[6:]
-            lines.append((f"path:{cur_file}", cur_file))
+            lines.append((f"{pfx}path:{cur_file}", cur_file))
         elif raw.startswith("@@ "):
             m = re.search(r"\+(\d+)", raw)
             cur_line = int(m.group(1)) if m else 1
         elif raw.startswith("+") and not raw.startswith("+++"):
-            lines.append((f"{cur_file}:{cur_line}", raw[1:]))
+            lines.append((f"{pfx}{cur_file}:{cur_line}", raw[1:]))
             cur_line += 1
     return lines
 
 
-def repo_root_of(cwd):
-    r = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+# 後方互換エイリアス
+parse_staged_diff = parse_unified_diff
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", *args],
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
     )
-    if r.returncode == 0 and r.stdout.strip():
-        return os.path.realpath(r.stdout.strip())
-    return os.path.realpath(cwd)
+
+
+def repo_roots_of(cwd):
+    """(worktree_root, primary_repo_root) を返す。worktree 内でも本体リポ名を正しく特定する。"""
+    r_top = _git(cwd, "rev-parse", "--show-toplevel")
+    wt_root = os.path.realpath(r_top.stdout.strip()) if r_top.returncode == 0 and r_top.stdout.strip() else os.path.realpath(cwd)
+
+    r_common = _git(wt_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if r_common.returncode != 0 or not r_common.stdout.strip():
+        r_common = _git(wt_root, "rev-parse", "--git-common-dir")
+    if r_common.returncode == 0 and r_common.stdout.strip():
+        gdir = r_common.stdout.strip()
+        if not os.path.isabs(gdir):
+            gdir = os.path.join(wt_root, gdir)
+        gdir = os.path.realpath(gdir)
+        if os.path.basename(gdir) == ".git":
+            return wt_root, os.path.dirname(gdir)
+    return wt_root, wt_root
+
+
+def commit_has_guard(wt_root, sha):
+    """そのコミット以降（ガード導入後）かどうかを判定する。"""
+    r = _git(wt_root, "cat-file", "-e", f"{sha}:bin/relay-repo-guard")
+    return r.returncode == 0
+
+
+def check_commit_list(wt_root, commits, external_terms, self_name, max_q, strict_q=False):
+    """指定コミット群のメッセージと追加差分を検査し、違反リストを返す。"""
+    violations = []
+    for sha in commits:
+        short = sha[:7]
+        r_msg = _git(wt_root, "show", "-s", "--format=%B", sha)
+        if r_msg.returncode != 0:
+            violations.append(f"{short}: コミットメッセージの取得に失敗しました")
+            continue
+        enforce_q = strict_q or commit_has_guard(wt_root, sha)
+        msg_lines = strip_commit_comments(r_msg.stdout, prefix=f"{short}:msg")
+        violations.extend(
+            check_text_lines(msg_lines, external_terms, self_name, max_q=(max_q if enforce_q else None))
+        )
+
+        r_diff = _git(
+            wt_root,
+            "diff-tree",
+            "--no-commit-id",
+            "-p",
+            "-r",
+            "--unified=0",
+            "--no-color",
+            "--diff-filter=ACMR",
+            "--root",
+            sha,
+        )
+        if r_diff.returncode != 0:
+            violations.append(f"{short}: 差分の取得に失敗しました")
+            continue
+        diff_lines = parse_unified_diff(r_diff.stdout, commit_prefix=short)
+        violations.extend(check_text_lines(diff_lines, external_terms, self_name, max_q=None))
+    return violations
+
+
+def commits_for_range(wt_root, range_spec):
+    r = _git(wt_root, "rev-list", range_spec)
+    if r.returncode != 0:
+        raise RuntimeError(f"git rev-list {range_spec} に失敗しました：{(r.stderr or r.stdout).strip()}")
+    return [c for c in r.stdout.splitlines() if c.strip()]
+
+
+def commits_for_pre_push(wt_root, stdin_text):
+    """git pre-push の標準入力から検査対象コミット一覧（重複除去）を返す。"""
+    commits = []
+    seen = set()
+    has_remotes = bool(_git(wt_root, "for-each-ref", "--format=%(refname)", "refs/remotes/").stdout.strip())
+    for line in stdin_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        _, local_sha, _, remote_sha = parts[:4]
+        if local_sha == ZERO_SHA:
+            continue
+        if remote_sha != ZERO_SHA:
+            r = _git(wt_root, "rev-list", f"{remote_sha}..{local_sha}")
+        elif has_remotes:
+            r = _git(wt_root, "rev-list", local_sha, "--not", "--remotes")
+        else:
+            r = _git(wt_root, "rev-list", local_sha)
+        if r.returncode != 0:
+            raise RuntimeError(f"pre-push 対象コミットの取得に失敗しました：{(r.stderr or r.stdout).strip()}")
+        for c in r.stdout.splitlines():
+            if c and c not in seen:
+                seen.add(c)
+                commits.append(c)
+    return commits
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="agent-relay リポジトリ用の別案件情報混入ガード")
-    parser.add_argument("mode", choices=["commit-msg", "pre-commit"])
-    parser.add_argument("target", nargs="?", help="commit-msg 時のメッセージファイルパス")
+    parser.add_argument("mode", choices=["commit-msg", "pre-commit", "pre-push", "check-range"])
+    parser.add_argument("target", nargs="?", help="commit-msg のファイルパス、または check-range の範囲（例: main..HEAD）")
     parser.add_argument("--home", default=os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay")))
     parser.add_argument("--deny-file", default=os.environ.get("RELAY_REPO_GUARD_DENY_FILE") or None)
+    parser.add_argument("--allow-file", default=os.environ.get("RELAY_REPO_GUARD_ALLOW_FILE") or None)
+    parser.add_argument("--scan-dir", action="append", default=[], help="追加で別案件/リポ名を収集する親ディレクトリ")
+    parser.add_argument("--no-os-user", action="store_true", help="OS ログインユーザー名の自動収集を無効化")
+    parser.add_argument("--strict-q", action="store_true", help="check-range でガード導入前コミットにも Q 番号上限を適用")
     parser.add_argument("--repo-root", default=None)
     args = parser.parse_args(argv)
 
-    root = os.path.realpath(args.repo_root) if args.repo_root else repo_root_of(os.getcwd())
-    self_name = os.path.basename(root)
-    external_terms = discover_external_terms(args.home, root, deny_file=args.deny_file)
-
-    if args.mode == "commit-msg":
-        if not args.target:
-            print("エラー：commit-msg ファイルパスを指定してください", file=sys.stderr)
-            return 2
-        with open(args.target, encoding="utf-8", errors="replace") as f:
-            raw_msg = f.read()
-        lines = strip_commit_comments(raw_msg)
-        max_q = detect_self_max_q(args.home, root)
-        violations = check_text_lines(lines, external_terms, self_name, max_q=max_q)
+    if args.repo_root:
+        wt_root = primary_root = os.path.realpath(args.repo_root)
     else:
-        r = subprocess.run(
-            ["git", "diff", "--cached", "--unified=0", "--no-color", "--diff-filter=ACMR"],
-            cwd=root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-        )
-        if r.returncode != 0:
-            print(f"エラー：git diff --cached に失敗しました：{r.stderr}", file=sys.stderr)
-            return 2
-        lines = parse_staged_diff(r.stdout)
-        violations = check_text_lines(lines, external_terms, self_name, max_q=None)
+        wt_root, primary_root = repo_roots_of(os.getcwd())
+
+    self_name = os.path.basename(primary_root)
+    external_terms = discover_external_terms(
+        args.home,
+        primary_root,
+        deny_file=args.deny_file,
+        allow_file=args.allow_file,
+        scan_dirs=args.scan_dir,
+        include_os_user=not args.no_os_user,
+    )
+    max_q = detect_self_max_q(args.home, primary_root)
+
+    try:
+        if args.mode == "commit-msg":
+            if not args.target:
+                print("エラー：commit-msg ファイルパスを指定してください", file=sys.stderr)
+                return 2
+            with open(args.target, encoding="utf-8", errors="replace") as f:
+                raw_msg = f.read()
+            lines = strip_commit_comments(raw_msg)
+            violations = check_text_lines(lines, external_terms, self_name, max_q=max_q)
+        elif args.mode == "pre-commit":
+            r = _git(wt_root, "diff", "--cached", "--unified=0", "--no-color", "--diff-filter=ACMR")
+            if r.returncode != 0:
+                print(f"エラー：git diff --cached に失敗しました：{r.stderr}", file=sys.stderr)
+                return 2
+            lines = parse_unified_diff(r.stdout)
+            violations = check_text_lines(lines, external_terms, self_name, max_q=None)
+        elif args.mode == "check-range":
+            range_spec = args.target or "main..HEAD"
+            commits = commits_for_range(wt_root, range_spec)
+            violations = check_commit_list(wt_root, commits, external_terms, self_name, max_q, strict_q=args.strict_q)
+        else:  # pre-push
+            stdin_text = sys.stdin.read()
+            commits = commits_for_pre_push(wt_root, stdin_text)
+            violations = check_commit_list(wt_root, commits, external_terms, self_name, max_q, strict_q=args.strict_q)
+    except RuntimeError as ex:
+        print(f"エラー：{ex}", file=sys.stderr)
+        return 2
 
     if violations:
-        print("⛔ [relay-repo-guard] 別案件情報またはマシン依存パスの混入を検知したためコミットを止めました：", file=sys.stderr)
+        print("⛔ [relay-repo-guard] 別案件情報またはマシン依存パスの混入を検知したため処理を止めました：", file=sys.stderr)
         for v in violations[:20]:
             print(f"  - {v}", file=sys.stderr)
         if len(violations) > 20:
             print(f"  …ほか {len(violations) - 20} 件", file=sys.stderr)
-        print("→ agent-relay 自身の開発事項・一般表現（<案件> / demo / /path/to/...）に直してからコミットしてください。", file=sys.stderr)
+        print("→ agent-relay 自身の開発事項・一般表現（<案件> / demo / /path/to/...）に直してください。", file=sys.stderr)
         return 1
     return 0
 

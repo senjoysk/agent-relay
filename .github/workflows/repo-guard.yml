@@ -1,0 +1,35 @@
+name: Repo Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  repo-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check commits and diffs for external project or machine-specific leaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+            RANGE="${PR_BASE}..${PR_HEAD}"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            RANGE="${PUSH_AFTER}"
+          fi
+          echo "Checking range: $RANGE"
+          python3 bin/relay-repo-guard check-range "$RANGE" --home "" --no-os-user
+
+      - name: Run guard and favicon unit tests
+        run: python3 -m unittest tests/test_repo_guard.py tests/test_dashboard_favicon.py
