@@ -18,6 +18,7 @@ import sys
 import time
 
 import loop_usage
+import queue_advice
 import queue_diagnosis
 import queue_view
 import verify_activity
@@ -441,7 +442,8 @@ def loop_usage_of(relay_dir, todo, done, stopped):
         if i < LOOP_USAGE_FULL_MAX and k in details:
             it['full'] = details[k]
         items.append(it)
-    return {'runs': runs, 'usd': round(usd, 4), 'minutes': minutes, 'items': items}
+    return {'runs': runs, 'usd': round(usd, 4), 'minutes': minutes, 'items': items,
+            'advice': loop_usage.advice_text(relay_dir)}
 
 
 def _loop_usage_field(relay_dir, todo, done, stopped):
@@ -718,6 +720,7 @@ def snapshot(relay_dir, now=None):
         'backoff_min': bo_min,
         'barrier_notice': barrier_notice_of(relay_dir, lanes),
         'queue_diagnosis': queue_diagnosis.lines_of(relay_dir),
+        'queue_advice': queue_advice.lines_of(relay_dir),
         'lanes': lanes,
         'next': nxt,
         'done': done_recent,

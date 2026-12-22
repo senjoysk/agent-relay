@@ -3,8 +3,10 @@
 usage.tsv は区切りを終えるたびに1行足される：開始・項目・モデル・分・費用(USD)・…（9列以上）。使うのは 0・1・3・4 列。
 """
 import datetime
+import json
 import os
 import re
+import sys
 
 
 def read_rows(relay_dir):
@@ -63,7 +65,42 @@ def busy_minutes(rows, today=None):
     return int(total // 60)
 
 
+def advice_cost(relay_dir):
+    """queue の直し方の提案（relay-advice）で Claude を呼んだ (回数, 実額USD, 費用が残らなかった回数)。
+    区切りではないので usage.tsv には書かず（行の数を区切りの数として使う所がある）、費用の合計にだけ足す。"""
+    calls, usd, unknown = 0, 0.0, 0
+    try:
+        with open(f'{relay_dir}/log/queue-advice/calls.jsonl', encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return 0, 0.0, 0
+    for line in lines:
+        try:
+            cost = json.loads(line)['cost']
+        except (ValueError, KeyError, TypeError):
+            continue
+        calls += 1
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            usd += cost
+        else:
+            unknown += 1
+    return calls, usd, unknown
+
+
+def advice_text(relay_dir):
+    """合計の内訳に出す文。呼んだことがなければ空。"""
+    calls, usd, unknown = advice_cost(relay_dir)
+    return f'うち queue の提案 ${usd:.2f}・{calls}回' + (f'（{unknown}回は費用不明）' if unknown else '') if calls else ''
+
+
 def summary(relay_dir, today=None):
-    """(回数, 実額USD, 放置ループの分, {項目: USD}（最後に回した順）)"""
+    """(区切りの回数, 実額USD（queue の提案の分も含む）, 放置ループの分, {項目: USD}（最後に回した順）)"""
     rows = read_rows(relay_dir)
-    return len(rows), sum(float(r[4]) for r in rows), busy_minutes(rows, today), by_item_of(rows)
+    usd = sum(float(r[4]) for r in rows) + advice_cost(relay_dir)[1]
+    return len(rows), usd, busy_minutes(rows, today), by_item_of(rows)
+
+
+if __name__ == '__main__':      # agent-relay <案件> usage の最後の行
+    text = advice_text(sys.argv[1])
+    if text:
+        print(f'費用の合計 ${summary(sys.argv[1])[1]:.2f}（{text}）')

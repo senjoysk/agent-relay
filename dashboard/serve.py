@@ -127,6 +127,7 @@ def render_index_html(home_dir):
             f'<td><span class="t {cls}">{e(st)}（{e(st_label)}）</span>{stop_badge}'
             + (f'<div class="sub">{e(reason)}</div>' if reason else "")
             + "".join(f'<div class="sub">⛔ {e(x)}</div>' for x in s.get("queue_diagnosis") or [])
+            + "".join(f'<div class="sub">💡 {e(x)}</div>' for x in s.get("queue_advice") or [])
             + f"</td>"
             f"<td>{e(lanes_text)}</td>"
             f"<td>{e(cond)}</td>"
@@ -182,6 +183,7 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
     ) or "<li>なし</li>"
     diag = "".join(f"<li>{e(x)}</li>" for x in snap.get("queue_diagnosis") or [])
     diag_html = f'<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>{diag}</ul></div>' if diag else ""
+    diag_html += "".join(f'<p><span class="t mid">💡 {e(x)}</span></p>' for x in snap.get("queue_advice") or [])
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
 <title>{e(name)} — Agent Relay</title>

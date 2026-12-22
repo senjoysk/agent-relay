@@ -15,6 +15,7 @@
 #   agent-relay <案件> queue-check [--json] … queue.md を最後まで配れるかを読むだけで調べる（循環・重複・逆依存など。0＝異常なし・1＝異常あり・2＝判定できない）
 #   agent-relay <案件> queue-optimize [--dry-run|--apply] … 全部同じ時間と仮定して配分の段数が減る並べ替えを探す（既定は見るだけ。--apply で反映）
 #   agent-relay <案件> lane-waits [--run <実行ID>|--all] [--json] … レーンの空き時間を理由別に、[排他:All] の項目ごとの待ちと合わせて出す（読むだけ）
+#   agent-relay <案件> queue-advice [--json] | show P1 | accept|reject P1 [メモ] … Claude が出した queue の直し方の提案を見る・採否を記録する（QUEUE_ADVICE=1 の案件。queue.md は変えない）
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -42,6 +43,8 @@
 #                           REVIEW_MAX_FIX_CYCLES=（既定 2）・REVIEW_FIX_MODEL=・
 #                           REVIEW_SEPARATE_BUGS=（handover 既定｜new_md｜log）・REVIEW_SEPARATE_BUGS_MAX=（既定 2）・
 #                           REVIEW_PROMPT_FILE=・REVIEW_TIMEOUT=（無進捗秒。既定 600）・
+#                           QUEUE_ADVICE=（1 で、必要なときだけ Claude に queue の直し方を提案させる。既定 0）・QUEUE_ADVICE_IDLE_MIN=（既定 10 分）・
+#                           QUEUE_ADVICE_ADD_COUNT=（既定 5 件）・QUEUE_ADVICE_TIMEOUT=（既定 900 秒）・QUEUE_ADVICE_MODEL=（既定 opus）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
 #                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
@@ -59,6 +62,7 @@ OPS="$SCRIPT_DIR/relay-ops"
 REV="$SCRIPT_DIR/relay-review"
 SVC="$SCRIPT_DIR/relay-service"
 NOTIFY="$SCRIPT_DIR/relay-notify"
+ADV="$SCRIPT_DIR/relay-advice"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -241,6 +245,7 @@ COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
 RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run npm run lint の成功結果の再利用を許す（lint に副作用がなく、入力IDが完全な入力を表すと案件が保証するときだけ）
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
+QUEUE_ADVICE=0; QUEUE_ADVICE_IDLE_MIN=10; QUEUE_ADVICE_ADD_COUNT=5; QUEUE_ADVICE_TIMEOUT=900; QUEUE_ADVICE_MODEL=opus
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
 if [ -n "$RELAY_CHECK_LINT_REUSE" ]; then export RELAY_CHECK_LINT_REUSE; fi
@@ -281,6 +286,14 @@ fi
 if [ "${1:-}" = "lane-waits" ]; then
   shift
   "$OPS" lane-waits "$DIR" "$LANES" "$@"
+  exit $?
+fi
+if [ "${1:-}" = "queue-advice" ]; then
+  shift
+  case "${1:-}" in
+    show|accept|reject) qa_cmd=$1; shift; "$ADV" "$qa_cmd" "$DIR" "$@" ;;
+    *) "$ADV" list "$DIR" "$@" ;;
+  esac
   exit $?
 fi
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
@@ -388,7 +401,8 @@ case "${1:-}" in
     "$SVC" "${st_args[@]}"
     exit $? ;;
   usage)
-    [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"; exit 0 ;;
+    [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"
+    python3 "$SCRIPT_DIR/../dashboard/loop_usage.py" "$DIR"; exit 0 ;;
   queue-edit)
     shift
     if [ "${1:-}" = "insert" ]; then
@@ -645,6 +659,48 @@ lane_wait_sync() {
     lane_wait_put "$body" && LANE_WAIT_KEY[$n]="$body"
   done
   return 0
+}
+
+# --- queue の直し方の提案（relay-advice。QUEUE_ADVICE=1 の案件だけ）---
+# 判定も呼び出しも裏の1プロセスに任せ、終わりを待たない（レーンは使わない）。前の1つが動いている間は起こさない。
+# 停止の印・時間切れ・取りまとめが消えたことは relay-advice が自分で見張り、呼んだ Claude を止める
+ADVICE_PID=""
+if [ "$QUEUE_ADVICE" = 1 ]; then
+  for qa_key in QUEUE_ADVICE_IDLE_MIN QUEUE_ADVICE_ADD_COUNT QUEUE_ADVICE_TIMEOUT; do
+    if [[ "${(P)qa_key}" != <-> ]] || { [ "$qa_key" != QUEUE_ADVICE_IDLE_MIN ] && [ "${(P)qa_key}" -lt 1 ]; }; then
+      echo "⚠ $qa_key が正の整数でないので、queue の直し方の提案は使わない：${(P)qa_key}" >&2
+      QUEUE_ADVICE=0
+    fi
+  done
+fi
+
+advice_tick() {
+  [ "$QUEUE_ADVICE" = 1 ] || return 0
+  if [ -n "$ADVICE_PID" ]; then
+    kill -0 "$ADVICE_PID" 2>/dev/null && return 0
+    wait "$ADVICE_PID" 2>/dev/null
+    ADVICE_PID=""
+  fi
+  [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ] && [ ! -e "$STOPFLAG" ] || return 0
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null
+    export CLAUDE_BIN
+    exec "$ADV" tick "$DIR" --repo "$REPO" --lanes "$LANES" --run-id "$RUN_ID" --name "$NAME" \
+      --idle-min "$QUEUE_ADVICE_IDLE_MIN" --add-count "$QUEUE_ADVICE_ADD_COUNT" \
+      --timeout "$QUEUE_ADVICE_TIMEOUT" --model "$QUEUE_ADVICE_MODEL" --parent "$MAIN_PID" ) </dev/null 2>/dev/null &
+  ADVICE_PID=$!
+}
+
+# 取りまとめが終わるとき：止めて、消えるのを短く待つ（孤児を残さない。最長でも約7秒）
+advice_stop() {
+  [ -n "$ADVICE_PID" ] || return 0
+  local p=$ADVICE_PID i
+  ADVICE_PID=""
+  kill -TERM "$p" 2>/dev/null || return 0
+  for i in {1..70}; do
+    kill -0 "$p" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill_tree "$p"
 }
 
 count_limit_reached() {
@@ -2377,6 +2433,7 @@ typeset -A LANE_PID
 
 cleanup_all() {
   local n p
+  [ -n "$ADVICE_PID" ] && kill -TERM "$ADVICE_PID" 2>/dev/null   # 合図だけ先に送り、待つのはレーンを止めたあと
   for n in $(seq 1 "$LANES"); do
     p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
     if [ -n "$p" ] && is_relay_pid "$p" "$NAME"; then
@@ -2384,6 +2441,7 @@ cleanup_all() {
     fi
     rm -f "$DIR/lanes/$n/pid"
   done
+  advice_stop
   if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then
     rm -f "$DIR/running.pid"
   fi
@@ -2391,7 +2449,7 @@ cleanup_all() {
 }
 
 trap 'cleanup_all; exit 130' INT TERM
-trap 'lane_wait_put "\"ev\":\"end\""; if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
+trap 'advice_stop; lane_wait_put "\"ev\":\"end\""; if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
 with_lock "$DIR/lock" "$OPS" migrate-handover "$DIR"
@@ -2876,6 +2934,7 @@ while true; do
   fi
 
   lane_wait_sync
+  advice_tick
 
   # 6. $DIR/state の要約と run.json を書く
   if [ "$DRAINING" -eq 1 ] && [ -n "$STOP_REASON" ] && [ "$STOP_REASON" != "CONTINUE" ]; then

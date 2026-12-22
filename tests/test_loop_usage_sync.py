@@ -82,6 +82,28 @@ class LoopUsageSyncTest(unittest.TestCase):
             self.assertTrue(all("full" in i for i in lu["items"][:30]))
             self.assertTrue(all("full" not in i for i in lu["items"][30:]))
 
+    def test_advice_cost_is_in_totals_but_not_in_runs(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj, env = self._prepare(pathlib.Path(td))
+            before = loop_usage.summary(str(proj))
+            self.assertEqual(loop_usage.advice_text(str(proj)), "")
+            folder = proj / "log" / "queue-advice"
+            folder.mkdir(parents=True)
+            (folder / "calls.jsonl").write_text('{"cost": 1.25}\n{"cost": null}\n壊れた行\n{"cost": 2}\n', encoding="utf-8")
+            after = loop_usage.summary(str(proj))
+            self.assertAlmostEqual(after[1], before[1] + 3.25)
+            self.assertEqual((after[0], after[2], after[3]), (before[0], before[2], before[3]))
+            text = "うち queue の提案 $3.25・3回（1回は費用不明）"
+            run_py(env, "build.py")
+            html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
+            self.assertIn(f'<b>${int(after[1] + 0.5)}</b><span>放置ループ（実額）<span id="kpi-advice-usd" style="display:block">{text}</span>', html_text)
+            run_py(env, "now.py")
+            lu = read_now(proj)["loop_usage"]
+            self.assertEqual((lu["advice"], lu["usd"]), (text, round(after[1], 4)))
+            r = subprocess.run([str(ROOT / "bin" / "agent-relay"), "proj", "usage"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[-1], f"費用の合計 ${after[1]:.2f}（{text}）")
+
     def test_item_leaving_now_enters_list_head_with_modal_fold_and_kpi(self):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
@@ -95,6 +117,7 @@ class LoopUsageSyncTest(unittest.TestCase):
 
             self._finish_q40(proj, env)
             after = read_now(proj)
+            after["loop_usage"]["advice"] = "うち queue の提案 $0.77・1回"
             self.assertEqual(after["lanes"][0]["item"], "")
             lu = after["loop_usage"]
             self.assertEqual(lu["runs"], N_DONE + 1)
@@ -112,7 +135,7 @@ class LoopUsageSyncTest(unittest.TestCase):
             runner.write_text(f"""
 const mkKpi = () => {{ const b = {{ textContent: '' }}; return {{ b, querySelector: (s) => (s === 'b' ? b : null), dataset: {{}} }}; }};
 const kMin = mkKpi(), kUsd = mkKpi(), kTotal = mkKpi(); kTotal.dataset.talkUsd = '{talk}';
-const kRuns = {{ textContent: '' }};
+const kRuns = {{ textContent: '' }}, kAdv = {{ textContent: '' }};
 let rows = Array.from({{ length: {n_hidden0} }}, () => ({{ hidden: false }})); // 人が「前のN件も出す」を押して開いた状態
 const btn = {{ textContent: '前の行を閉じる' }};
 let sets = 0, inner = '';
@@ -123,7 +146,7 @@ const list = {{
   querySelectorAll: (s) => (s === '[data-fold]' ? rows : []),
   querySelector: (s) => (s === 'button.more' ? btn : null),
 }};
-const byId = {{ 'loop-usage-list': list, 'kpi-loop-min': kMin, 'kpi-loop-usd': kUsd, 'kpi-total-usd': kTotal, 'kpi-loop-runs': kRuns }};
+const byId = {{ 'loop-usage-list': list, 'kpi-loop-min': kMin, 'kpi-loop-usd': kUsd, 'kpi-total-usd': kTotal, 'kpi-loop-runs': kRuns, 'kpi-advice-usd': kAdv }};
 const nowEls = [{{ dataset: {{ next: '1' }}, innerHTML: '' }}];
 const initial = {json.dumps(initial_qids, ensure_ascii=False)}.map(q => ({{ textContent: q.id, dataset: {{ full: q.full }} }}));
 const before = {json.dumps(before, ensure_ascii=False)};
@@ -143,7 +166,7 @@ const setsBefore = sets;
 window.RELAY_NOW = data;
 renderNow();
 const first = {{ inner, sets, hiddenRows: rows.filter(r => r.hidden).length, nRows: rows.length, btn: btn.textContent,
-  kMin: kMin.b.textContent, kUsd: kUsd.b.textContent, kTotal: kTotal.b.textContent, runs: kRuns.textContent }};
+  kMin: kMin.b.textContent, kUsd: kUsd.b.textContent, kTotal: kTotal.b.textContent, runs: kRuns.textContent, adv: kAdv.textContent }};
 renderNow(); // 同じデータをもう一度：DOM を作り直さない
 const second = {{ sets }};
 // 旧 dashboard-now.js（loop_usage なし）：何も触らない
@@ -168,6 +191,7 @@ console.log(JSON.stringify({{ setsBefore, first, second, legacySets: sets }}));
             self.assertIn(f'前の{N_DONE + 1 - 15}件も出す', f["inner"])
             # KPI
             self.assertEqual(f["runs"], str(N_DONE + 1))
+            self.assertEqual(f["adv"], "うち queue の提案 $0.77・1回")
             # 開始は1分刻みで各5分なので重なりは1回だけ数える：10:01〜10:41 の40分 + Q40 の7分 = 47分
             self.assertEqual(f["kMin"], "0時間47分")
             self.assertEqual(f["kUsd"], f"${0.5 * N_DONE + 1.25:.0f}")

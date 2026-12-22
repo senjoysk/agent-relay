@@ -250,6 +250,8 @@ function renderLoopUsage(d){{
     const t=document.getElementById('kpi-total-usd');
     if(t&&t.dataset&&t.dataset.talkUsd!=null) setKpi('kpi-total-usd','≈$'+(lu.usd+Number(t.dataset.talkUsd)).toFixed(0));
   }}
+  const adv=document.getElementById('kpi-advice-usd');
+  if(adv&&typeof lu.advice==='string') adv.textContent=lu.advice;
   const runs=document.getElementById('kpi-loop-runs');
   if(runs&&typeof lu.runs==='number') runs.textContent=String(lu.runs);
   const el=document.getElementById('loop-usage-list'); if(!el) return;
@@ -311,6 +313,7 @@ function renderNow(){{
   if(meta.length) h+='<p><small>'+meta.map(esc).join(' ／ ')+'</small></p>';
   if(d.state&&d.state[0]&&d.state[0]!=='RUNNING'&&st!=='DONE') h+='<p><small>state：'+esc(d.state[0])+'</small></p>';
   if(d.queue_diagnosis&&d.queue_diagnosis.length) h+='<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>'+d.queue_diagnosis.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></div>';
+  if(d.queue_advice) for(const x of d.queue_advice) h+='<p><span class="t mid">💡 '+esc(x)+'</span></p>';
   if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
   for(const l of d.lanes){{
     const itemLabel=l.item?(l.full?'<a href="#" class="qid" data-full="'+esc(l.full)+'">'+esc(l.item)+'</a>':esc(l.item)):'空き';
@@ -419,7 +422,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 入らないもの：5分を超えた間隔（席を外した時間、5分以上かかった1回のビルドや待ち）、Claude Code の外での作業（ブラウザでの確認・打ち合わせ・資料を読む）。<br>
 <b>放置ループの数え方</b>：区切りごとに、<code>claude -p</code> の会話を始めてからログを最後に書くまでの時間の合計（usage.tsv。12/13 より前の行は claude -p が返す実行時間 duration_ms の合計で、裏で動かしたレビューの待ち時間が含まれないため短い）。2本で回したときは、区切りの始まりと分から時刻を並べ、重なった時間を1回だけ数える。ループが動いていた時間で、人の稼働ではない。</small></p>
 <h2>費用（USD）</h2><div class="k">
-<div class="c" id="kpi-loop-usd"><b>${int(relay_usd + 0.5)}</b><span>放置ループ（実額）</span></div>
+<div class="c" id="kpi-loop-usd"><b>${int(relay_usd + 0.5)}</b><span>放置ループ（実額）<span id="kpi-advice-usd" style="display:block">{e(loop_usage.advice_text(relay_dir))}</span></span></div>
 <div class="c"><b>≈${talk["usd"]:.0f}</b><span>対話セッション（推定 ±15%）</span></div>
 <div class="c" id="kpi-total-usd" data-talk-usd="{talk["usd"]:.4f}"><b>≈${int(relay_usd + talk["usd"] + 0.5)}</b><span>合計</span></div>
 </div>

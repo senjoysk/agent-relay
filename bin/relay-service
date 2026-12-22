@@ -1603,6 +1603,7 @@ def cmd_status(args):
 
     rep = compute_status_report(norm_home, args.project)
     rep["queue_diagnosis"] = _dashboard_module("queue_diagnosis").lines_of(proj_dir)
+    rep["queue_advice"] = _dashboard_module("queue_advice").lines_of(proj_dir)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0
@@ -1651,6 +1652,8 @@ def cmd_status(args):
     print(f"state：{rep['state']}")
     for line in rep["queue_diagnosis"]:
         print(f"⛔ queue の整合性の異常：{line}")
+    for line in rep["queue_advice"]:
+        print(f"💡 {line}")
 
     va = _verify_activity()
     for l in rep["lanes"]:
