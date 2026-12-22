@@ -43,6 +43,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `agent-relay <案件> usage` | 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> queue-edit begin\|end` | ロックと差分で安全に `queue.md` を直す（`begin` で `queue.md.edit` を作り、`end` で反映・マージ） |
 | `agent-relay <案件> queue-edit insert --top "<行>"` / `--after Qnn "<行>"` | 「## 次にやる」の見出し直下または指定項目 `Qnn` の直下に1行を挿入（`begin → 挿入 → end` を一括実行。`--exclusive <名前\|Qnn\|All>`（複数可）・`--barrier`（`--exclusive All` と同じ）で印を付けられる。`Qnn` が「次にやる」になければ何も書かずに止める。`- Q? ...` で自動採番） |
+| `agent-relay <案件> queue-check [--json]` | `queue.md` を最後まで配れるかを読むだけで調べる（下の「queue の整合性検査」） |
 | `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける。再開指示は共通の `start` 経路を使い、件数省略時は後方互換のため既定 6 区切り） |
 
 #### バックグラウンド起動の運用手順（初回導入から登録解除まで）
@@ -189,6 +190,16 @@ Claude Code の PreToolUse(Bash) hook。テスト・ビルドの出力を `tail`
 - レビューだけ Codex（`codex exec`）にする：項目に `[レビュー:codex]` / `[レビュー:claude]`、起動時の環境変数 `REVIEW_BACKEND=codex`、または `config` で切り替える（くわしくは下の「レビューだけ Codex（`codex exec`）で回す」）
 - 並べてよいかの印：同じ種類どうしだけ避けるなら `[排他:名前]`（名前は config の `EXCLUSIVE_GROUPS`）、特定の項目とだけ避けるなら `[排他:Qnn]`（1行に複数可）、全部と避け順番も越えさせないなら `[排他:All]`（`All` は予約名で `EXCLUSIVE_GROUPS` 不要。旧 `[仕切り]` も移行互換として同じ意味で読む）。一覧にない名前・ない Q 番号を書いた行は配らずに通知する
 - 回っている間に `queue.md` へ項目を1行足すときは `agent-relay <案件> queue-edit insert --top "<行>"` または `--after Qnn "<行>"` を使う（`--exclusive <名前|Qnn|All>`・`--barrier` を付けられる。`- Q? ...` で「次の番号」から自動採番。`--after Qnn` は「## 次にやる」の中だけを探し、既に済んだ項目への誤挿入を防ぐ）。複数箇所をまとめて直すときは `queue-edit begin` → `queue.md.edit` を編集 → `queue-edit end` を使う
+
+### queue の整合性検査（`queue-check`）
+
+配分と同じ選定規則（`bin/relay-ops` の `select_next`）で、順に配った場合を試算する。何も書かず、直しもしない（ロックも取らないので、書き換えの最中に流した結果は流し直す）。
+
+- 異常（`issues`）：依存の循環、番号の重複、存在しない依存先、不正な排他の印、仕切り（`[排他:All]` 等）や同名排他の順をまたぐ逆依存（間接を含む）、`[最後]` との待ち合い。Q番号・原因・直し方を出す。直し方の並べ替え案は、試算で解消するものだけ
+- 保留（`held`）：「止めたもの」やレーンの HOLD を待っているだけのもの。異常とは数えない
+- 実行中の項目は成功する前提。存在しない依存先は、次の番号より前なら「注意」（整理して消した済みの項目かもしれない）
+- 終了コード：0＝異常なし（保留・注意はあってもよい）、1＝異常あり、2＝判定できない
+- 規則を変えるときは `select_next` と、原因の説明に使う `_wait_edges` を一緒に直す
 
 ### state（`<案件>/state`）
 

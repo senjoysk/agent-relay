@@ -11,6 +11,7 @@
 #   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
 #   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top|--after Qnn [--exclusive <名|Qnn>] [--barrier] "<行>"）
+#   agent-relay <案件> queue-check [--json] … queue.md を最後まで配れるかを読むだけで調べる（循環・重複・逆依存など。0＝異常なし・1＝異常あり・2＝判定できない）
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -242,6 +243,12 @@ case "$REVIEW_SEPARATE_BUGS" in
   handover|new_md|log) ;;
   *) echo "REVIEW_SEPARATE_BUGS は handover / new_md / log のいずれかを指定して：$REVIEW_SEPARATE_BUGS" >&2; exit 1 ;;
 esac
+# queue-check は読むだけ（フォルダの作成などより前に済ませる）
+if [ "${1:-}" = "queue-check" ]; then
+  shift
+  "$OPS" queue-check "$DIR" "$@"
+  exit $?
+fi
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
 STATE=$DIR/state

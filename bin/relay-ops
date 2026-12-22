@@ -5,6 +5,7 @@
 
 使い方：
   relay-ops select-item       <DIR> <has_inbox(0|1)>
+  relay-ops queue-check       <DIR> [--json]   （読むだけ。0＝異常なし・1＝異常あり・2＝判定できない）
   relay-ops allocate-nums     <DIR> <q_take> [name:prefix:take:repo_max ...]
   relay-ops take-num          <DIR> <name> <prefix> <count> <repo_max> [lane_num]
   relay-ops finish-lane       <DIR> <LANE_DIR> <kind(continue|done|approve_halt|approve_skip|stop_skip|stop_halt)> [memory_index]
@@ -244,31 +245,41 @@ def cmd_select_item(argv):
         sys.exit(2)
     d = argv[0]
     has_inbox = argv[1] == "1"
-
     running = active_lanes(d)
+    # inbox・仕切りの実行中は queue.md と config を読まずに決まる
+    early = has_inbox or any(is_barrier_line(item, line) for _, item, line, _ in running)
+    res = select_next(
+        "" if early else read_text(pathlib.Path(d) / "queue.md"),
+        running,
+        set() if early else set(load_exclusive_groups(d)),
+        has_inbox,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def select_next(q_text, running, allowed_groups, has_inbox=False):
+    """次に配る項目を決める（副作用なし。select-item と queue-check が同じ規則を使う）。
+    running は active_lanes() の形。"""
     r_items = {item for _, item, _, _ in running}
     r_has_barrier = any(is_barrier_line(item, line) for _, item, line, _ in running)
 
     if r_has_barrier:
-        print(json.dumps({"status": "wait", "reason": "barrier_running"}, ensure_ascii=False))
-        return 0
+        return {"status": "wait", "reason": "barrier_running"}
 
     if has_inbox:
         if not r_items:
-            print(json.dumps({"status": "pick", "item": "inbox", "line": "inbox [排他:All]", "is_barrier": True}, ensure_ascii=False))
+            return {"status": "pick", "item": "inbox", "line": "inbox [排他:All]", "is_barrier": True}
         else:
-            print(json.dumps({"status": "wait", "reason": "inbox_waiting"}, ensure_ascii=False))
-        return 0
+            return {"status": "wait", "reason": "inbox_waiting"}
 
-    q_text = read_text(pathlib.Path(d) / "queue.md")
     _, _, todo = parse_todo_section(q_text)
 
     if not todo:
         if not r_items:
-            print(json.dumps({"status": "done"}, ensure_ascii=False))
+            return {"status": "done"}
         else:
-            print(json.dumps({"status": "wait", "reason": "draining"}, ensure_ascii=False))
-        return 0
+            return {"status": "wait", "reason": "draining"}
 
     todo_ids = {item_id for item_id, _ in todo if item_id}
     s_ids = stopped_ids(q_text)
@@ -276,7 +287,6 @@ def cmd_select_item(argv):
     # 「止めたもの」にある項目も済んでいない。依存に入っていたら配らない（12/16：Q601 が止めたものにあるのに Q643 などを配った）
     pending_ids = todo_ids | r_items | s_ids
     known_ids = todo_ids | r_items | s_ids | d_ids
-    allowed_groups = set(load_exclusive_groups(d))
 
     # 稼働中レーン（work・取り込み待ち・起こし直しを含む）の排他情報を集める
     # lanes/N/line と queue.md 側の両方を参照し、稼働中に書き足された排他も拾う
@@ -327,16 +337,14 @@ def cmd_select_item(argv):
             res = {"status": "pick", "item": item_id, "line": line, "is_barrier": True}
             if invalid_exclusive:
                 res["invalid_exclusive"] = invalid_exclusive
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
+            return res
 
         if "[最後]" in line:
             if len(todo) == 1 and not r_items and not blocked_by_dep:
                 res = {"status": "pick", "item": item_id, "line": line, "is_barrier": False}
                 if invalid_exclusive:
                     res["invalid_exclusive"] = invalid_exclusive
-                print(json.dumps(res, ensure_ascii=False))
-                return 0
+                return res
             for g, _ in valid_groups:
                 upper_groups.setdefault(g, item_id)
             continue
@@ -364,8 +372,7 @@ def cmd_select_item(argv):
         res = {"status": "pick", "item": item_id, "line": line, "is_barrier": False}
         if invalid_exclusive:
             res["invalid_exclusive"] = invalid_exclusive
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
+        return res
 
     if r_items:
         res = {"status": "wait", "reason": "waiting_for_running"}
@@ -402,13 +409,11 @@ def cmd_select_item(argv):
             res["exclusive_wait"] = first_exclusive_wait
         if invalid_exclusive:
             res["invalid_exclusive"] = invalid_exclusive
-        print(json.dumps(res, ensure_ascii=False))
     else:
         res = {"status": "blocked", "reason": "no_runnable_item"}
         if invalid_exclusive:
             res["invalid_exclusive"] = invalid_exclusive
-        print(json.dumps(res, ensure_ascii=False))
-    return 0
+    return res
 
 
 # 「Qnn のあと」の依存を全部拾う。「Q01・Q02 のあと」「Q01、Q02 のあと」「Q01 と Q02 のあと」のように
@@ -421,6 +426,315 @@ def deps_of(line):
     for run in DEPS_RUN.findall(line):
         deps += re.findall(r"Q[0-9]+", run)
     return deps
+
+
+# --- queue の整合性検査（queue-check）。読むだけで何も書かない ---
+_QID_RE = re.compile(r"Q\d+")
+
+
+def _label(item_id, idx):
+    """表示に使う名前。番号でない行は本文を出さない。"""
+    return item_id if _QID_RE.fullmatch(item_id) else f"番号なしの項目{idx + 1}"
+
+
+def _simulate(todo, stopped, done, allowed_groups, running=()):
+    """1レーンで順に配って成功し続けたと仮定し、(配る順, 配れずに残る [(id, line)]) を返す。
+    選定は select_next そのもの。項目は増えず、済むほど配れる条件は緩むので、並列でも到達できる範囲は同じ。"""
+    remaining = list(todo)
+    done = set(done)
+    order = []
+    while remaining:
+        text = "".join(
+            ["## 次にやる\n"] + [l + "\n" for _, l in remaining]
+            + ["## 止めたもの\n"] + [f"- {i}\n" for i in sorted(stopped)]
+            + ["## 済んだもの\n"] + [f"- {i}\n" for i in sorted(done)]
+        )
+        res = select_next(text, list(running), allowed_groups)
+        if res.get("status") != "pick":
+            break
+        for n, (item_id, line) in enumerate(remaining):
+            if line == res["line"]:
+                order.append(item_id)
+                done.add(item_id)
+                del remaining[n]
+                break
+    return order, remaining
+
+
+def _wait_edges(items, allowed_groups, known_ids):
+    """残った項目どうしの「x は y が済むまで配れない」を {x: {y: 理由}} で返す（添字）。select_next と同じ規則。"""
+    info = []
+    for item_id, line in items:
+        groups, _, invalids = validate_exclusive_tags(line, allowed_groups, known_ids)
+        barrier = is_barrier_line(item_id, line) and not invalids
+        last = "[最後]" in line and not barrier and not invalids
+        info.append((item_id, deps_of(line), {g for g, _ in groups}, barrier, last, bool(invalids)))
+    edges = {x: {} for x in range(len(items))}
+    for x, (_, deps, groups, barrier, last, _) in enumerate(info):
+        for y, (other, _, other_groups, other_barrier, _, _) in enumerate(info):
+            if other in deps:
+                edges[x][y] = "dep"
+            elif x == y:
+                continue
+            elif y < x and other_barrier:
+                edges[x][y] = "barrier"
+            elif y < x and not barrier and groups & other_groups:
+                edges[x][y] = "group"
+            elif last:
+                edges[x][y] = "last"
+    return edges, info
+
+
+def _reach(edges, start, kinds):
+    seen = set()
+    stack = [start]
+    while stack:
+        x = stack.pop()
+        for y, kind in edges[x].items():
+            if kind in kinds and y not in seen:
+                seen.add(y)
+                stack.append(y)
+    return seen
+
+
+def _cycle_groups(edges, kinds):
+    """指定の種類の辺だけで互いに待ち合っている添字の集まり（強連結成分）。"""
+    reach = {x: _reach(edges, x, kinds) for x in edges}
+    out, seen = [], set()
+    for x in edges:
+        if x in seen or x not in reach[x]:
+            continue
+        comp = sorted(y for y in reach[x] if x in reach[y])
+        seen.update(comp)
+        out.append(comp)
+    return out
+
+
+def _move_candidate(queue, items, info, edges, anchor, moving, done, allowed_groups, crossable):
+    """items（配れずに残る項目）の moving を依存順で anchor の直前へ移す案。印や同名排他の順を崩さず、
+    実際の選定で解消する場合だけ、移す順の添字を返す。
+    飛び越す行は、元の並び queue（先に配れる行も含む）で見る。crossable 以外の仕切りは飛び越えない。"""
+    if not moving or any(info[m][3] or info[m][4] or info[m][5] for m in moving):
+        return None
+    lines = [l for _, l in queue]
+    start = lines.index(items[anchor][1])
+    moving_lines = {items[m][1] for m in moving}
+    crossable_line = items[crossable][1] if crossable is not None else None
+    for m in moving:
+        groups = info[m][2]
+        for item_id, line in queue[start:lines.index(items[m][1])]:
+            if line in moving_lines or line == crossable_line:
+                continue
+            other = {g for g, _ in validate_exclusive_tags(line, allowed_groups, set())[0]}
+            if is_barrier_line(item_id, line) or groups & other:
+                return None
+    ordered, left = [], sorted(moving)
+    while left:
+        ready = [m for m in left if not any(k == "dep" and y in left for y, k in edges[m].items())]
+        if not ready:
+            return None
+        ordered.append(ready[0])
+        left.remove(ready[0])
+    new = [it for it in queue if it[1] not in moving_lines]
+    at = new.index(items[anchor])
+    new[at:at] = [items[m] for m in ordered]
+    _, stuck_after = _simulate(new, set(), done, allowed_groups)
+    after = {line for _, line in stuck_after}
+    if not after <= {l for _, l in items} or any(items[n][1] in after for n in [anchor, *ordered]):
+        return None
+    return ordered
+
+
+def check_queue(q_text, running, allowed_groups):
+    """queue を最後まで配れるかを調べる（副作用なし）。
+    異常（issues）と、人の答え・片付けを待っているだけの保留（held）を分けて返す。"""
+    _, _, todo = parse_todo_section(q_text)
+    s_ids, d_ids = stopped_ids(q_text), done_ids(q_text)
+    hold_ids = {item for _, item, _, tag in running if tag == "HOLD" and item != "inbox"}
+    run_ids = {item for _, item, _, tag in running if tag != "HOLD" and item != "inbox"}
+    todo_ids = [i for i, _ in todo]
+    known_ids = {i for i in todo_ids if i} | s_ids | d_ids | run_ids | hold_ids
+    issues = []
+
+    def issue(kind, items, cause, fix, severity="error"):
+        issues.append({"type": kind, "severity": severity, "items": items, "cause": cause, "fix": fix})
+
+    # 重複
+    for i in sorted({i for i in todo_ids if _QID_RE.fullmatch(i)} | s_ids | d_ids):
+        if not _QID_RE.fullmatch(i):
+            continue
+        places = []
+        n = todo_ids.count(i)
+        if n:
+            places.append("次にやる" if n == 1 else f"次にやる×{n}")
+        if i in s_ids:
+            places.append("止めたもの")
+        if i in d_ids:
+            places.append("済んだもの")
+        if n > 1 or len(places) > 1:
+            issue("duplicate", [i], f"{i} が {'・'.join(places)} に重複している",
+                  "どれが正しいかを確かめ、古い行を消すか別の番号を振る")
+
+    # 存在しない依存先（選定では満たされた扱いになり、順番が効かない）
+    next_m = re.search(r"^次の番号：Q(\d+)[ \t]*$", q_text, re.M)
+    stopped_start = re.search(r"^## 止めたもの[^\n]*\n", q_text, re.M)
+    stopped_items = []
+    if stopped_start:
+        section = q_text[stopped_start.end():]
+        stop_at = re.search(r"^## ", section, re.M)
+        for line in section[:stop_at.start() if stop_at else len(section)].splitlines():
+            if line.startswith("- ") and line[2:].split():
+                stopped_items.append((line[2:].split()[0].rstrip("：:"), line))
+    for n, (item_id, line) in enumerate(todo):
+        for dep in dict.fromkeys(deps_of(line)):
+            if dep not in known_ids:
+                never = bool(next_m) and int(dep[1:]) >= int(next_m.group(1))
+                issue("missing_dependency", [_label(item_id, n), dep],
+                      f"{_label(item_id, n)} の依存先 {dep} がどの節にもない（依存は効かずに配られる）",
+                      "番号の誤りなら直す" if never else "番号の誤りなら直す。整理して消した済みの項目なら対応不要",
+                      "error" if never else "warning")
+        _, _, invalids = validate_exclusive_tags(line, allowed_groups, known_ids)
+        for raw, reason in invalids:
+            issue("invalid_tag", [_label(item_id, n)],
+                  f"{_label(item_id, n)} の排他の印 {raw[:30]} が不正（{reason}）。この項目は配られない",
+                  "印を直すか、config の EXCLUSIVE_GROUPS を見る")
+
+    # 依存の循環（次にやるを含む輪は、止めたものを通るものも。止めた理由の文は依存と読まない）
+    dep_items = todo + [(i, re.sub(r"【[^】]*】", "", l)) for i, l in stopped_items if i not in todo_ids]
+    dep_edges = {x: {y: "dep" for y, (other, _) in enumerate(dep_items) if other in deps_of(line)}
+                 for x, (_, line) in enumerate(dep_items)}
+    cyclic_ids = set()
+    for comp in _cycle_groups(dep_edges, {"dep"}):
+        if comp[0] >= len(todo):
+            continue
+        names = [_label(dep_items[x][0], x) for x in comp]
+        cyclic_ids.update(dep_items[x][0] for x in comp)
+        issue("dependency_cycle", names, f"{'・'.join(names)} が依存で互いに待っている",
+              "どれかの「Qnn のあと」が誤り。どれを外すかは中身を見て決める")
+
+    # 配る順の試算。1回目は保留を残し、2回目は保留が片付いたとする。2回目でも残るものが異常
+    base = [(i, l) for i, l in todo if i not in run_ids and i not in hold_ids]
+    held_ids = (s_ids - set(todo_ids)) | hold_ids
+    # HOLD のレーンは実際の選定でも実行中扱い（仕切り・[最後]・排他が効き続ける）
+    hold_lanes = [r for r in running if r[3] == "HOLD" and r[1] != "inbox"]
+    order, stuck = _simulate(base, s_ids - set(todo_ids), d_ids | run_ids, allowed_groups, hold_lanes)
+    _, broken = _simulate(base, set(), d_ids | run_ids | held_ids, allowed_groups)
+
+    edges, info = _wait_edges(broken, allowed_groups, known_ids)
+    all_kinds = {"dep", "barrier", "group", "last"}
+    explained = {x for x in range(len(broken)) if info[x][5] or broken[x][0] in cyclic_ids}
+    for comp in _cycle_groups(edges, all_kinds):
+        if any(broken[x][0] in cyclic_ids for x in comp):
+            explained.update(comp)
+            continue
+        names = [_label(broken[x][0], x) for x in comp]
+        explained.update(comp)
+        found = None
+        for b in comp:
+            if info[b][3]:
+                below = sorted(y for y in _reach(edges, b, {"dep", "group"}) if y > b)
+                if below:
+                    found = (b, below)
+                    break
+        if found:
+            b, moving = found
+            # 下の項目を直接必要としている、仕切りまでで一番上の項目の直前が移し先
+            anchor = min(x for x in range(b + 1) if x == b or set(edges[x]) & set(moving))
+            kind = "barrier_reverse_dependency"
+            cause = (f"仕切り（排他:All 等）の {_label(broken[b][0], b)} が、その下の "
+                     f"{'・'.join(_label(broken[y][0], y) for y in moving)} を直接か間接に待っている"
+                     "（下の項目は仕切りが配られるまで始まらない）")
+        else:
+            anchor = comp[0]
+            moving = sorted(y for y in _reach(edges, anchor, {"dep"}) if y > anchor)
+            if any(info[x][4] for x in comp):
+                kind = "last_conflict"
+                cause = f"[最後] はほかが全部済むまで配らないのに、{'・'.join(names)} が互いに待っている"
+            else:
+                kind = "group_order_reverse_dependency"
+                cause = f"同名排他は上の行から順に配るのに、{'・'.join(names)} が下の項目を待っている"
+        ordered = None
+        if kind != "last_conflict":
+            ordered = _move_candidate(base, broken, info, edges, anchor, moving,
+                                      d_ids | run_ids | held_ids, allowed_groups,
+                                      found[0] if found else None)
+        if ordered:
+            fix = (f"{'・'.join(_label(broken[m][0], m) for m in ordered)} をこの順で "
+                   f"{_label(broken[anchor][0], anchor)} の直前へ移す（移す項目を先に実行してよいかは確かめる）")
+        elif kind == "last_conflict":
+            fix = "[最後] の付け方か「Qnn のあと」を直す（[最後] は1件だけ、ほかはそれを待たない）"
+        else:
+            fix = "安全な並べ替え案はない。依存・排他の印・順番のどれが誤りかを確かめる"
+        issue(kind, names, cause, fix)
+    rest = [_label(broken[x][0], x) for x in range(len(broken)) if x not in explained]
+    if rest:
+        issue("blocked_by_issue", rest, f"{'・'.join(rest)} は上の異常が直るまで配れない", "先に上の異常を直す")
+
+    # 保留待ち（保留が片付けば配れるもの）
+    broken_lines = {l for _, l in broken}
+    edges1, _ = _wait_edges(stuck, allowed_groups, known_ids)
+    held = [{"item": i, "waiting_on": [], "cause": f"{i} はレーンの HOLD（人の片付け待ち）"} for i in sorted(hold_ids)]
+    words = {"dep": "依存", "barrier": "仕切り", "group": "同名排他の順", "last": "[最後]"}
+    for x, (item_id, line) in enumerate(stuck):
+        if line in broken_lines:
+            continue
+        waits = {stuck[y][0]: words[k] for y, k in edges1[x].items()}
+        for dep in deps_of(line):
+            if dep in held_ids:
+                waits[dep] = "依存・保留中"
+        if not any(_QID_RE.fullmatch(w) for w in waits):
+            waits = {h: "レーンの HOLD" for h in sorted(hold_ids)}
+        name = _label(item_id, x)
+        held.append({"item": name, "waiting_on": [w for w in waits if _QID_RE.fullmatch(w)],
+                     "cause": f"{name} は " + "、".join(f"{w}（{k}）" for w, k in waits.items() if _QID_RE.fullmatch(w)) + " を待つ"})
+
+    return {
+        "ok": not any(i["severity"] == "error" for i in issues),
+        "complete": not stuck and not hold_ids,
+        "running": sorted(run_ids),
+        "order": [_label(i, n) for n, i in enumerate(order)],
+        "held": held,
+        "issues": issues,
+    }
+
+
+def cmd_queue_check(argv):
+    if not argv or argv[1:] not in ([], ["--json"]):
+        print("使い方：queue-check [--json]", file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    try:
+        q_text = (d / "queue.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        print("queue.md を読めないので判定できない", file=sys.stderr)
+        return 2
+    if parse_todo_section(q_text)[0] is None:
+        print("queue.md に「## 次にやる」がないので判定できない", file=sys.stderr)
+        return 2
+    try:
+        res = check_queue(q_text, active_lanes(d), set(load_exclusive_groups(d)))
+    except Exception as e:  # 1（異常あり）と取り違えないようにする。中身は出さない
+        print(f"レーンや設定を読めないので判定できない（{type(e).__name__}）", file=sys.stderr)
+        return 2
+    if argv[1:]:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        if not res["ok"]:
+            print("異常あり")
+        elif res["complete"]:
+            print("異常なし：最後まで配れる")
+        else:
+            print("異常なし：保留が片付くまで一部は配れない")
+        if res["running"]:
+            print(f"実行中（成功する前提で判定）：{'・'.join(res['running'])}")
+        for i in res["issues"]:
+            mark = "異常" if i["severity"] == "error" else "注意"
+            print(f"[{mark}] {i['cause']}\n  直し方：{i['fix']}")
+        for h in res["held"]:
+            print(f"[保留] {h['cause']}")
+        if res["order"]:
+            print(f"配る順の見込み：{' → '.join(res['order'])}")
+    return 0 if res["ok"] else 1
 
 
 def next_q_number(text):
@@ -1418,6 +1732,7 @@ def main(argv):
     cmd, rest = argv[1], argv[2:]
     handlers = {
         "select-item": cmd_select_item,
+        "queue-check": cmd_queue_check,
         "allocate-nums": cmd_allocate_nums,
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
