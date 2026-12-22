@@ -2217,7 +2217,8 @@ def cmd_supervise(args):
         if coord_proc is not None and coord_proc.poll() is None:
             try:
                 coord_proc.terminate()
-                coord_proc.wait(timeout=5)
+                # 取りまとめの後始末は、見張りを約9秒まで待つ。それより先に抜けない
+                coord_proc.wait(timeout=15)
             except (OSError, subprocess.SubprocessError):
                 pass
         if caf_proc is not None and caf_proc.poll() is None:

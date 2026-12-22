@@ -2688,10 +2688,12 @@ queue_observe --startup   # 止まっていた間の直接編集は、記録だ�
 lane_wait_start
 
 typeset -A LANE_PID
+POLL_SLEEP_PID=""   # 見回りの合間の sleep
 
 cleanup_all() {
   local n p i
   local -a watchers
+  [ -n "$POLL_SLEEP_PID" ] && kill -TERM "$POLL_SLEEP_PID" 2>/dev/null
   [ -n "$ADVICE_PID" ] && kill -TERM "$ADVICE_PID" 2>/dev/null   # 合図だけ先に送り、待つのはレーンを止めたあと
   for n in $(seq 1 "$LANES"); do
     p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
@@ -3216,5 +3218,9 @@ while true; do
 
   refresh_now
   # 子がすぐ終わっているかチェックしつつ POLL_INTERVAL 秒待つ
-  sleep "$POLL_INTERVAL"
+  # 前面の sleep だと SIGTERM の trap が明けるまで動かないので、裏に置いて wait で待つ（wait は合図で抜ける）
+  sleep "$POLL_INTERVAL" &
+  POLL_SLEEP_PID=$!
+  wait "$POLL_SLEEP_PID"
+  POLL_SLEEP_PID=""
 done
