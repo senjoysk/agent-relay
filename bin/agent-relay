@@ -12,6 +12,7 @@
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
 #   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top|--after Qnn [--exclusive <名|Qnn>] [--barrier] "<行>"）
 #   agent-relay <案件> queue-check [--json] … queue.md を最後まで配れるかを読むだけで調べる（循環・重複・逆依存など。0＝異常なし・1＝異常あり・2＝判定できない）
+#   agent-relay <案件> queue-optimize [--dry-run|--apply] … 全部同じ時間と仮定して配分の段数が減る並べ替えを探す（既定は見るだけ。--apply で反映）
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -248,6 +249,19 @@ if [ "${1:-}" = "queue-check" ]; then
   shift
   "$OPS" queue-check "$DIR" "$@"
   exit $?
+fi
+# queue-optimize も queue.md 以外は書かない。--apply だけロックの中で読み直して計算する
+if [ "${1:-}" = "queue-optimize" ]; then
+  shift
+  [ $# -le 1 ] || { echo "使い方：agent-relay $NAME queue-optimize [--dry-run|--apply]" >&2; exit 2; }
+  case "${1:---dry-run}" in
+    --dry-run) "$OPS" queue-optimize "$DIR" "$LANES" --dry-run; exit $? ;;
+    --apply)
+      with_lock "$DIR/lock" "$OPS" queue-optimize "$DIR" "$LANES" --apply
+      rc=$?
+      exit $rc ;;
+    *) echo "使い方：agent-relay $NAME queue-optimize [--dry-run|--apply]" >&2; exit 2 ;;
+  esac
 fi
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"

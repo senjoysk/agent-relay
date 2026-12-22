@@ -877,6 +877,319 @@ def cmd_queue_check(argv):
     return 0 if res["ok"] else 1
 
 
+# --- queue の並べ替えによる最適化（queue-optimize）。既定は読むだけ。--apply はロックの中で呼ぶ ---
+# 試す並べ替えの上限。項目が多いほど1回が重いので減らす（回数で打ち切るので、同じ入力なら同じ結果になる）
+OPTIMIZE_MAX_TRIALS = 400
+OPTIMIZE_TRIAL_BUDGET = 12000  # 回数×項目数の上限（--apply がロックを持つ時間を抑える）
+
+
+def _pinned_lines(body, running_ids):
+    """「次にやる」の行（改行なし）のうち、動かさず、ほかの行にも越えさせない行番号の集まり。
+    仕切り（排他All・仕切り・要承認・inbox）・[最後]・実行中や HOLD・番号なし・項目でない行（コメント・空行）と、
+    コメントや続きの行の前にある項目（空行をはさんでも）と、字下げのないコメント等の後ろにある項目。"""
+    pinned = set()
+    for n, line in enumerate(body):
+        if line.startswith("- "):
+            tok = line[2:].strip().split()
+            item_id = tok[0].rstrip("：:") if tok else ""
+            if (not _QID_RE.fullmatch(item_id) or is_barrier_line(item_id, line)
+                    or "[最後]" in line or item_id in running_ids):
+                pinned.add(n)
+        else:
+            pinned.add(n)
+            if line.strip():
+                sides = [range(n - 1, -1, -1)]
+                if not line[0].isspace():
+                    sides.append(range(n + 1, len(body)))  # 次の項目の見出し・注記かもしれない
+                for side in sides:
+                    pinned.update([k for k in side if body[k].startswith("- ")][:1])
+    return pinned
+
+
+def _order_pairs(body):
+    """前後を入れ替えてはいけない行の組（同名排他どうし・依存のある組）。(上の行, 下の行) の集まり。"""
+    info = []
+    for line in body:
+        if line.startswith("- "):
+            tok = line[2:].strip().split()
+            item_id = tok[0].rstrip("：:") if tok else ""
+            info.append((line, item_id, {g for g, _ in parse_exclusive_tags(line)[0]}, set(deps_of(line))))
+    pairs = set()
+    for n, (line, item_id, groups, deps) in enumerate(info):
+        for lower, other, other_groups, other_deps in info[n + 1:]:
+            if groups & other_groups or other in deps or item_id in other_deps:
+                pairs.add((line, lower))
+    return pairs
+
+
+def _rounds(todo, stopped, done, running, lanes, allowed_groups, unsafe):
+    """全項目が同じ時間で終わると仮定し、空きレーンへ select_next で配る。
+    (段ごとの配る番号, 到達した番号, 1段の最大の同時実行数, 1段ごとの実行数の合計) を返す。"""
+    remaining, done = list(todo), set(done)
+    hold = [r for r in running if r[3] == "HOLD"]
+    active = [r for r in running if r[3] != "HOLD"]
+    rounds, reached, peak, total = [], set(), 0, 0
+    while True:
+        text = "".join(
+            ["## 次にやる\n"] + [l + "\n" for _, l in remaining]
+            + ["## 止めたもの\n"] + [f"- {i}\n" for i in sorted(stopped)]
+            + ["## 済んだもの\n"] + [f"- {i}\n" for i in sorted(done)]
+        )
+        picked, picked_lines, now = [], [], hold + active
+        finished = {r[1] for r in active}
+        while len(now) < lanes:
+            res = select_next(text, now, allowed_groups, unsafe=unsafe)
+            if res.get("status") != "pick" or res["line"] in picked_lines:
+                break
+            picked.append(res["item"])
+            picked_lines.append(res["line"])
+            now = now + [(f"sim{len(picked)}", res["item"], res["line"], "")]
+        if not finished and not picked:
+            return rounds, reached, peak, total
+        rounds.append(picked)
+        reached.update(picked)
+        peak = max(peak, len(active) + len(picked))
+        total += len(active) + len(picked)
+        remaining = [it for it in remaining if it[0] not in finished]
+        for line in picked_lines:
+            del remaining[[l for _, l in remaining].index(line)]
+        done |= finished | set(picked)
+        active = []
+
+
+def _forecast(q_text, running, lanes, allowed_groups):
+    """今の状態（保留は残る）と、保留が片付いたとした場合の2通りの見込み。"""
+    _, _, todo = parse_todo_section(q_text)
+    s_ids = stopped_ids(q_text) - {i for i, _ in todo}
+    # 済んだ番号は、次にやるが参照するものだけあれば選定は同じ（本文を小さくして速くする）
+    d_ids = done_ids(q_text) & {i for _, line in todo for i in _QID_RE.findall(line)}
+    unsafe = unsafe_ids(q_text, running)
+    hold_ids = {r[1] for r in running if r[3] == "HOLD"}
+    actual = _rounds(todo, s_ids, d_ids, running, lanes, allowed_groups, unsafe)
+    resolved = _rounds([it for it in todo if it[0] not in hold_ids], set(), d_ids | s_ids | hold_ids,
+                       [r for r in running if r[3] != "HOLD"], lanes, allowed_groups, unsafe)
+    return actual, resolved
+
+
+def _score(forecast):
+    """小さいほど良い。(今の段数, 保留が片付いた場合の段数, 各項目が配られる段の合計)"""
+    actual, resolved = forecast
+    waits = sum(n * len(r) for f in forecast for n, r in enumerate(f[0]))
+    return len(actual[0]), len(resolved[0]), waits
+
+
+def _priority_order(body, pinned, pairs):
+    """区間ごとに、後ろに続く鎖が長い行を先に置く案（順を守る組は崩さない。同じ長さは元の順）。"""
+    depth = {}
+    for line in reversed(body):
+        depth[line] = 1 + max((depth.get(b, 0) for a, b in pairs if a == line), default=0)
+    out, segment = [], []
+
+    def flush():
+        left = list(segment)
+        while left:
+            ready = [l for l in left if not any((a, l) in pairs for a in left)]
+            best = max(ready, key=lambda l: depth[l])  # 依存が下向きの組も上の行を先に残すので ready は空にならない
+            out.append(best)
+            left.remove(best)
+        segment.clear()
+
+    for n, line in enumerate(body):
+        if n in pinned:
+            flush()
+            out.append(line)
+        else:
+            segment.append(line)
+    flush()
+    return out
+
+
+def _moves(body, pinned, pairs):
+    """1行を同じ区間の別の位置へ移した並びを順に返す。"""
+    for i in range(len(body)):
+        if i in pinned:
+            continue
+        for step in (-1, 1):
+            j = i + step
+            while 0 <= j < len(body) and j not in pinned:
+                passed = body[j]
+                if ((passed, body[i]) if step < 0 else (body[i], passed)) in pairs:
+                    break
+                new = list(body)
+                new.insert(j, new.pop(i))
+                yield new
+                j += step
+
+
+def _with_body(q_text, body):
+    """「次にやる」の行を body に差し替えた本文。改行は行の位置に残す。"""
+    start, end, _ = parse_todo_section(q_text)
+    ends = [l[len(l.splitlines()[0]):] for l in q_text[start:end].splitlines(keepends=True)]
+    return q_text[:start] + "".join(l + e for l, e in zip(body, ends)) + q_text[end:]
+
+
+def verify_reorder(before, after, running, lanes, allowed_groups):
+    """after を書いてよいかを、探し方と切り離して確かめる。だめな理由の list（空なら可）。"""
+    start, end, _ = parse_todo_section(before)
+    new_start, new_end, _ = parse_todo_section(after)
+    if new_start is None or before[:start] != after[:new_start] or before[end:] != after[new_end:]:
+        return ["「次にやる」の外が変わる"]
+    old, new = before[start:end].splitlines(), after[new_start:new_end].splitlines()
+    if sorted(old) != sorted(new):
+        return ["行の中身や数が変わる"]
+    pinned = _pinned_lines(old, {r[1] for r in running})
+    if any(old[n] != new[n] for n in pinned):
+        return ["動かさない行が動く"]
+    cuts = [-1, *sorted(pinned), len(old)]
+    if any(sorted(old[a + 1:b]) != sorted(new[a + 1:b]) for a, b in zip(cuts, cuts[1:])):
+        return ["境界を越える"]
+    position = {l: n for n, l in enumerate(new)}
+    if any(position[a] > position[b] for a, b in _order_pairs(old)):
+        return ["同名排他の順か依存の前後が変わる"]
+    checked = check_queue(after, running, allowed_groups)
+    if not checked["ok"] or new_errors(before, after, running, allowed_groups):
+        return ["整合性の異常が出る"]
+    was, now = _forecast(before, running, lanes, allowed_groups), _forecast(after, running, lanes, allowed_groups)
+    if any(a[1] != b[1] for a, b in zip(was, now)):
+        return ["到達できる項目が変わる"]
+    a, b = _score(was)[:2], _score(now)[:2]
+    if not (b[0] <= a[0] and b[1] <= a[1] and b != a):
+        return ["配分の段数が改善しない"]
+    return []
+
+
+def plan_optimize(q_text, running, lanes, allowed_groups):
+    """段数が減る並びを探す（副作用なし）。(改善した本文か None, 前の見込み, 後の見込み, 試した回数)"""
+    start, end, _ = parse_todo_section(q_text)
+    body = q_text[start:end].splitlines()
+    pinned = _pinned_lines(body, {r[1] for r in running})
+    pairs = _order_pairs(body)
+    before = _forecast(q_text, running, lanes, allowed_groups)
+    base = _score(before)
+    trials = 0
+    limit = min(OPTIMIZE_MAX_TRIALS, max(20, OPTIMIZE_TRIAL_BUDGET // max(1, len(body))))
+
+    def evaluate(cand):
+        nonlocal trials
+        trials += 1
+        forecast = _forecast(_with_body(q_text, cand), running, lanes, allowed_groups)
+        if any(a[1] != b[1] for a, b in zip(before, forecast)):
+            return None
+        score = _score(forecast)
+        return (score, forecast) if score[0] <= base[0] and score[1] <= base[1] else None
+
+    def climb(cand, score):
+        improved = True
+        while improved and trials < limit:
+            improved = False
+            for new in _moves(cand, pinned, pairs):
+                if trials >= limit:
+                    break
+                got = evaluate(new)
+                if got and got[0] < score:
+                    cand, score, improved = new, got[0], True
+                    break
+        return cand, score
+
+    # まず今の並びから（変える行が少なく済む）。段数が減らなければ、長い鎖を先にした並びからも探す
+    cand, score = climb(body, base)
+    if score[:2] == base[:2]:
+        seed = _priority_order(body, pinned, pairs)
+        got = evaluate(seed) if seed != body else None
+        if got:
+            cand, score = climb(seed, got[0])
+    if score[:2] == base[:2]:
+        return None, before, before, trials
+    after_text = _with_body(q_text, cand)
+    if verify_reorder(q_text, after_text, running, lanes, allowed_groups):
+        return None, before, before, trials
+    return after_text, before, _forecast(after_text, running, lanes, allowed_groups), trials
+
+
+def _forecast_lines(label, forecast, lanes):
+    rounds, _, peak, total = forecast
+    n = len(rounds)
+    avg = total / n if n else 0
+    out = [f"{label}：{n} 段（平均の並列度 {avg:.2f}・最大 {peak}・レーン {lanes}）"]
+    out += [f"  {i}. {'・'.join(r) if r else '（実行中の区切りだけ）'}" for i, r in enumerate(rounds, 1)]
+    return out
+
+
+def cmd_queue_optimize(argv):
+    if len(argv) != 3 or argv[2] not in ("--dry-run", "--apply"):
+        print("使い方：queue-optimize --dry-run|--apply", file=sys.stderr)
+        return 2
+    d, mode = pathlib.Path(argv[0]), argv[2]
+    q_path = d / "queue.md"
+    try:
+        lanes = int(argv[1])
+        if lanes < 1:
+            raise ValueError
+        if q_path.is_symlink():
+            print("queue.md がシンボリックリンクなので変えられない", file=sys.stderr)
+            return 2
+        raw = q_path.read_bytes()
+        q_text = raw.decode("utf-8")
+    except (OSError, UnicodeError, ValueError):
+        print("queue.md かレーン数を読めないので判定できない", file=sys.stderr)
+        return 2
+    start, end, _ = parse_todo_section(q_text)
+    if start is None or "\r" in q_text:
+        print("queue.md に「## 次にやる」がないか、改行が CRLF なので判定できない", file=sys.stderr)
+        return 2
+    section = q_text[start:end]
+    if "```" in section or any("\n- " in c for c in re.findall(r"<!--.*?(?:-->|\Z)", section, re.S)):
+        print("「次にやる」に複数行のコメントかコードの囲みの中の項目があるので判定できない", file=sys.stderr)
+        return 2
+    if mode == "--apply" and (d / "queue.md.edit").exists():
+        print("競合：queue-edit の編集中（queue.md.edit がある）なので変えていない", file=sys.stderr)
+        return 3
+    try:
+        running = active_lanes(d)
+        groups = set(load_exclusive_groups(d))
+        checked = check_queue(q_text, running, groups)
+        if not checked["ok"]:
+            print("queue に異常があるので変えていない（queue-check で直し方を見る）", file=sys.stderr)
+            for i in checked["issues"]:
+                if i["severity"] == "error":
+                    print(f"[異常] {i['cause']}" if i["type"] != "invalid_tag" else
+                          f"[異常] {i['items'][0]} の排他の印が不正", file=sys.stderr)
+            return 1
+        after_text, before, after, trials = plan_optimize(q_text, running, lanes, groups)
+    except Exception as e:  # 中身は出さない
+        print(f"レーンや設定を読めないので判定できない（{type(e).__name__}）", file=sys.stderr)
+        return 2
+    print("仮定：どの区切りも同じ時間で終わり、すべて成功する。項目は増えず、件数・時刻の上限や inbox は考えない（実際の時間の短縮は保証しない）")
+    print("\n".join(_forecast_lines("今の並び", before[0], lanes)))
+    if after_text is None:
+        print(f"段数が減る並べ替えは見つからないので変えない（試した並び {trials}）")
+        return 0
+    print("\n".join(_forecast_lines("並べ替え後", after[0], lanes)))
+    if len(before[1][0]) != len(before[0][0]) or len(after[1][0]) != len(after[0][0]):
+        print(f"保留が片付いた場合の段数：{len(before[1][0])} → {len(after[1][0])}")
+    old = parse_todo_section(q_text)[2]
+    new = parse_todo_section(after_text)[2]
+    lines = [l for _, l in new]
+    moved = [f"{_label(i, n)}（{n + 1}番目→{lines.index(l) + 1}番目）"
+             for n, (i, l) in enumerate(old) if lines[n] != l]
+    print(f"変更後の順：{' → '.join(_label(i, n) for n, (i, _) in enumerate(new))}")
+    print(f"位置が変わる項目：{'、'.join(moved)}")
+    if mode == "--dry-run":
+        print("プレビューのみ。反映するには --apply")
+        return 0
+    # 書く直前に、読んだ状態のままかを確かめる（ロックを取らない直接編集への備え）
+    try:
+        if q_path.read_bytes() != raw or active_lanes(d) != running or (d / "queue.md.edit").exists():
+            print("競合：計算の間に queue やレーンが変わったので変えていない", file=sys.stderr)
+            return 3
+        atomic_write(q_path, after_text)
+    except OSError as e:
+        print(f"書けなかったので変えていない（{type(e).__name__}）", file=sys.stderr)
+        return 2
+    print("queue.md を並べ替えた")
+    return 0
+
+
 def next_q_number(text):
     m = re.search(r"^次の番号：Q(\d+)[ \t]*$", text, re.M)
     if m:
@@ -2056,6 +2369,7 @@ def main(argv):
         "select-item": cmd_select_item,
         "queue-check": cmd_queue_check,
         "queue-diagnose": cmd_queue_diagnose,
+        "queue-optimize": cmd_queue_optimize,
         "allocate-nums": cmd_allocate_nums,
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
