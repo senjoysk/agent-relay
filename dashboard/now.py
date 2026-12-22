@@ -18,6 +18,7 @@ import sys
 import time
 
 import loop_usage
+import queue_diagnosis
 import queue_view
 import verify_activity
 
@@ -716,6 +717,7 @@ def snapshot(relay_dir, now=None):
         'next_recovery_at': next_recovery_at,
         'backoff_min': bo_min,
         'barrier_notice': barrier_notice_of(relay_dir, lanes),
+        'queue_diagnosis': queue_diagnosis.lines_of(relay_dir),
         'lanes': lanes,
         'next': nxt,
         'done': done_recent,

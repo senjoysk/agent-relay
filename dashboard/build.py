@@ -308,6 +308,7 @@ function renderNow(){{
   if(d.inbox_desc) meta.push('受信箱：'+d.inbox_desc);
   if(meta.length) h+='<p><small>'+meta.map(esc).join(' ／ ')+'</small></p>';
   if(d.state&&d.state[0]&&d.state[0]!=='RUNNING'&&st!=='DONE') h+='<p><small>state：'+esc(d.state[0])+'</small></p>';
+  if(d.queue_diagnosis&&d.queue_diagnosis.length) h+='<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>'+d.queue_diagnosis.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></div>';
   if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
   for(const l of d.lanes){{
     const itemLabel=l.item?(l.full?'<a href="#" class="qid" data-full="'+esc(l.full)+'">'+esc(l.item)+'</a>':esc(l.item)):'空き';

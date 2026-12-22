@@ -125,6 +125,7 @@ def render_index_html(home_dir):
             + f"</td>"
             f'<td><span class="t {cls}">{e(st)}（{e(st_label)}）</span>{stop_badge}'
             + (f'<div class="sub">{e(reason)}</div>' if reason else "")
+            + "".join(f'<div class="sub">⛔ {e(x)}</div>' for x in s.get("queue_diagnosis") or [])
             + f"</td>"
             f"<td>{e(lanes_text)}</td>"
             f"<td>{e(cond)}</td>"
@@ -177,6 +178,8 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
         f"<li>{e(it.get('id') or '')} {e(it.get('body') or '')}</li>"
         for it in (snap.get("queue_stopped") or [])
     ) or "<li>なし</li>"
+    diag = "".join(f"<li>{e(x)}</li>" for x in snap.get("queue_diagnosis") or [])
+    diag_html = f'<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>{diag}</ul></div>' if diag else ""
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
 <title>{e(name)} — Agent Relay</title>
@@ -193,7 +196,7 @@ small{{color:#59636e}} a{{color:#0969da}}
 <p>状態：<span class="t {cls}">{e(st)}（{e(st_label)}）</span>
 {(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}</p>
 <p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
-<h2>レーン</h2>{lanes_html}
+{diag_html}<h2>レーン</h2>{lanes_html}
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
 </body></html>"""

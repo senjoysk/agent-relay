@@ -1582,6 +1582,7 @@ def cmd_status(args):
         return 1
 
     rep = compute_status_report(norm_home, args.project)
+    rep["queue_diagnosis"] = _dashboard_module("queue_diagnosis").lines_of(proj_dir)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0
@@ -1628,6 +1629,8 @@ def cmd_status(args):
         print(f"停止理由：{rep['stop_reason']}{extra}")
 
     print(f"state：{rep['state']}")
+    for line in rep["queue_diagnosis"]:
+        print(f"⛔ queue の整合性の異常：{line}")
 
     va = _verify_activity()
     for l in rep["lanes"]:
@@ -1706,9 +1709,14 @@ def cmd_status(args):
 
 
 def _verify_activity():
-    """dashboard/verify_activity.py（now.py と共通の検証最終出力判定）を読み込む（pyc は書かない）。"""
+    """dashboard/verify_activity.py（now.py と共通の検証最終出力判定）。"""
+    return _dashboard_module("verify_activity")
+
+
+def _dashboard_module(name):
+    """dashboard/<name>.py を読み込む（pyc は書かない）。"""
     import importlib.util
-    spec = importlib.util.spec_from_file_location("verify_activity", SCRIPT_DIR.parent / "dashboard" / "verify_activity.py")
+    spec = importlib.util.spec_from_file_location(name, SCRIPT_DIR.parent / "dashboard" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
     try:

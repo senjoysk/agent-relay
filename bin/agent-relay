@@ -594,6 +594,7 @@ UNTIL_HIT_TS=""
 UNTIL_HIT_MSG=""
 LAST_BARRIER_KEY=""
 LAST_INVALID_EXCL_KEY=""
+LAST_DIAG_KEY=""
 
 # 窓口（desk）が書く until（HH:MM）：書いた時刻のあとで最初に来るその時刻を締めにする（毎回計算し直しても翌日にずれない）
 until_from_file() {
@@ -2670,6 +2671,15 @@ while true; do
         LAST_INVALID_EXCL_KEY=""
       fi
 
+      # queue の整合性の異常（空きレーンの注意とは別。同じ内容は1回だけ。実行中の区切りは止めない）
+      if print -r -- "$sel_json" | jq -e 'has("diagnosis")' >/dev/null 2>&1; then
+        diag=$(print -r -- "$sel_json" | jq -r '.diagnosis' 2>/dev/null)
+        if [ -n "$diag" ] && [ "$diag" != "$LAST_DIAG_KEY" ] && [ "$sel_st" != "blocked" ]; then
+          notify "$NAME" "⛔ queue の整合性の異常（該当の項目は配れない）：$diag"
+        fi
+        LAST_DIAG_KEY="$diag"
+      fi
+
       case "$sel_st" in
         stopped)
           COND_MANUAL=1
@@ -2708,9 +2718,11 @@ while true; do
         blocked)
           LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
-            run_meta_finalize "blocked" "配れる項目がない（依存の輪・書き誤り）"
-            update_summary_state "STOP: 配れる項目がない（依存の輪・書き誤り）"
-            notify "$NAME" "止まった：配れる項目がない（依存の輪・書き誤り）"
+            blocked_why=$(print -r -- "$sel_json" | jq -r '.stop_reason // empty' 2>/dev/null)
+            blocked_msg="配れる項目がない（${blocked_why:-依存の輪・書き誤り}）"
+            run_meta_finalize "blocked" "$blocked_msg"
+            update_summary_state "STOP: $blocked_msg"
+            notify "$NAME" "止まった：$blocked_msg"
             exit 2
           fi
           break ;;
