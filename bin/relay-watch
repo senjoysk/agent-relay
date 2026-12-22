@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""区切りの会話（claude -p）1つを見張り、裏の作業が動いていないのに抜けないものを止める（agent-relay が起こす。macOS）。
+
+  relay-watch --pid PID --log 会話のログ --mark 印のファイル --token 印の文字 [--idle 秒] [--max 秒] [--grace 秒]
+
+最後の result のあと、
+- ログも裏の作業も --idle 秒動かなければ止める（sleep・until のループだけが残った会話）。
+- 裏の作業が動いていても、ログが --max 秒動かなければ止める（--idle より短い値は --idle に上げる）。
+止めるときは、先に印のファイルへ「idle 秒」か「max 秒」と書く（agent-relay が使用量の上限などと区別する）。
+SIGTERM・SIGINT：印を書かずに全部止めて終わる（人が agent-relay を止めたとき）。SIGUSR1：何も止めずに終わる（会話が自分で終わったとき）。
+
+作りの決まり：
+- 「動いている」は、裏の作業のまとまりごとの CPU 時間（終わった子の分も含む）が1コアの BUSY_RATE 以上か、
+  shell・sleep など以外のプロセスの標準出力・標準エラーのファイルが伸びたこと（その子孫の shell も書けるファイルは除く）。
+  実測（10秒ごと）：until＋sleep 1〜5 のループは 1% 前後まで、テストは 8〜60%。ループが複数残っても足さないよう、まとまりごとに見る。
+- 会話の子孫は、親子・（会話の子孫が作った）プロセスグループ・起動時の環境変数 RELAY_WATCH_ID で見分ける。
+  /bin・/usr/bin の実行ファイルは環境変数が見えないので、会話が子を起こすたびに（kqueue の fork の通知）表を読んで先に覚える。
+- プロセスは（番号, 開始時刻）で覚え、止める直前に読んだ表と照らす（番号の使い回しで無関係のものを止めない）。
+- 時間は monotonic で測る（Mac が眠っていた間は数えない）。
+"""
+import argparse, collections, ctypes, os, select, signal, subprocess, sys, time
+
+BUSY_RATE = 0.03
+PASSIVE = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'sleep', 'tail', 'tee', 'cat', 'grep', 'date', 'caffeinate'}
+
+Proc = collections.namedtuple('Proc', 'ppid pgid start comm')   # start は開始時刻（マイクロ秒）
+
+
+class BsdInfo(ctypes.Structure):   # <sys/proc_info.h> の proc_bsdinfo
+    _fields_ = [('head', ctypes.c_uint32 * 3), ('pid', ctypes.c_uint32), ('ppid', ctypes.c_uint32), ('ids', ctypes.c_uint32 * 7),
+                ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32), ('nfiles', ctypes.c_uint32), ('pgid', ctypes.c_uint32),
+                ('rest', ctypes.c_uint32 * 4), ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
+
+
+class FdInfo(ctypes.Structure):   # vnode_fdinfo（proc_fileinfo 24バイト＋vinfo_stat＋…）
+    _fields_ = [('file', ctypes.c_char * 24), ('dev', ctypes.c_uint32), ('mode', ctypes.c_uint16), ('nlink', ctypes.c_uint16),
+                ('ino', ctypes.c_uint64), ('ids', ctypes.c_uint32 * 2), ('times', ctypes.c_int64 * 8), ('size', ctypes.c_int64),
+                ('rest', ctypes.c_char * 256)]
+
+
+class Timebase(ctypes.Structure):
+    _fields_ = [('numer', ctypes.c_uint32), ('denom', ctypes.c_uint32)]
+
+
+LIB = ctypes.CDLL('/usr/lib/libproc.dylib')
+LIB.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+_tb = Timebase()
+ctypes.CDLL(None).mach_timebase_info(ctypes.byref(_tb))
+TICK = _tb.numer / _tb.denom / 1e9
+
+
+def processes():
+    """自分のユーザーのプロセスの表 {pid: Proc}（ゾンビは除く）。"""
+    pids = (ctypes.c_int * (LIB.proc_listallpids(None, 0) + 256))()
+    n = LIB.proc_listallpids(pids, ctypes.sizeof(pids))
+    table, b = {}, BsdInfo()
+    for pid in pids[:max(n, 0)]:
+        if pid > 0 and LIB.proc_pidinfo(pid, 3, 0, ctypes.byref(b), ctypes.sizeof(b)) == ctypes.sizeof(b) and b.head[1] != 5:
+            table[pid] = Proc(b.ppid, b.pgid, b.sec * 1000000 + b.usec, b.comm.decode(errors='replace').lstrip('-'))
+    return table
+
+
+def cpu_seconds(pid):
+    """自分と、終わって回収した子の CPU 時間（秒）。読めなければ None。"""
+    b = (ctypes.c_uint64 * 64)()
+    if LIB.proc_pid_rusage(pid, 4, ctypes.byref(b)) != 0:
+        return None
+    return (b[2] + b[3] + b[12] + b[13]) * TICK
+
+
+def output_files(pid):
+    """標準出力・標準エラーが普通のファイルなら {(dev, ino): 大きさ}。"""
+    found = {}
+    for fd in (1, 2):
+        b = FdInfo()
+        if LIB.proc_pidfdinfo(pid, fd, 1, ctypes.byref(b), ctypes.sizeof(b)) > 0 and b.mode & 0o170000 == 0o100000:
+            found[(b.dev, b.ino)] = b.size
+    return found
+
+
+def pids_with_token(token):
+    """環境変数に印を持つプロセスの番号。"""
+    try:
+        out = subprocess.run(['/bin/ps', '-A', '-ww', '-E', '-o', 'pid=,command='], stdin=subprocess.DEVNULL, capture_output=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    mark = token.encode()
+    heads = [line.split(None, 1)[0] for line in out.splitlines() if mark in line and b'RELAY_WATCH_ID=' in line]
+    return [int(h) for h in heads if h.isdigit()]
+
+
+class Tracker:
+    """会話（root）の子孫を覚える。ours は、いま生きている子孫の {pid: 開始時刻}（会話そのものは入れない）。"""
+
+    def __init__(self, root, root_start, never=()):
+        self.root, self.root_start, self.never = root, root_start, set(never) | {root}
+        self.ours, self.groups, self.table = {}, {}, {}   # groups：子孫が先頭になりうるグループ {pgid: 先頭の開始時刻}
+
+    def root_alive(self):
+        p = self.table.get(self.root)
+        return p is not None and p.start == self.root_start
+
+    def update(self, table, extra=()):
+        self.table = table
+        ours = {p for p, s in self.ours.items() if p in table and table[p].start == s}
+        ours |= {p for p in extra if p in table and p not in self.never and table[p].start >= self.root_start}
+        used = {t.pgid for t in table.values()}
+        # 先頭が別のプロセスに変わった・空になったグループは忘れる（番号が使い回される）
+        self.groups = {g: s for g, s in self.groups.items() if (table[g].start == s if g in table else g in used)}
+        while True:
+            for p in ours:
+                self.groups.setdefault(p, table[p].start)
+            parents = ours | ({self.root} if self.root_alive() else set())
+            more = {p for p, t in table.items() if p not in ours and p not in self.never
+                    and (t.ppid in parents or t.pgid in self.groups)}
+            if not more:
+                break
+            ours |= more
+        self.ours = {p: table[p].start for p in ours}
+
+
+class Activity:
+    """前に見たときから、裏の作業が動いたか。"""
+
+    def __init__(self):
+        self.cpu, self.parent, self.files, self.at = {}, {}, {}, None
+
+    def moved(self, tr):
+        now = time.monotonic()
+        cpu = {}
+        for p in tr.ours:
+            v = cpu_seconds(p)
+            if v is not None:
+                cpu[(p, tr.ours[p])] = v
+        parent = {k: (tr.table[k[0]].ppid, tr.ours.get(tr.table[k[0]].ppid)) for k in cpu}
+        # 終わった子の CPU 時間は親に移る。前の値も親に移して、二重に数えない
+        base = collections.Counter()
+        for k, v in self.cpu.items():
+            for _ in range(len(self.parent) + 1):
+                if k in cpu or k not in self.parent:
+                    break
+                k = self.parent[k]
+            base[k] += v
+        used = collections.Counter()
+        for k, v in cpu.items():
+            top = k
+            for _ in range(len(cpu)):
+                if parent[top] not in cpu:
+                    break
+                top = parent[top]
+            used[top] += v - base[k]
+        # 待つだけの shell が書いた分は数えない。親（python など）も同じファイルを開いているので、その shell の先祖の分も除く
+        opened = {p: output_files(p) for p in tr.ours}
+        waited = {p: set(opened[p]) if tr.table[p].comm in PASSIVE else set() for p in tr.ours}
+        for p in tr.ours:
+            up = tr.table[p].ppid
+            for _ in range(len(tr.ours)):
+                if tr.table[p].comm not in PASSIVE or up not in tr.ours:
+                    break
+                waited[up] |= opened[p].keys()
+                up = tr.table[up].ppid
+        files = {f: size for p in tr.ours for f, size in opened[p].items() if f not in waited[p]}
+        first = self.at is None
+        span = now - (now if first else self.at)
+        grown = any(f in self.files and size > self.files[f] for f, size in files.items())
+        self.cpu, self.parent, self.files, self.at = cpu, parent, files, now
+        return not first and (grown or any(v >= BUSY_RATE * span for v in used.values()))
+
+
+class Log:
+    """会話のログ。最後に動いた時刻と、result が出たか。"""
+
+    def __init__(self, path):
+        self.path, self.key, self.moved_at, self.pos, self.tail, self.result = path, None, time.monotonic(), 0, b'', False
+
+    def look(self):
+        try:
+            st = os.stat(self.path)
+            if (st.st_size, st.st_mtime_ns) != self.key:
+                self.key, self.moved_at = (st.st_size, st.st_mtime_ns), time.monotonic()
+            if not self.result and st.st_size > self.pos:
+                with open(self.path, 'rb') as f:
+                    f.seek(self.pos)
+                    while not self.result:
+                        chunk = f.read(1 << 20)
+                        if not chunk: break
+                        self.result = b'"type":"result"' in (self.tail + chunk).replace(b'": "', b'":"')
+                        self.tail = (self.tail + chunk)[-32:]
+                        self.pos = f.tell()
+        except OSError:
+            pass
+
+
+def send(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_all(tr, token, grace):
+    """会話と子孫を、新しく増えたものも含めて残らず止める。grace 秒で終わらなければ SIGKILL、さらに5秒で諦める。"""
+    force_at = time.monotonic() + grace
+    told, extra = set(), pids_with_token(token)
+    while True:
+        tr.update(processes(), extra)
+        extra = ()
+        alive = dict(tr.ours)
+        if tr.root_alive():
+            alive[tr.root] = tr.root_start
+        if not alive:
+            extra = pids_with_token(token)   # 数えている間に親から離れたもの
+            tr.update(processes(), extra)
+            if not tr.ours:
+                return
+            continue
+        now = time.monotonic()
+        if now >= force_at + 5:
+            print(f'止められないプロセスが残った：{" ".join(map(str, sorted(alive)))}', file=sys.stderr, flush=True)
+            return
+        for item in alive.items():
+            if now >= force_at: send(item[0], signal.SIGKILL)
+            elif item not in told: send(item[0], signal.SIGTERM)
+            told.add(item)
+        time.sleep(0.1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--pid', type=int, required=True)
+    for name in ('--log', '--mark', '--token'):
+        ap.add_argument(name, required=True)
+    ap.add_argument('--idle', type=float, default=600)
+    ap.add_argument('--max', type=float, default=3600)
+    ap.add_argument('--grace', type=float, default=10)
+    a = ap.parse_args()
+    cap = max(a.idle, a.max)
+
+    got = []
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+        signal.signal(s, lambda n, _: got.append(n))
+
+    table = processes()
+    if a.pid not in table:
+        return 0
+    never, p = {os.getpid()}, a.pid   # 自分と、会話の先祖（agent-relay）は止めない
+    while p in table and table[p].ppid not in never:
+        p = table[p].ppid
+        never.add(p)
+    tr = Tracker(a.pid, table[a.pid].start, never)
+
+    kq = select.kqueue()
+    kq.control([select.kevent(wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
+    try:
+        kq.control([select.kevent(a.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                  select.KQ_NOTE_FORK | select.KQ_NOTE_EXIT)], 0)
+    except OSError:   # 見る前に終わった
+        return 0
+
+    log, activity = Log(a.log), Activity()
+    worked_at = time.monotonic()
+    tick = max(0.2, min(20, a.idle / 4))
+    next_look = 0
+    while True:
+        tr.update(processes())
+        if got:
+            if got[0] == signal.SIGUSR1:
+                return 0
+            stop_all(tr, a.token, min(a.grace, 3))   # 取りまとめを起こした側は5秒しか待たない
+            return 0
+        if not tr.root_alive():
+            # 人が止めたときは、会話が先に消えてから合図が届くことがある。agent-relay はどちらの場合も合図を送る
+            select.select([wake_r], [], [], 3)
+            if not got or got[0] == signal.SIGUSR1:
+                return 0
+            continue
+        now = time.monotonic()
+        if now >= next_look:
+            next_look = now + tick
+            log.look()
+            if activity.moved(tr):
+                worked_at = now
+            quiet = now - log.moved_at
+            still = now - max(log.moved_at, worked_at)
+            if log.result and (still >= a.idle or quiet >= cap):
+                kind, sec = ('idle', still) if still >= a.idle else ('max', quiet)
+                try:
+                    with open(a.mark, 'w') as f:
+                        f.write(f'{kind} {int(sec)}\n')
+                except OSError as e:   # 印を残せなくても止める
+                    print(f'見張りの印を書けない：{e.strerror}', file=sys.stderr, flush=True)
+                why = '裏の作業に動きがない' if kind == 'idle' else f'裏の作業が上限（{int(cap)}秒）を超えた'
+                print(f'最後の結果のあと {int(quiet)} 秒会話が進まず、{why}ので、残ったプロセスを止める', file=sys.stderr, flush=True)
+                stop_all(tr, a.token, a.grace)
+                return 0
+        time.sleep(0.05)   # 続けて起きた fork をまとめる
+        kq.control(None, 8, max(0, next_look - time.monotonic()))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

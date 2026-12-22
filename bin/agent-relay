@@ -52,7 +52,9 @@
 #   <案件>/prompt.md      … 案件の指示（共通の指示の「この案件の約束」に続ける）
 #   <案件>/queue.md       … 順番。<案件>/state … 状態の要約。<案件>/handover … 申し送り。<案件>/log/ … stream-json。<案件>/usage.tsv
 # 試すときは AGENT_RELAY_HOME=別のフォルダ で全部を分ける。
-# 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、IDLE_KILL=秒、
+# 環境変数：UNTIL=HH:MM（この時刻を過ぎたら新しい区切りを始めない）、SKIP_ON_STOP=1（STOP した項目を飛ばして次へ）、
+#           IDLE_KILL=秒（最後の結果のあと、会話も裏の作業も動かないときに止めるまで。既定600）、
+#           IDLE_KILL_MAX=秒（裏の作業が動いていても止めるまで。既定3600。IDLE_KILL より短ければ IDLE_KILL に上げる）、
 #           MAX_FAILS=回（区切りを終えられないのが何回続いたら止めるか。既定2。使用量の上限を待って続けるなら大きく。30分ごとにやり直す）
 set -u
 zmodload zsh/system || { echo "zsh/system が使えない" >&2; exit 1; }
@@ -184,22 +186,49 @@ usage_of() {
   printf "%s\t%s\n" "$base" "$uread"
 }
 
-# 最後の result のあと、ログが IDLE_KILL 秒動かないのにプロセスが残っていたら止める
-# （裏で動かしたコマンドが残ると claude -p は抜けない。12/8 Q17 で until/sleep のループが残った）
+# 会話（claude -p）の見張り。最後の result のあと、会話も裏の作業も IDLE_KILL 秒動かなければ止める。裏の作業が動いていれば
+# IDLE_KILL_MAX 秒まで待つ（裏で動かしたコマンドが残ると claude -p は抜けない。12/8 Q17 で until/sleep のループが残った）。
+# 判定と止め方は relay-watch。見張りが止めたときは、レーンの idle_kill に「idle 秒」か「max 秒」が残る
 IDLE_KILL=${IDLE_KILL:-600}
-watchdog() {
-  local cpid=$1 log=$2
-  while kill -0 "$cpid" 2>/dev/null; do
-    sleep 20
-    grep -q '"type":"result"' "$log" 2>/dev/null || continue
-    local age=$(( $(date +%s) - $(stat -f %m "$log") ))
-    if [ "$age" -ge "$IDLE_KILL" ]; then
-      echo "最後の結果のあと ${age} 秒動きがないので、残ったプロセスを止める" >&2
-      pkill -TERM -P "$cpid" 2>/dev/null; sleep 10
-      kill -0 "$cpid" 2>/dev/null && kill -TERM "$cpid" 2>/dev/null
-      return
-    fi
-  done
+IDLE_KILL_MAX=${IDLE_KILL_MAX:-3600}
+WATCH="$SCRIPT_DIR/relay-watch"
+WATCH_ID=""
+
+# 会話を起こす前に呼ぶ。WATCH_ID は会話の子孫を見分ける印（環境変数 RELAY_WATCH_ID で渡す。入れ子なら外側の印も残す）
+# レーンごとに違うよう、サブシェル自身の PID を入れる（$$ と RANDOM はレーンどうしで同じになりうる）。末尾の . は番号の前方一致よけ
+watch_prepare() {
+  : > "$1/idle_kill"
+  WATCH_ID="${RELAY_WATCH_ID:+$RELAY_WATCH_ID:}relay-${sysparams[pid]}-$(date +%s)-${RANDOM}."
+}
+# 使い方：watch_start 会話のPID ログ レーンのフォルダ（WPID に見張りの PID を入れる）
+watch_start() {
+  "$WATCH" --pid "$1" --log "$2" --mark "$3/idle_kill" --token "$WATCH_ID" --idle "$IDLE_KILL" --max "$IDLE_KILL_MAX" </dev/null &
+  WPID=$!
+}
+# 会話が終わったら呼ぶ。見張りが止めている途中なら、残りを止め終わるまで待つ
+watch_end() {
+  local wrc
+  kill -USR1 "$WPID" 2>/dev/null
+  wait "$WPID" 2>/dev/null; wrc=$?
+  # 起動直後に USR1 が届くと、その信号で終わる（128+30）
+  [ "$wrc" -eq 0 ] || [ "$wrc" -eq 158 ] || echo "⚠ 会話の見張り（relay-watch）が途中で落ちていた（終了コード ${wrc}）。裏に残ったものがあるかもしれない" >&2
+}
+# 会話が state を書き終えていたら呼ぶ。見張りが止めていても終わった区切りなので、印・回数・終了コードを残さない
+# （残すと、あとのレビューや取り込みの失敗を、見張りや外からの停止のせいと取り違える）
+watch_forget() {
+  : > "$1/idle_kill"
+  : > "$1/idle_kills"
+  echo 0 > "$1/rc"
+}
+# 見張りが止めた理由の文（止めていなければ空）
+idle_kill_text() {
+  local kind sec
+  [ -s "$1/idle_kill" ] || return 0
+  read -r kind sec < "$1/idle_kill"
+  case "$kind" in
+    idle) echo "裏の処理を待ったまま${sec}秒動きがなく、見張りが止めた" ;;
+    max) echo "裏の処理が続いたまま会話が${sec}秒進まず、上限（IDLE_KILL_MAX）で見張りが止めた" ;;
+  esac
 }
 human() { awk -v n="$1" 'BEGIN{ if (n>=1e6) printf "%.1fM", n/1e6; else if (n>=1e3) printf "%.0fk", n/1e3; else printf "%d", n }'; }
 
@@ -252,6 +281,8 @@ QUEUE_ADVICE=0; QUEUE_ADVICE_IDLE_MIN=10; QUEUE_ADVICE_ADD_COUNT=5; QUEUE_ADVICE
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
 if [ -n "$RELAY_CHECK_LINT_REUSE" ]; then export RELAY_CHECK_LINT_REUSE; fi
+[[ "$IDLE_KILL" == <-> ]] || { echo "⚠ IDLE_KILL が整数でないので 600 にする：$IDLE_KILL" >&2; IDLE_KILL=600; }
+[[ "$IDLE_KILL_MAX" == <-> ]] || { echo "⚠ IDLE_KILL_MAX が整数でないので 3600 にする：$IDLE_KILL_MAX" >&2; IDLE_KILL_MAX=3600; }
 case "$VERIFY_RETRY" in
   legacy|transient) ;;
   *) echo "VERIFY_RETRY は legacy か transient を指定して" >&2; exit 2 ;;
@@ -659,7 +690,7 @@ lane_wait_finish() {
       if [ "$2" = inbox ]; then r=inbox; elif [ -s "$DIR/lanes/$1/done.md" ]; then r=ok; else r=kept; fi ;;
     "STOP: 要承認"*|"STOP:要承認"*) r=approve ;;
     STOP*) r=stop ;;
-    *) [ -e "$STOPFLAG" ] && [ "${4:-}" = 143 ] && r=manual ;;
+    *) [ -e "$STOPFLAG" ] && [ "${4:-}" = 143 ] && [ ! -s "$DIR/lanes/$1/idle_kill" ] && r=manual ;;
   esac
   lane_wait_put "\"ev\":\"finish\",\"lane\":$1,\"item\":\"$(lane_wait_name "$2")\",\"result\":\"$r\""
   return 0
@@ -1018,7 +1049,7 @@ clear_lane_files() {
            review_backend review_rounds review_fix_cycles review_passed_head \
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
-           dispatched_run_id log logs start model rc commits; do
+           dispatched_run_id log logs start model rc commits idle_kill idle_kills; do
     rm -f "$lane_dir/$f"
   done
 }
@@ -1347,13 +1378,13 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
         local fix_ext_rev=0
         [ "$rb_fix" = "codex" ] && fix_ext_rev=1
         relay_check_prepare "$work_tmp"
-        ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
+        watch_prepare "$lane_dir"
+        ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
-        watchdog "$CPID" "$fix_log" &
-        WPID=$!
+        watch_start "$CPID" "$fix_log" "$lane_dir"
         wait "$CPID"; fix_rc=$?
-        kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+        watch_end
         CPID=""; WPID=""
         echo "$fix_rc" > "$lane_dir/rc"
         echo "$fix_log" >> "$lane_dir/logs"
@@ -1362,6 +1393,7 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
 
         fix_st=$(head -1 "$lane_dir/state" 2>/dev/null)
         if [ -n "$fix_st" ]; then
+          watch_forget "$lane_dir"
           save_state_meta "$lane_dir"
           restore_saved_pub "$lane_dir"
         fi
@@ -1700,13 +1732,13 @@ review_gate_lane() {
     local fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix-rev${total_rounds_persisted}.jsonl"
     echo "[レーン$n] $item Codex 指摘修正（${next_cycle}/${max_cycles}回目・$fix_model・--resume $sid）→ $fix_log"
     relay_check_prepare "$work_tmp"
-    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
+    watch_prepare "$lane_dir"
+    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
         --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
     CPID=$!
-    watchdog "$CPID" "$fix_log" &
-    WPID=$!
+    watch_start "$CPID" "$fix_log" "$lane_dir"
     wait "$CPID"; local fix_rc=$?
-    kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+    watch_end
     CPID=""; WPID=""
     echo "$fix_rc" > "$lane_dir/rc"
     echo "$fix_log" >> "$lane_dir/logs"
@@ -1715,6 +1747,7 @@ review_gate_lane() {
 
     local fix_st=$(head -1 "$lane_dir/state" 2>/dev/null)
     if [ -n "$fix_st" ]; then
+      watch_forget "$lane_dir"
       save_state_meta "$lane_dir"
       restore_saved_pub "$lane_dir"
     fi
@@ -1861,11 +1894,13 @@ run_lane_worker() {
   local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n" work_tmp="$DIR/lanes/$n/work"
   local CPID="" WPID="" TEMP_STASH=""
   trap - EXIT
-  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; echo 143 > "$lane_dir/rc"; exit 143' INT TERM
+  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; [ -n "$WPID" ] && wait "$WPID" 2>/dev/null; echo 143 > "$lane_dir/rc"; exit 143' INT TERM
 
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   local line=$(cat "$lane_dir/line" 2>/dev/null)
   local newnums=$(cat "$lane_dir/newnums" 2>/dev/null)
+  local cut_why=$(idle_kill_text "$lane_dir")
+  : > "$lane_dir/idle_kill"
 
   if [ "$mode" = "merge_only" ]; then
     mkdir -p "$work_tmp"
@@ -1942,6 +1977,8 @@ run_lane_worker() {
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
+    [ -n "$cut_why" ] && PROMPT="$PROMPT
+- 切れた理由：${cut_why}。終わらない待ち（until・sleep のループなど）を裏に残さず、長いテストは分けて流す。"
     if [ -s "$lane_dir/temp_stash" ]; then
       PROMPT="$PROMPT
 - コミットしなかった変更は agent-relay が退避していて、作業ツリーには出ていない（取り込みのあとで relay/leftover の枝に残す）。作り直さない。"
@@ -1952,13 +1989,13 @@ run_lane_worker() {
   [ "$RB" = "codex" ] && EXT_REV=1
   echo "[レーン$n] $item（$M・review:$RB）開始 $START → $LOG（途中は agent-relay $NAME watch）"
   relay_check_prepare "$work_tmp"
-  ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" "${RC_HOOK_ARGS[@]}" \
+  watch_prepare "$lane_dir"
+  ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" "${RC_HOOK_ARGS[@]}" \
       --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
-  watchdog "$CPID" "$LOG" &
-  WPID=$!
+  watch_start "$CPID" "$LOG" "$lane_dir"
   wait "$CPID"; local RC=$?
-  kill_tree "$WPID"; wait "$WPID" 2>/dev/null
+  watch_end
   CPID=""; WPID=""
   echo "$RC" > "$lane_dir/rc"
 
@@ -1971,6 +2008,7 @@ run_lane_worker() {
 
   local ST=$(head -1 "$lane_dir/state" 2>/dev/null)
   if [ -n "$ST" ]; then
+    watch_forget "$lane_dir"
     save_state_meta "$lane_dir"
     restore_saved_pub "$lane_dir"
     case "$ST" in
@@ -2280,29 +2318,52 @@ reap_lane() {
         clear_lane "$n"
       fi ;;
     *)
-      if [ -e "$STOPFLAG" ] && [ "${rc:-}" = "143" ]; then
-        [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
-        rm -f "$lane_dir/dispatched_run_id"
-        with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "STOP(TERM)" "$lane_dir"
-        rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
-        echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
-      else
-        FAILS=$((FAILS + 1))
-        [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
-        rm -f "$lane_dir/dispatched_run_id"
-        with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "${st:-FAIL}" "$lane_dir"
-        rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
-        if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
-          STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）"
+      local cut_why=$(idle_kill_text "$lane_dir") rc_why="終了コード ${rc:-?}"
+      [ "${rc:-}" = "143" ] && rc_why="終了コード 143＝外から止められた"
+      local by_stop=0 ures="${st:-FAIL}"
+      if [ -e "$STOPFLAG" ] && { [ "${rc:-}" = "143" ] || [ -n "$cut_why" ]; }; then
+        by_stop=1; ures="STOP(TERM)"
+      fi
+      [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+      rm -f "$lane_dir/dispatched_run_id"
+      with_lock "$DIR/lock" append_usage_locked "$n" "$start" "$item" "$model" "$log" "$ures" "$lane_dir"
+      rm -f "$lane_dir/pid" "$lane_dir/fix_priority"
+      if [ "$by_stop" -eq 1 ]; then
+        if [ -n "$cut_why" ]; then
+          echo "[レーン$n] $item：${cut_why}。止めの印があるので起こし直さない"
+        else
+          echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
+        fi
+      elif [ -n "$cut_why" ]; then
+        # 見張りが止めた：使用量の上限ではないので待たない。ほかのレーンの完了で消える FAILS ではなく、項目ごとに数える
+        local cuts=$(cat "$lane_dir/idle_kills" 2>/dev/null)
+        cuts=$(( ${cuts:-0} + 1 ))
+        echo "$cuts" > "$lane_dir/idle_kills"
+        if [ "$cuts" -ge "${MAX_FAILS:-2}" ]; then
+          : > "$lane_dir/idle_kills"   # 人が見たあとの起動では数え直す
+          STOP_REASON="STOP: $item で${cuts}回続けて、${cut_why}"
           COND_SAFETY="$STOP_REASON"
           COND_SAFETY_CODE="max_fails"
           STOP_EXIT=3
           DRAINING=1
-          notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（終了コード ${rc:-?}）。ログを見て"
+          notify "$NAME" "[レーン$n] $item で${cuts}回続けて、${cut_why}。ログを見て"
+        else
+          notify "$NAME" "[レーン$n] $item：${cut_why}。待たずに続きから起こし直す（${cuts}回目）"
+        fi
+      else
+        FAILS=$((FAILS + 1))
+        if [ "$FAILS" -ge "${MAX_FAILS:-2}" ]; then
+          STOP_REASON="STOP: ${MAX_FAILS:-2}回続けて区切りを終えられなかった（${rc_why}）"
+          COND_SAFETY="$STOP_REASON"
+          COND_SAFETY_CODE="max_fails"
+          STOP_EXIT=3
+          DRAINING=1
+          notify "$NAME" "[レーン$n] ${MAX_FAILS:-2}回続けて区切りを終えられなかった（${rc_why}）。ログを見て"
         else
           local bo_until=$(( $(now_epoch) + BACKOFF_SEC ))
           echo "$bo_until" > "$DIR/backoff"
-          echo "[レーン$n] 区切りを終えられなかった（終了コード ${rc:-?}。使用量の上限かもしれない）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+          [ "${rc:-}" = "143" ] || rc_why="${rc_why}。使用量の上限かもしれない"
+          echo "[レーン$n] 区切りを終えられなかった（${rc_why}）。$(( BACKOFF_SEC / 60 ))分待ってやり直す"
         fi
       fi ;;
   esac
@@ -2467,14 +2528,24 @@ lane_wait_start
 typeset -A LANE_PID
 
 cleanup_all() {
-  local n p
+  local n p i
+  local -a watchers
   [ -n "$ADVICE_PID" ] && kill -TERM "$ADVICE_PID" 2>/dev/null   # 合図だけ先に送り、待つのはレーンを止めたあと
   for n in $(seq 1 "$LANES"); do
     p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
     if [ -n "$p" ] && is_relay_pid "$p" "$NAME"; then
+      # 見張りに先に伝える（会話が消えたあとも、覚えておいた子孫・孤児を止める）
+      watchers+=( $(pgrep -P "$p" -f relay-watch 2>/dev/null) )
+      (( $#watchers )) && kill -TERM "${watchers[@]}" 2>/dev/null
       kill_tree "$p"
     fi
     rm -f "$DIR/lanes/$n/pid"
+  done
+  for i in {1..90}; do   # 見張りは長くても約8秒で諦める
+    for p in "${watchers[@]}"; do
+      kill -0 "$p" 2>/dev/null && { sleep 0.1; continue 2; }
+    done
+    break
   done
   advice_stop
   if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then

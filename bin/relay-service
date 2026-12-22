@@ -60,6 +60,7 @@ ALLOWED_PASSTHROUGH_ENV = (
     "MERGE_RETRY_SEC",
     "MAX_FAILS",
     "IDLE_KILL",
+    "IDLE_KILL_MAX",
     "REVIEW_BACKEND",
     "CODEX_MODEL",
     "CODEX_EFFORT",
@@ -958,6 +959,7 @@ def active_lane_summary(proj_dir, cfg_lanes):
             "waiting_merge": (ld / "waiting_merge").exists(),
             "model": read_text(ld / "model").strip(),
             "start": read_text(ld / "start").strip(),
+            "idle_kills": read_text(ld / "idle_kills").strip(),
         })
     return lanes
 
@@ -1683,6 +1685,8 @@ def cmd_status(args):
             tag = "起こし直し"
         elif ph == "merged":
             tag = "取り込み済み・後始末"
+        if l["idle_kills"]:   # 見張りが止めたあとの続き
+            tag = "・".join(x for x in (tag, f"見張りが止めて起こし直し{l['idle_kills']}回") if x)
 
         lane_live = bool(
             rep["coordinator_alive"]
