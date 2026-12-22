@@ -323,9 +323,12 @@ if [ "${1:-}" = "queue-advice" ]; then
   shift
   case "${1:-}" in
     show|accept|reject) qa_cmd=$1; shift; "$ADV" "$qa_cmd" "$DIR" "$@" ;;
-    *) "$ADV" list "$DIR" "$@" ;;
+    *) qa_cmd=list; "$ADV" list "$DIR" "$@" ;;
   esac
-  exit $?
+  rc=$?
+  # 採否はダッシュボードにも出る（取りまとめが止まっていても古いままにしない）
+  [ "$rc" -eq 0 ] && [[ "$qa_cmd" == (accept|reject) ]] && refresh_dashboard
+  exit $rc
 fi
 [ -d "$REPO" ] || { echo "REPO がない：$REPO"; exit 1; }
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"

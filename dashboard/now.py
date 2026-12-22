@@ -681,6 +681,7 @@ def snapshot(relay_dir, now=None):
     else:
         until_ts = None
     tz = tz_label(datetime.datetime.fromtimestamp(until_ts) if until_ts else now)
+    advice = queue_advice.view_of(relay_dir)
     remaining = max(0, max_count - dispatched) if isinstance(max_count, int) and not isinstance(max_count, bool) else None
 
     return {
@@ -721,7 +722,8 @@ def snapshot(relay_dir, now=None):
         'backoff_min': bo_min,
         'barrier_notice': barrier_notice_of(relay_dir, lanes),
         'queue_diagnosis': queue_diagnosis.lines_of(relay_dir),
-        'queue_advice': queue_advice.lines_of(relay_dir),
+        'queue_advice': advice['lines'],
+        'queue_advice_panel': advice['panel'],
         'queue_events': queue_events.recent(relay_dir),
         'lanes': lanes,
         'next': nxt,

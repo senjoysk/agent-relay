@@ -28,6 +28,7 @@ if HERE not in sys.path:
 
 import now as relay_now  # noqa: E402
 import favicon  # noqa: E402
+import queue_advice  # noqa: E402
 import queue_events  # noqa: E402
 
 e = html.escape
@@ -194,7 +195,7 @@ body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
 .t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
-small{{color:#59636e}} a{{color:#0969da}}
+small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}}
 </style></head><body>
 <p><a href="/">← 全案件一覧へ戻る</a></p>
 <h1>{e(name)}</h1>
@@ -204,6 +205,7 @@ small{{color:#59636e}} a{{color:#0969da}}
 <p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
 {diag_html}<h2>レーン</h2>{lanes_html}
 <h2>queue の最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}
+<h2>キューの調整</h2>{queue_advice.html_of(snap["queue_advice_panel"]) if snap.get("queue_advice_panel") else ""}
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
 </body></html>"""

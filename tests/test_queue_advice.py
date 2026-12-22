@@ -23,6 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from test_barrier_notice import RELAY, STUB_CLAUDE, init_repo  # noqa: E402  （AGENT_RELAY_* の環境変数もここで外れる）
 import now as relay_now  # noqa: E402
+import queue_advice as relay_queue_advice  # noqa: E402
 import serve as relay_serve  # noqa: E402
 
 ADVICE = ROOT / "bin" / "relay-advice"
@@ -814,6 +815,251 @@ class Show(Base):
         self.assertIn("まだ", r.stdout)
         self.assertFalse((self.d / "log").exists())
         self.assertEqual(relay_now.snapshot(str(self.d))["queue_advice"], [])
+
+
+class Panel(Base):
+    """案件ページの「キューの調整」（relay-advice summary の panel）と、採否の履歴。"""
+    def setUp(self):
+        super().setUp()
+        patch = unittest.mock.patch.dict(os.environ, AGENT_RELAY_CLOCK_FILE=str(self.clock))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def panel(self):
+        return relay_queue_advice.view_of(str(self.d))["panel"]
+
+    def text(self):
+        return "\n".join(self.panel()["lines"])
+
+    def row(self, n=0):
+        r = self.panel()["rows"][n]
+        return r["head"], "\n".join(s["t"] + "\n" + "\n".join(s["x"]) for s in r["sections"])
+
+    @property
+    def folder(self):
+        return self.d / "log" / "queue-advice"
+
+    def put_calls(self, *recs):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "calls.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
+
+    def rec(self, n, at=T, **kw):
+        return {"id": f"c{n}", "at": at, "why_called": [f"理由{n}"], "outcome": "ok", "why": "", "cost": 0.5, "kept": [], "rejected": [], **kw}
+
+    def test_call_with_kept_and_dropped_proposals(self):
+        self.wall()
+        self.at(10)
+        self.output(dict(NO_WALL, title="<img src=x onerror=alert(1)>"), proposal("exclusive", [rep("Q7", "Q7 [排他:Q8] 甲")]), note="ほかの気づき")
+        self.tick("--model", "sonnet")
+        r = self.records()[0]
+        self.assertEqual((r["model"], r["ended"]), ("sonnet", T + 600))
+        text = self.text()
+        for want in ("いまは動いていない", "最後に動いた", "今日：1 回・費用 0.25 USD", "未判断の提案：1 件（P1）"):
+            self.assertIn(want, text)
+        head, body = self.row()
+        for want in ("提案あり", "P1", "未判断", "3→2", "落ちた案 1 件"):
+            self.assertIn(want, head)
+        for want in ("仕切り Q5", "レーン 2 が 10 分", "Q7・Q8", "sonnet", "0.25 USD", "0秒", "ほかの気づき", "src.py:3 同じ関数", "推測です",
+                     "前：- Q5 [排他:All] 仕切り", "後：- Q5 仕切り", "段数", "前：- Q7 甲", "後：- Q7 [排他:Q8] 甲", "段数が増える（3 → 4）"):
+            self.assertIn(want, body)
+        self.assertNotIn("あなたは、作業の順番待ち", json.dumps(self.panel(), ensure_ascii=False))      # 渡した文は出さない
+        snap = relay_now.snapshot(str(self.d))
+        self.assertEqual(snap["queue_advice_panel"], self.panel())
+        page = relay_serve.render_fallback_project_html("p", snap)
+        self.assertIn("キューの調整", page)
+        self.assertIn("&lt;img src=x", page)
+        self.assertNotIn("<img", page)
+
+    def test_decisions_are_appended_and_first_one_survives(self):
+        self.wall()
+        self.at(10)
+        self.tick()
+        self.at(20)
+        self.assertEqual(self.cli("queue-advice", "accept", "P1", "初めの判断").returncode, 0)
+        first = (self.folder / "decisions.jsonl").read_bytes()
+        self.at(30)
+        self.assertEqual(self.cli("queue-advice", "reject", "P1", "あとの判断").returncode, 0)
+        self.assertTrue((self.folder / "decisions.jsonl").read_bytes().startswith(first))
+        _, body = self.row()
+        self.assertLess(body.index("初めの判断"), body.index("あとの判断"))
+        self.assertIn("端末の外から", body)
+        self.assertIn("未判断の提案：0 件", self.text())
+        shown = self.cli("queue-advice", "show", "P1").stdout
+        self.assertLess(shown.index("初めの判断"), shown.index("あとの判断"))
+
+    def test_decision_made_before_the_history_is_kept(self):
+        self.wall()
+        self.at(10)
+        self.tick()
+        path = self.folder / "proposals.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data[0].update(status="accepted", note="履歴がない頃", decided_at=T + 700)
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("誰からか不明", self.row()[1])
+        self.assertEqual(self.cli("queue-advice", "reject", "P1").returncode, 0)
+        self.assertEqual([json.loads(l)["status"] for l in (self.folder / "decisions.jsonl").read_text(encoding="utf-8").splitlines()], ["accepted", "rejected"])
+        self.assertIn("履歴がない頃", self.row()[1])
+
+    def test_unwritable_history_does_not_lose_the_first_decision(self):
+        self.wall()
+        self.at(10)
+        self.tick()
+        (self.folder / "decisions.jsonl").mkdir()       # 書けない
+        r = self.cli("queue-advice", "accept", "P1")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads((self.folder / "proposals.json").read_text(encoding="utf-8"))[0]["status"], "open")
+        self.assertIn("採否の履歴を読めない", self.text())
+
+    def test_none_zero_and_unreadable_differ(self):
+        self.queue(["Q1 甲"])
+        none = self.panel()
+        self.assertEqual((none["state"], none["rows"]), ("none", []))
+        self.assertIn("記録なし", none["lines"][0])
+        self.tick()                                     # 見回りだけして呼ばない
+        self.assertEqual(self.panel()["state"], "ok")
+        self.assertIn("まだ動いていない（0 回）", self.text())
+        self.put_calls(self.rec(1))
+        with open(self.folder / "calls.jsonl", "a", encoding="utf-8") as f:
+            f.write('{"id": "c2", "at"\n{"id": "c3", "at": 1e99}\n')
+        self.assertIn("読めない行が 2 件", self.text())
+        self.assertEqual(len(self.panel()["rows"]), 1)
+        (self.folder / "calls.jsonl").write_text("壊れた\n", encoding="utf-8")
+        self.assertEqual(self.panel()["state"], "error")
+        self.assertIn("呼んだ記録を読めない", self.text())
+        self.assertNotIn("0 回", self.text())
+        self.put_calls(self.rec(1))
+        (self.folder / "proposals.json").write_text("{", encoding="utf-8")
+        self.assertIn("提案を読めない", self.text())
+        self.assertNotIn("未判断の提案：0 件", self.text())
+        self.assertEqual(len(self.panel()["rows"]), 1)
+
+    def test_totals_use_all_records_and_old_undecided_stays_visible(self):
+        self.wall()
+        self.at(10)
+        self.tick()                                     # P1（未判断）が最も古い回になる
+        first = self.records()[0]
+        day = 86400
+        self.put_calls(first, *[self.rec(n, T + day + n * 60) for n in range(25)], self.rec(99, T + day + 2000, cost=None))
+        self.at(24 * 60 + 60)
+        text = self.text()
+        self.assertIn("今日：26 回・費用 12.50 USD（ほかに費用が不明 1 回）", text)
+        self.assertIn("未判断の提案：1 件（P1）", text)
+        rows = self.panel()["rows"]
+        self.assertEqual(len(rows), 21)
+        self.assertIn("理由99", rows[0]["head"])
+        self.assertIn("P1", rows[-1]["head"])
+        self.queue(["Q1 実行中", "Q5 変えた", "Q7 甲"])      # 対象が変わったら未判断に数えない
+        self.assertIn("未判断の提案：0 件", self.text())
+        self.assertEqual(len(self.panel()["rows"]), 20)
+
+    def test_each_result_and_old_records(self):
+        self.put_calls(self.rec(1), self.rec(2, outcome="failed", why="時間切れ（900 秒）"), self.rec(3, outcome="failed", why="途中で落ちた"),
+                       self.rec(4, outcome="stopped"), self.rec(5, rejected=[{"status": "stale", "title": "題", "reasons": ["対象が変わった"]}]),
+                       self.rec(6, rejected=[{"status": "rejected", "title": "題", "reasons": ["根拠がない"]}]))
+        heads = [r["head"] for r in self.panel()["rows"]][::-1]
+        for head, want in zip(heads, ("直す所なし", "時間切れ", "失敗", "停止", "古くなって捨てた", "検査で落ちた")):
+            self.assertIn(want, head)
+        self.assertIn("所要時間：不明", self.row()[1])
+        self.assertIn("モデル：不明", self.row()[1])
+
+    def test_running_and_crashed(self):
+        self.wall()
+        self.at(10)
+        self.mode("hang")
+        proc = subprocess.Popen(self.tick_args(), env=self.env, stdout=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_for(lambda: self.calls()))
+            self.assertIn("いま動いている", self.text())
+            self.assertIn("仕切り Q5", self.text())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=20)
+        state = json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+        state["calling"] = {"id": "x", "at": T, "problems": [{"text": "前の理由"}]}
+        (self.folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertIn("結果を残さずに終わった", self.text())
+
+    def test_crashed_call_is_recorded_once_even_if_queue_is_unusable(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / "state.json").write_text(json.dumps({"problems": [], "calling": {"id": "x", "at": T, "problems": []}}), encoding="utf-8")
+        (self.d / "queue.md").write_bytes(queue(["Q1 甲"]).replace("\n", "\r\n").encode("utf-8"))
+        for _ in range(3):
+            self.tick()
+        self.assertEqual([c["id"] for c in self.records()], ["x"])
+        self.assertIn("いまは動いていない", self.text())
+
+    def test_unopenable_calls_and_broken_proposal_do_not_hide_the_rest(self):
+        self.wall()
+        self.at(10)
+        self.tick()
+        path = self.folder / "proposals.json"
+        good = json.loads(path.read_text(encoding="utf-8"))[0]
+        path.write_text(json.dumps([good, dict(good, id="P2", check=dict(good["check"], rounds=[]))]), encoding="utf-8")
+        self.assertIn("P1", self.row()[0])
+        self.assertIn("読めない案", self.row()[0])
+        (self.folder / "calls.jsonl").rename(self.folder / "moved")
+        (self.folder / "calls.jsonl").mkdir()            # 開けない
+        view = relay_queue_advice.view_of(str(self.d))
+        self.assertEqual(view["panel"]["state"], "error")
+        self.assertIn("呼んだ記録を読めない", self.text())
+        self.assertIn("未判断の提案：2 件", self.text())
+        self.assertIn("提案：2 件", "".join(view["lines"]))
+
+    def test_who_decided_and_page_is_refreshed(self):
+        self.wall()
+        self.at(10)
+        self.tick()
+        cmd = [sys.executable, str(ADVICE), "accept", str(self.d), "P1"]
+        master, slave = os.openpty()
+        try:
+            subprocess.run(cmd, env=self.env, stdin=slave, capture_output=True, check=True, timeout=30)
+        finally:
+            os.close(master)
+            os.close(slave)
+        subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", *cmd], env=self.env, capture_output=True, check=True, timeout=30)
+        rows = json.loads(self.cli("queue-advice", "--json").stdout)["decisions"]
+        self.assertEqual([r["by"] for r in rows], ["terminal", "script"])
+        (self.d / "dashboard.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(self.cli("queue-advice", "reject", "P1", "画面に出る").returncode, 0)
+        page = self.d / "dashboard.html"
+        self.assertTrue(wait_for(lambda: page.exists() and "画面に出る" in page.read_text(encoding="utf-8"), 30))
+
+    def test_torn_last_line_does_not_swallow_the_next(self):
+        self.put_calls(self.rec(1))
+        with open(self.folder / "calls.jsonl", "a", encoding="utf-8") as f:
+            f.write('{"id": "c2"')
+        ADV.append_call(self.d, self.rec(3))
+        self.assertEqual([c["id"] for c in ADV.load_calls(self.d)], ["c1", "c3"])
+
+    def test_page_renders_the_same_in_js_and_keeps_open_rows(self):
+        self.wall()
+        self.at(10)
+        self.output(dict(NO_WALL, title='<b onclick="x">題</b>'))
+        self.tick()
+        (self.d / "dashboard.json").write_text("{}", encoding="utf-8")
+        r = subprocess.run([sys.executable, str(ROOT / "dashboard" / "build.py"), "p"], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        page = (self.d / "dashboard.html").read_text(encoding="utf-8")
+        want = relay_queue_advice.html_of(self.panel())
+        self.assertIn(want, page)
+        self.assertNotIn("<b onclick", page)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node がない")
+        esc = page[page.index("function esc("):].split("\n", 1)[0]
+        fn = page[page.index("let _adviceSig"):page.index("function loadNow()")]
+        js = esc + "\n" + fn + """
+const rows=[]; const el={_h:'',set innerHTML(v){this._h=v; this.n=(this.n||0)+1; rows.length=0;
+  for(const m of v.matchAll(/<details data-key="([^"]*)"/g)) rows.push({dataset:{key:m[1]},open:false})},
+  querySelectorAll(){return rows}};
+const document={getElementById:()=>el}; const q=JSON.parse(require('fs').readFileSync(0,'utf8'));
+renderAdvicePanel(q); rows[0].open=true; renderAdvicePanel(q); const n=el.n;
+q.lines.push('増えた'); const html=el._h; renderAdvicePanel(q);
+console.log(JSON.stringify({html,n,after:el.n,open:rows[0].open}));"""
+        r = subprocess.run([node, "-e", js], input=json.dumps(self.panel()), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual(got, {"html": want, "n": 1, "after": 2, "open": True})
 
 
 class Coordinator(Base):

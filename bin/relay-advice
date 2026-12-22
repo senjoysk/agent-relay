@@ -6,10 +6,10 @@ queue.md は読むだけで、変えない。Python 3.9 互換。
   relay-advice tick    <DIR> --repo <REPO> --lanes N --run-id ID --name 案件 [--idle-min 分] [--add-count 件] [--timeout 秒] [--model 名]
       （取りまとめが裏で呼ぶ。呼ぶ理由があれば Claude を1回呼び、終わるまでこのプロセスが見張る）
   relay-advice list    <DIR> [--json] ／ show <DIR> <P番号> ／ accept|reject <DIR> <P番号> [メモ…]
-  relay-advice summary <DIR>   （status と dashboard に出す行を {"lines": [...]} で返す）
+  relay-advice summary <DIR>   （status と dashboard に出す行と、案件ページの「キューの調整」を {"lines": [...], "panel": {...}} で返す）
 
-記録（<DIR>/log/queue-advice/）：state.json＝呼んだ問題と失敗の回数、proposals.json＝通った案と採否、
-calls.jsonl＝1回ごとの理由・結果・費用・落とした案、<回>.prompt.md／<回>.jsonl＝渡した文と Claude の出力。
+記録（<DIR>/log/queue-advice/）：state.json＝呼んだ問題と失敗の回数、proposals.json＝通った案と今の採否、
+decisions.jsonl＝採否の履歴（追記だけ）、calls.jsonl＝1回ごとの理由・結果・費用・落とした案（呼び出しの記録はここだけ。追記だけ）、<回>.prompt.md／<回>.jsonl＝渡した文と Claude の出力。
 """
 import argparse
 import datetime
@@ -112,6 +112,46 @@ def save_json(path, data):
     OPS.atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def is_time(v):
+    return is_num(v) and 0 <= v < 1 << 32
+
+
+def append_row(path, rec):
+    """1行足す。前の行が途中で切れていたら、改行を補って巻き込まれないようにする。"""
+    with open(path, "ab+") as f:
+        torn = False
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            torn = f.read(1) != b"\n"
+        f.write((b"\n" if torn else b"") + json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n")
+
+
+def read_rows(path, valid):
+    """(形の合う行, 読めない行の数)。ファイルがなければ 0 行、開けなければ OSError。"""
+    try:
+        raw = pathlib.Path(path).read_bytes()
+    except FileNotFoundError:
+        return [], 0
+    out, bad = [], 0
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line.decode("utf-8"))
+            ok = isinstance(rec, dict) and valid(rec)
+        except ValueError:
+            ok = False
+        if ok:
+            out.append(rec)
+        else:
+            bad += 1
+    return out, bad
+
+
 class Locked:
     """proposals.json の読み書きの間だけ持つロック（採否の記録と、裏の提案の保存がぶつからないように）。"""
     def __init__(self, d):
@@ -207,7 +247,8 @@ def find_problems(state, q_text, running, groups, wait_text, now, idle_min, add_
     held = {}
     for sec, r in held_idle(wait_text, now):
         if sec >= idle_min * 60 and _QID.fullmatch(str(r["barrier"])):
-            held.setdefault(r["barrier"], [0, {}])
+            held.setdefault(r["barrier"], [0, {}, []])
+            held[r["barrier"]][2].append(str(r["lane"]))
             held[r["barrier"]][0] = max(held[r["barrier"]][0], sec)
             held[r["barrier"]][1].update({i: digest(lines[i]) for i in r["below"] if i in lines})
             if "番号なし" in r["below"]:         # どれかは記録にないので、仕切りより下で、ほかを待っていない番号のない行を覚える
@@ -216,10 +257,10 @@ def find_problems(state, q_text, running, groups, wait_text, now, idle_min, add_
                 at = next((n for n, (i, _) in enumerate(rows) if i == r["barrier"]), len(rows))
                 held[r["barrier"]][1].update({f"番号なし:{digest(line)}": digest(line) for i, line in rows[at:]
                                                 if not _QID.fullmatch(i) and "[最後]" not in line and not set(OPS.deps_of(line)) & waiting})
-    for wall, (sec, items) in held.items():
+    for wall, (sec, items, lanes) in held.items():
         if items:
             problems.append({"kind": "idle", "wall": wall, "items": items,
-                             "text": f"仕切り {wall} のために配れる項目（{'・'.join(dict.fromkeys(i.partition(':')[0] for i in items))}）があるのに、レーンが {int(sec // 60)} 分空いている"})
+                             "text": f"仕切り {wall} のために配れる項目（{'・'.join(dict.fromkeys(i.partition(':')[0] for i in items))}）があるのに、レーン {'・'.join(lanes)} が{'最長 ' if len(lanes) > 1 else ' '}{int(sec // 60)} 分空いている"})
 
     marks = error_marks(q_text, running, groups)
     if marks:
@@ -823,20 +864,17 @@ def notify(d, name, text, stop, limit=NOTIFY_SEC):
 
 
 def append_call(d, rec):
-    with open(folder_of(d) / "calls.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    append_row(folder_of(d) / "calls.jsonl", rec)
+
+
+def _valid_call(r):
+    return (isinstance(r.get("id"), str) and is_time(r.get("at")) and isinstance(r.get("outcome"), str)
+            and all(isinstance(r.get(k), list) for k in ("why_called", "kept", "rejected"))
+            and all(isinstance(x, dict) and isinstance(x.get("reasons"), list) for x in r["rejected"]))
 
 
 def load_calls(d):
-    out = []
-    for raw in OPS.read_text(folder_of(d) / "calls.jsonl").splitlines():
-        try:
-            r = json.loads(raw)
-            if isinstance(r, dict):
-                out.append(r)
-        except ValueError:
-            continue
-    return out
+    return read_rows(folder_of(d) / "calls.jsonl", _valid_call)[0]
 
 
 def tick(a, stop):
@@ -854,10 +892,12 @@ def tick(a, stop):
     if state.get("calling"):                    # 前の回が結果を残さずに落ちた
         left = state["calling"]
         kill_leftover(left.get("pid"))
-        append_call(d, {"id": left["id"], "at": left["at"], "why_called": [p["text"] for p in left["problems"]],
-                        "outcome": "failed", "why": "途中で落ちた", "cost": None, "kept": [], "rejected": []})
+        if left["id"] not in {c["id"] for c in load_calls(d)}:      # 記録したあと、印を消す前に落ちたときに重ねない
+            append_call(d, {"id": left["id"], "at": left["at"], "why_called": [p["text"] for p in left["problems"]],
+                            "model": left.get("model"), "outcome": "failed", "why": "途中で落ちた", "cost": None, "kept": [], "rejected": []})
         settle(state, left["problems"], True, now)
         state["calling"] = None
+        save_json(folder / "state.json", state)     # この先で queue.md を扱えずに終わっても、次の回に同じ記録を足さない
 
     q_text, running = read_queue(d)
     start, end, _ = OPS.parse_todo_section(q_text)
@@ -871,13 +911,13 @@ def tick(a, stop):
     call = bool(problems) and now >= state.get("retry_at", 0) and not stop()
     call_id = f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
     if call:
-        state["calling"] = {"id": call_id, "at": now, "problems": problems}
+        state["calling"] = {"id": call_id, "at": now, "problems": problems, "model": a.model}
     if json.dumps(state, sort_keys=True) != loaded:
         save_json(folder / "state.json", state)  # 残せなければ例外で終わり、呼ばない
     if not call:
         return
 
-    rec = {"id": call_id, "at": now, "why_called": [p["text"] for p in problems], "outcome": "failed", "why": "",
+    rec = {"id": call_id, "at": now, "why_called": [p["text"] for p in problems], "model": a.model, "outcome": "failed", "why": "",
            "cost": None, "kept": [], "rejected": []}
     kept = []
 
@@ -906,7 +946,7 @@ def tick(a, stop):
                     if r["status"] == "open" and _same_key(r) in known:
                         r.update(status="rejected", reasons=["前に出した案と同じ"])
                     if r["status"] != "open":
-                        rec["rejected"].append({k: r[k] for k in ("status", "title", "reasons", "kind", "edits") if k in r})
+                        rec["rejected"].append({k: r[k] for k in ("status", "title", "reason", "reasons", "kind", "edits", "before") if k in r})
                         continue
                     known.add(_same_key(r))
                     r.update(id=f"P{len(proposals) + 1}", call=call_id, at=now, note="")
@@ -919,7 +959,7 @@ def tick(a, stop):
         rec["outcome"], rec["why"], kept = "stopped", "停止の要求", []
     except Exception as e:  # 中身は出さない
         rec["outcome"], rec["why"], kept = "failed", f"提案を扱えなかった（{type(e).__name__}）", []
-    state["calling"] = None
+    state["calling"], rec["ended"] = None, OPS._now_epoch()
     if rec["outcome"] != "stopped":             # 停止は失敗に数えず、次の回に呼び直す
         settle(state, problems, rec["outcome"] == "failed", OPS._now_epoch())
         state["stuck"] = stuck_texts(state, found)
@@ -967,22 +1007,246 @@ def _outdated(p, q_text, lines, active):
         return True
 
 
+def load_proposals(d):
+    """提案の list。state に今の見え方を入れる（古くなった未判断は「古い」）。"""
+    proposals = load_json(folder_of(d) / "proposals.json", [])
+    q_text = OPS.read_text(pathlib.Path(d) / "queue.md")
+    lines, active = todo_lines(q_text), {r[1] for r in OPS.active_lanes(d)}
+    for p in proposals:
+        p["state"] = STATUS[p["status"]]
+        if p["status"] == "open" and _outdated(p, q_text, lines, active):
+            p["state"] = "古い（対象の項目が変わった・始まった・反映済み）"
+    return proposals
+
+
 def shown(d):
-    """(提案の list（古くなった未判断は state が「古い」）, 呼んだ記録, 続けて失敗して止めている問題, 動かせない理由)"""
-    proposals, calls, stuck = [], load_calls(d), []
+    """(提案の list, 呼んだ記録, 続けて失敗して止めている問題, 動かせない理由)"""
+    proposals, calls, stuck = [], [], []
     error = OPS.read_text(folder_of(d) / "error").strip()
     try:
-        proposals = load_json(folder_of(d) / "proposals.json", [])
-        q_text = OPS.read_text(pathlib.Path(d) / "queue.md")
-        lines, active = todo_lines(q_text), {r[1] for r in OPS.active_lanes(d)}
-        for p in proposals:
-            p["state"] = STATUS[p["status"]]
-            if p["status"] == "open" and _outdated(p, q_text, lines, active):
-                p["state"] = "古い（対象の項目が変わった・始まった・反映済み）"
+        proposals = load_proposals(d)
+        calls = load_calls(d)
         stuck = load_json(folder_of(d) / "state.json", {}).get("stuck", [])
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         error = error or type(e).__name__
     return proposals, calls, stuck, error
+
+
+# --- 採否の履歴（今の採否は proposals.json、移り変わりは decisions.jsonl。履歴の行は書き換えない）---
+BY = {"terminal": "端末から", "script": "端末の外から（スクリプトなど）"}      # 自動で反映する機能を足すときは、ここに印を足す
+
+
+def decision_rows(d):
+    return read_rows(folder_of(d) / "decisions.jsonl",
+                     lambda r: isinstance(r.get("id"), str) and r.get("status") in ("accepted", "rejected") and is_time(r.get("at")))
+
+
+def _decision(p, by):
+    return {"id": p["id"], "call": p.get("call"), "status": p["status"], "note": p.get("note", ""), "at": p.get("decided_at"), "by": by}
+
+
+def decisions_of(p, rows):
+    """1つの案の採否（古い順）。履歴に残っていない今の採否（履歴ができる前・書けなかった分）は最後に補う。"""
+    out = [r for r in rows if r["id"] == p["id"] and r.get("call") == p.get("call")]
+    now = _decision(p, "")
+    if p["status"] != "open" and not any(all(r.get(k) == now[k] for k in ("status", "note", "at")) for r in out):
+        out.append(now)
+    return out
+
+
+def decision_text(r):
+    note = clean(r.get("note"), 1000)
+    return (f"{fmt(r['at']) if is_time(r.get('at')) else '時刻不明'} {STATUS[r['status']]}（{BY.get(str(r.get('by')), '誰からか不明')}）"
+            + (f"：{note}" if note else ""))
+
+
+# --- 案件ページの「キューの調整」（読むだけ。表示用の文にして返し、dashboard 側は並べるだけ）---
+PANEL_CALLS = 20
+_BROKEN = (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError, OverflowError)
+
+
+def _full(text, limit=4000):
+    text = clean(text, limit + 1)
+    return text if len(text) <= limit else text[:limit] + "…（途中まで）"
+
+
+def _where(e):
+    return f"{e['before']} の直前" if "before" in e else f"{e['after']} の直後" if "after" in e else ""
+
+
+def _diff(edits, before):
+    """案の前と後（行ごと）。"""
+    out = []
+    for e in edits:
+        old = _full(before.get(e.get("item"), "")) or f"{e.get('item')}（元の行は記録にない）"
+        out += {"replace": lambda: [f"前：{old}", f"後：{_full(e['line'])}"], "remove": lambda: [f"なくす：{old}"],
+                "insert": lambda: [f"{_where(e)} に足す：{_full(e['line'])}"], "move": lambda: [f"{e['item']} を {_where(e)} へ移す"]}[e["op"]]()
+    return out
+
+
+def _conflict_text(p):
+    c = p.get("conflict") or {"result": "unknown", "detail": "", "files": []}
+    return ("同時に進む項目との重なり：" + {"none": "なし（Claude の判断）", "found": "あり", "unknown": "確かめていない"}[c["result"]]
+            + (f"。{c['detail']}" if c["detail"] else "") + (f"（読んだファイル：{'・'.join(c['files'])}）" if c["files"] else ""))
+
+
+def _proposal_section(p, decisions):
+    x = [f"理由：{_full(p['reason'])}", *_diff(p["edits"], p["before"]), f"機械の検査：通った。{_rounds_text(p['check'])}"]
+    x += [f"注意：{c}" for c in p["cautions"]]
+    x += [f"根拠：{e['file']}:{e['line']} {e['fact']}" for e in p["evidence"]] + [_conflict_text(p)]
+    x += [f"推測（確かめていない）：{a}" for a in p["assumptions"]]
+    x += [f"採否：{decision_text(r)}" for r in decisions_of(p, decisions)] or ["採否：まだ"]
+    return {"t": f"{p['id']} [{p['state']}] {KINDS[p['kind']]}：{p['title']}", "x": [_full(v) for v in x]}
+
+
+def _dropped_section(r):
+    x = [f"落ちた理由：{'／'.join(_full(v) for v in r['reasons'])}"]
+    if r.get("reason"):
+        x.append(f"案の理由：{_full(r['reason'])}")
+    if r.get("edits"):
+        x += _diff(r["edits"], r.get("before") or {})
+    kind = KINDS.get(r.get("kind"), "")
+    return {"t": f"{'古くなって捨てた案' if r.get('status') == 'stale' else '検査で落ちた案'}：{kind + '：' if kind else ''}{clean(r.get('title')) or '（題なし）'}", "x": x}
+
+
+def _section(make, *args):
+    try:
+        return make(*args)
+    except _BROKEN:
+        return {"t": "読めない案がある（queue-advice --json で確かめる）", "x": []}
+
+
+def _result_text(c, own):
+    if c["outcome"] == "stopped":
+        return "停止"
+    if c["outcome"] != "ok":
+        return "時間切れ" if clean(c.get("why")).startswith("時間切れ") else "失敗"
+    if own or c["kept"]:
+        return "提案あり"
+    if c["rejected"]:
+        return "古くなって捨てた" if all(r.get("status") == "stale" for r in c["rejected"]) else "検査で落ちた"
+    return "直す所なし"
+
+
+def _span(c):
+    if not is_time(c.get("ended")):
+        return "終了：不明・所要時間：不明"
+    sec = max(0, int(c["ended"] - c["at"]))
+    return f"終了：{fmt(c['ended'])}・所要時間：{f'{sec // 60}分' if sec >= 60 else ''}{sec % 60}秒"
+
+
+def _mark(p):
+    try:
+        return f"{p['id']} {KINDS[p['kind']]}（{p['state'].partition('（')[0]}・段数 {p['check']['rounds'][0]}→{p['check']['rounds'][1]}）"
+    except _BROKEN:
+        return "読めない案"
+
+
+def _call_row(c, own, decisions):
+    """1回の呼び出し。own＝その回が出した案。lost＝呼び出しの記録がなく、案だけが残っている。"""
+    marks = [_mark(p) for p in own]
+    if c.get("lost"):
+        return {"key": clean(c["id"], 80), "head": f"{fmt(c['at'])}　呼んだ記録がない（案だけ残っている）　{'・'.join(marks)}",
+                "sections": [_section(_proposal_section, p, decisions) for p in own]}
+    why = [_full(w) for w in c["why_called"]]
+    result = _result_text(c, own)
+    if marks:
+        result += f"：{'・'.join(marks)}"
+    if c["rejected"]:
+        result += f"・落ちた案 {len(c['rejected'])} 件"
+    cost = f"{c['cost']:.2f} USD" if is_num(c.get("cost")) else "不明"
+    call = [f"起動：{fmt(c['at'])}・{_span(c)}", f"モデル：{clean(c.get('model')) or '不明'}・費用：{cost}", f"結果：{result}"]
+    if clean(c.get("why")):
+        call.append(f"終わり方：{clean(c['why'])}")
+    if re.fullmatch(r"\d{8}-\d{6}-\d+", c["id"]):
+        call.append(f"会話のログ（中身は出さない）：log/queue-advice/{c['id']}.jsonl")
+    sections = [{"t": "起動した理由", "x": why}, {"t": "呼び出し", "x": call}]
+    if c.get("note"):
+        sections.append({"t": "Claude の補足", "x": [_full(c["note"])]})
+    sections += [_section(_proposal_section, p, decisions) for p in own] + [_section(_dropped_section, r) for r in c["rejected"]]
+    return {"key": clean(c["id"], 80), "head": f"{fmt(c['at'])}　{result}　{clean('／'.join(why), 160)}", "sections": sections}
+
+
+def _activity_line(d):
+    """いま動いているか。calling の印だけでは、強制終了のあとも動いて見えるので、run.lock を持つプロセスがいるかで確かめる。"""
+    try:
+        calling = load_json(folder_of(d) / "state.json", {}).get("calling")
+        if not calling:
+            return "いまは動いていない"
+        since, why = fmt(calling["at"]), clean("／".join(p["text"] for p in calling["problems"]), 300)
+        try:
+            with open(folder_of(d) / "run.lock", "rb") as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            return f"いま動いている（{since} に起動。{why}）"
+        if load_json(folder_of(d) / "state.json", {}).get("calling") != calling:     # 見ている間に終わった
+            return "いまは動いていない"
+        return f"前の回（{since} に起動）が結果を残さずに終わった（次の見回りで失敗として記録する）"
+    except _BROKEN:
+        return "いま動いているかを読めない（state.json）"
+
+
+def panel(d):
+    """{"state": none|error|ok, "lines": 上に出す文, "rows": 新しい順の呼び出し}。数と費用は全部の記録から出す。"""
+    if not folder_of(d).is_dir():
+        return {"state": "none", "lines": ["記録なし（config に QUEUE_ADVICE=1 と書いた案件だけ、必要なときに Claude が queue の直し方を提案する）"], "rows": []}
+    state, lines, notes = "ok", [_activity_line(d)], []
+    try:
+        calls, bad = read_rows(folder_of(d) / "calls.jsonl", _valid_call)
+        readable = bool(calls) or not bad
+    except OSError:
+        calls, bad, readable = [], 0, False
+    try:
+        proposals = load_proposals(d)
+        undecided = [p["id"] for p in proposals if p["state"] == STATUS["open"]]
+    except _BROKEN:
+        proposals, undecided = [], None
+    try:
+        decisions, lost = decision_rows(d)
+    except OSError:
+        decisions, lost = [], 1
+    if lost:
+        notes.append("採否の履歴を読めない所がある（decisions.jsonl。今の採否は出している）" if decisions else "採否の履歴を読めない（decisions.jsonl。今の採否は出している）")
+
+    if not readable:
+        state = "error"
+        lines.append("呼んだ記録を読めない（log/queue-advice/calls.jsonl を確かめる）。最後に動いた時刻・今日の回数と費用は不明")
+    elif calls:
+        last, today = calls[-1], datetime.datetime.fromtimestamp(OPS._now_epoch()).date()
+        lines.append(f"最後に動いた：{fmt(last['at'])}（{clean('／'.join(map(str, last['why_called'])), 300)}）")
+        todays = [c for c in calls if datetime.datetime.fromtimestamp(c["at"]).date() == today]
+        known = [c["cost"] for c in todays if is_num(c.get("cost"))]
+        unknown = len(todays) - len(known)
+        lines.append(f"今日：{len(todays)} 回・費用 {sum(known):.2f} USD" + (f"（ほかに費用が不明 {unknown} 回）" if unknown else ""))
+        if bad:
+            notes.append(f"呼んだ記録に読めない行が {bad} 件ある（回数と費用に入っていない）")
+    elif proposals:
+        lines.append("呼んだ記録がない（案だけ残っている）")
+    else:
+        lines.append("まだ動いていない（0 回）")
+    if undecided is None:
+        state = "error"
+        lines.append("提案を読めない（log/queue-advice/proposals.json を確かめる）")
+    else:
+        lines.append(f"未判断の提案：{len(undecided)} 件" + (f"（{'・'.join(undecided[:20])}）" if undecided else ""))
+
+    own = {}
+    for p in proposals:
+        own.setdefault(p.get("call"), []).append(p)
+    ids = {c["id"] for c in calls}
+    rows = calls + [{"id": str(i), "at": ps[0]["at"], "lost": True} for i, ps in own.items() if i not in ids and is_time(ps[0].get("at"))]
+    rows.sort(key=lambda c: c["at"])
+    out = []
+    for n, c in enumerate(reversed(rows)):
+        mine = own.get(c["id"], [])
+        if n < PANEL_CALLS or any(p["id"] in (undecided or []) for p in mine):       # 未判断の案は、古い回でも出す
+            try:
+                out.append(_call_row(c, mine, decisions))
+            except _BROKEN:
+                notes.append("読めない回がある（queue-advice --json で確かめる）")
+    return {"state": state, "lines": lines + list(dict.fromkeys(notes)), "rows": out}
 
 
 def summary_lines(d):
@@ -1001,7 +1265,7 @@ def summary_lines(d):
 def cmd_summary(argv):
     if len(argv) != 1:
         return 2
-    print(json.dumps({"lines": summary_lines(argv[0])}, ensure_ascii=False))
+    print(json.dumps({"lines": summary_lines(argv[0]), "panel": panel(argv[0])}, ensure_ascii=False))
     return 0
 
 
@@ -1020,7 +1284,7 @@ def cmd_list(argv):
         return 2
     proposals, calls, _, _ = shown(argv[0])
     if argv[1:]:
-        print(json.dumps({"proposals": proposals, "calls": calls}, ensure_ascii=False))
+        print(json.dumps({"proposals": proposals, "calls": calls, "decisions": decision_rows(argv[0])[0]}, ensure_ascii=False))
         return 0
     if not calls and not proposals:
         print("提案はまだない（config の QUEUE_ADVICE=1 で有効。呼ぶ条件は README の「queue の直し方の提案」）")
@@ -1037,7 +1301,7 @@ def cmd_list(argv):
         cost = "不明" if c.get("cost") is None else f"{c['cost']:.2f} USD"
         result = {"ok": f"通った案 {len(c['kept'])} 件・落とした案 {len(c['rejected'])} 件",
                   "stopped": "停止で打ち切り"}.get(c["outcome"], f"失敗：{clean(c['why'])}")
-        print(f"{fmt(c['at'])} {result}・費用 {cost}")
+        print(f"{fmt(c['at'])} {result}・{_span(c)}・モデル {clean(c.get('model')) or '不明'}・費用 {cost}")
         for w in c["why_called"]:
             print(f"  理由：{clean(w)}")
         for r in c["rejected"]:
@@ -1048,7 +1312,7 @@ def cmd_list(argv):
 
 
 def _edit_text(e):
-    where = f"{e['before']} の直前" if "before" in e else f"{e['after']} の直後" if "after" in e else ""
+    where = _where(e)
     return {"replace": lambda: f"{e['item']} を次の行に置き換える\n    {e['line']}", "remove": lambda: f"{e['item']} をなくす",
             "insert": lambda: f"{where} に足す\n    {e['line']}", "move": lambda: f"{e['item']} を {where} へ移す"}[e["op"]]()
 
@@ -1067,17 +1331,15 @@ def cmd_show(argv):
     print("確かめたこと（Claude が読んだ所。事実かどうかは機械では確かめていない）：")
     for e in p["evidence"]:
         print(f"  - {e['file']}:{e['line']} {e['fact']}")
-    c = p.get("conflict") or {"result": "unknown", "detail": "", "files": []}
-    print("同時に進む項目との重なり：" + {"none": "なし（Claude の判断）", "found": "あり", "unknown": "確かめていない"}[c["result"]]
-          + (f"。{c['detail']}" if c["detail"] else "") + (f"（読んだファイル：{'・'.join(c['files'])}）" if c["files"] else ""))
+    print(_conflict_text(p))
     print("推測（確かめていないこと）：" + ("" if p["assumptions"] else "なし"))
     for x in p["assumptions"]:
         print(f"  - {x}")
     print(f"機械の検査：{_rounds_text(p['check'])}。実行中の項目に触れない・新しい異常なし")
     for x in p["cautions"]:
         print(f"注意：{x}")
-    if p["note"]:
-        print(f"採否のメモ：{p['note']}")
+    for r in decisions_of(p, decision_rows(argv[0])[0]):
+        print(f"採否：{decision_text(r)}")
     print("反映は queue-edit begin → queue.md.edit を直す → queue-edit end で人が行う（Q?1 は次の番号にする）")
     return 0
 
@@ -1087,13 +1349,23 @@ def cmd_decide(argv, status):
         print("使い方：queue-advice accept|reject P1 [メモ]", file=sys.stderr)
         return 2
     path = folder_of(argv[0]) / "proposals.json"
+    by = "terminal" if sys.stdin is not None and sys.stdin.isatty() else "script"
     if path.exists():
         with Locked(argv[0]):
             proposals = load_json(path, [])
             for p in proposals:
                 if p["id"] == argv[1]:
+                    history = folder_of(argv[0]) / "decisions.jsonl"
+                    rows = decision_rows(argv[0])[0]            # 履歴を読めないときはここで止まり、何も変えない
+                    for r in decisions_of(p, rows):
+                        if r not in rows:                       # 上書きで消える前に、履歴にない今の採否を移す
+                            append_row(history, r)
                     p.update(status=status, note=clean(" ".join(argv[2:]), 1000), decided_at=OPS._now_epoch())
                     save_json(path, proposals)
+                    try:
+                        append_row(history, _decision(p, by))
+                    except OSError as e:                        # 今の採否は残っている。次に変えるときに履歴へ移る
+                        print(f"採否の履歴に書けなかった（{type(e).__name__}）", file=sys.stderr)
                     print(f"{p['id']} を{STATUS[status]}と記録した（queue.md は変えていない）")
                     return 0
     print(f"{clean(argv[1], 20)} という提案はない", file=sys.stderr)
