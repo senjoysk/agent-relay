@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""バッテリー駆動のときだけ、重いコマンド（案件の全件テストなど）をレーン間で1つずつ実行する汎用CLI（macOS）。
+
+  relay-full-test --lock PATH -- COMMAND ARGS...   シェルを通さず COMMAND を毎回実行する（結果の共有・省略はしない）
+
+ioreg の ExternalConnected が No のときだけ PATH を排他ロックして待つ。給電中・不明なら、ロックせずそのまま exec する。
+作りの決まり：
+- ロック用の fd は子に継がせない（テストが残した常駐プロセスが握り続け、全レーンが止まるのを防ぐ）。ロックファイルは消さない
+  （消すと、待っている側と後から来る側が別のファイルをロックする）。
+- 子は同じプロセスグループに置く（外からのグループごとの停止が子にも届く）。このプロセスだけへの停止は子孫をたどって渡す。
+"""
+import fcntl, os, re, shutil, signal, stat, subprocess, sys, time
+
+USAGE = '使い方: relay-full-test --lock PATH -- COMMAND [ARGS...]'
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+# 自分に送り直すとクラッシュ扱い（core・レポート）になる信号は、終了値 128+番号で返す
+NO_RERAISE = {signal.SIGQUIT, signal.SIGILL, signal.SIGTRAP, signal.SIGABRT, signal.SIGFPE, signal.SIGBUS, signal.SIGSEGV, signal.SIGSYS}
+
+def say(msg):
+    print(f'relay-full-test: {msg}', file=sys.stderr, flush=True)
+
+def on_battery():
+    """ExternalConnected が No と確かに読めたときだけ True。読めない・食い違う・Yes は False（従来どおり実行）。"""
+    exe = shutil.which('ioreg') or '/usr/sbin/ioreg'
+    try:
+        r = subprocess.run([exe, '-rn', 'AppleSmartBattery'], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    values = set(re.findall(rb'^[ \t|]*"ExternalConnected" = (\w+)[ \t]*$', r.stdout, re.M))
+    return r.returncode == 0 and values == {b'No'}
+
+def cannot_start(e):
+    say(f'コマンドを起動できません: {e.strerror}')
+    return 127 if isinstance(e, FileNotFoundError) else 126
+
+def acquire(path):
+    """PATH の排他ロックを取る。待っている間の停止信号は既定の動作（そのまま終了。ロックは取らない）。"""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(0, '通常のファイルではありません')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say('バッテリー駆動のため、ほかの実行が終わるのを待ちます')
+            started = time.monotonic()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            say(f'{time.monotonic() - started:.0f}秒待って開始します')
+    except OSError as e:
+        say(f'ロックを使えないため実行しません: {e.strerror}')
+        sys.exit(2)
+    return fd   # 閉じない（このプロセスの終了で外れる）
+
+def processes():
+    """{pid: (ppid, 開始時刻)}。終了済み（ゾンビ）と ps 自身は除く。読めなければ None。"""
+    try:
+        p = subprocess.Popen([shutil.which('ps') or '/bin/ps', '-A', '-o', 'pid=,ppid=,stat=,lstart='],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        out = p.communicate(timeout=5)[0]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    table = {}
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and not f[2].startswith('Z') and int(f[0]) != p.pid:
+            table[int(f[0])] = (int(f[1]), f[3])
+    return table
+
+def send(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def stop_tree(child, received, grace):
+    """子と子孫に最初の停止信号を渡し、終わるまで待つ。猶予を超えるか2回目の信号が来たら SIGKILL。
+    SIGKILL でも終わらない（別ユーザー・割り込み不可）ときは、5秒で諦めて知らせる（全レーンを止めない）。"""
+    deadline = time.monotonic() + grace
+    give_up = None
+    seen = {}   # pid -> 開始時刻（親が先に終わって付け替わった子孫も追う。番号の再利用は開始時刻で除く）
+    signaled = set()
+    while True:
+        child.poll()
+        table = processes()
+        alive = set()
+        if table is not None:
+            # 根は起動した子（このプロセスが exec の前から持っていた子は対象にしない）
+            alive = {pid for pid, started in seen.items() if pid in table and table[pid][1] == started}
+            roots = alive | ({child.pid} if child.returncode is None else set())
+            while True:
+                more = {pid for pid, (ppid, _) in table.items() if ppid in roots and pid not in roots}
+                if not more: break
+                roots |= more
+                alive |= more
+            seen.update((pid, table[pid][1]) for pid in alive)
+        if child.returncode is None:   # 直接の子は ps が使えなくても扱う
+            alive.add(child.pid)
+        if table is not None and not alive:
+            return
+        now = time.monotonic()
+        force = len(received) > 1 or now >= deadline
+        if force and give_up is None:
+            give_up = now + 5
+        if give_up is not None and now >= give_up:
+            say('終了を確認できないプロセスがあります。ロックを放します')
+            return
+        for pid in alive:
+            if force: send(pid, signal.SIGKILL)
+            elif pid not in signaled: send(pid, received[0])
+            signaled.add(pid)
+        time.sleep(0.1)
+
+def die_by(sig):
+    if sig not in NO_RERAISE:
+        if sig not in (signal.SIGKILL, signal.SIGSTOP): signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    return 128 + sig
+
+def run_locked(argv, grace):
+    received, times = [], []
+    def note(n, _):
+        # 1秒以内の重なりは1回と数える（端末の Ctrl-C と relay-check からの送り直しなど）
+        now = time.monotonic()
+        if not times or now - times[0] >= 1:
+            received.append(n); times.append(now)
+    for s in STOP_SIGNALS:
+        if signal.getsignal(s) != signal.SIG_IGN:   # 呼び出し元が無視させた信号は無視のまま
+            signal.signal(s, note)
+    if received:
+        return die_by(received[0])
+    try:
+        child = subprocess.Popen(argv, close_fds=False)   # 呼び出し元の fd はそのまま渡す（ロックの fd は継承されない）
+    except OSError as e:
+        return cannot_start(e)
+    while child.poll() is None and not received:
+        time.sleep(0.1)
+    if received:
+        stop_tree(child, received, grace)
+        return die_by(received[0])
+    return child.returncode if child.returncode >= 0 else die_by(-child.returncode)
+
+def main(args):
+    if args[:1] in (['-h'], ['--help']):
+        print(USAGE); return 0
+    if len(args) < 4 or args[0] != '--lock' or not args[1] or args[2] != '--':
+        say(USAGE); return 2
+    path, argv = args[1], args[3:]
+    try:
+        grace = float(os.environ.get('RELAY_FULL_TEST_GRACE') or 10)
+    except ValueError:
+        grace = 10.0
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if not on_battery():
+        for name in ('SIGPIPE', 'SIGXFSZ'):   # Python が無視にした信号を戻す
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as e:
+            return cannot_start(e)
+    acquire(path)
+    return run_locked(argv, grace)
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

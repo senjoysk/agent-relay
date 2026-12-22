@@ -14,6 +14,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 |---|---|---|
 | `bin/agent-relay` | ループ本体・CLI（`start` / `stop` / `status` / `watch` / `unregister` / 従来フォアグラウンド起動） | 入れる |
 | `bin/relay-service` | macOS `launchd`（`gui/<uid>`）バックグラウンド起動・監視・自動復旧・状態管理ヘルパー | 入れる |
+| `bin/relay-full-test` | バッテリー駆動のときだけ、全件テストなどをレーン間で1つずつ実行するラッパー（macOS） | 入れる |
 | `bin/relay-review` | 独立 Codex レビューの実行・JSON 判定・別件バグ起票ヘルパー（`REVIEW_BACKEND=codex` 時） | 入れる |
 | `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
 | `bin/memory-upkeep` | 区切りが終わるたびに本体が呼ぶ memory の手入れ（上の絞り込みと、決まった区切りの数ごとの棚卸しの項目） | 入れる |
@@ -170,6 +171,31 @@ Claude Code の PreToolUse(Bash) hook。テスト・ビルドの出力を `tail`
 - 限界：シェルの完全な解釈はしない（`$(…)`・変数展開・`eval`・括弧内の `;` をまたぐパイプは見ない。`{ …; } | tail`・`for/while … do … | tail`・`timeout -k 5 60`・`nice -n 10`・`npm --prefix d test`・`npm exec vitest run`・`yarn run vitest run`・`vitest --run`・`pnpm --filter web lint`・`yarn workspace web lint`・`npm run test:unit`・`python3 -W error tests/…` は取りこぼす。逆に、ファイルへ出した後の `| tail` や `tee x | tail` は拒否する）。解釈できない入力は拒否せず許す。上記以外のコマンド（`make test` 等）は対象外。hook は出力を絞るパイプを止めるだけで、`run` を使わない直接実行そのものは止めない。
 - lint・vitest（Q37）：実運用の履歴で `npm run lint 2>&1 | tail -4` のあと警告確認に `… | grep -B3 warning` で同じ lint を2回起動していたため、同じ拒否の対象に足した。eslint の警告は成功時（終了値0）も保存ログに残るので、`relay-check run npm run lint` を1回だけ実行し、`relay-check show ID --grep warning` / `--tail N` で読む（拒否の文言もこれを案内する）。`npm run lint:fix`・`npx vitest`（watch）・`npx prettier` 等は対象外。ログは同じ worktree・同じ項目の完了済みの実行だけを読み、別 worktree のキャッシュは流用しない。実測（`tests/test_relay_check_hook.py` の偽 npm・警告1行を出して成功）：直接2回で起動2、`run`＋`show --grep warning` で起動1（警告行を回収、終了値0）。失敗時は終了値2を保ち、修正後の `run` は必ず起動する。電力は測っていない（不明）。
 - テスト：`bin/relay-check run python3 -I tests/test_relay_check_hook.py`（模擬入力・関数の取り出しのみ。claude は起動しない）。Q03 の実例（`… | tail`）の拒否と、許可例の誤拒否なしを含む。
+
+### バッテリー駆動時だけ全件テストをレーン間で1つずつ流す（`bin/relay-full-test`）
+
+```
+bin/relay-full-test --lock PATH -- COMMAND [ARGS...]    # シェルを通さず COMMAND を実行する
+```
+
+- 給電の判定は `ioreg -rn AppleSmartBattery` の `ExternalConnected` を開始時に1回読む。`No` のときだけ PATH を排他ロック（flock）し、同じ PATH の実行が終わるまで待つ。**給電中・不明（ioreg の失敗、項目がない、バッテリーのない Mac など）は何もせず従来どおり実行する**（COMMAND に置き換わる）。
+- 結果の共有やテストの省略はしない。待った実行も COMMAND を最初から実行する。標準入出力と終了値はそのまま（起動できなければ 127/126、引数やロックの誤りは実行せず 2）。待つときだけ標準エラーに「待ちます」「N秒待って開始します」を出す。
+- PATH はレーン間で共通の、worktree の外の場所にする。親フォルダは先に作る。ファイルは中身を使わず、消さない。
+- 中断：待っている間の Ctrl-C・TERM・HUP は COMMAND を起動せずに終わる。実行中の停止は子と子孫に渡し、10秒（`RELAY_FULL_TEST_GRACE` 秒）で終わらないか、1秒以上あけて2回目が来たら SIGKILL する。子孫が終わったのを確かめてロックを放す（SIGKILL でも終わらなければ5秒で知らせて放す）。COMMAND が自分で終わった・落ちた場合はすぐ放し、裏に残したプロセスは止めない（常駐のビルドサーバーがロックを握り続けないように、ロックは子に継がせない）。
+- 限界：このラッパー自体を SIGKILL するとロックは外れ、子が残れば次の実行と重なる。停止を扱う前に親が終わって切り離された子孫は追えず、ロックが先に外れうる（Ctrl-C や `kill -- -PGID` などグループ全体への停止で、直接の子が先に終わる場合を含む）。グループ全体への停止では、子は同じ信号を2回受けることがある（2回目を強制終了と扱うランナーは後片付けを省きうる）。給電状態は開始時にだけ見る（待っている間につないでも順番を待つ。給電中に始めた実行はロックを持たないので、電源を抜いた直後は重なりうる）。同じ PATH で入れ子にすると自分を待ち続ける。電力は測っていない（不明）。
+
+運用例（案件への組み込みは案件ごとに行う）：**実装中は対象のテストだけ → 独立レビューの指摘を反映 → コミット前に全件を1回**。全件だけをこのラッパーに通す。
+
+```sh
+relay-check run python3 -I tests/test_target.py      # 変更中：対象のテストだけ（待たない）
+# …独立レビュー → 指摘を反映…
+relay-check run /path/to/agent-relay/bin/relay-full-test \
+  --lock "${AGENT_RELAY_HOME:-$HOME/.agent-relay}/${RELAY_NAME:?}/full-test.lock" -- npm test    # コミット前：全件
+```
+
+- `relay-check run` と併用するときはこの順（`relay-check` が外）。記録の秒数には待ち時間が含まれ、`kind` は `other` になる。`relay-check-hook` はラッパーの中のコマンドを見ないので、`relay-check run` を付けない直接パイプは拒否されない。
+- バッテリー駆動では待ち時間が長くなりうる。呼び出し側のタイムアウトに余裕を持たせるか、裏で実行する。
+- テスト：`bin/relay-check run python3 -I tests/test_relay_full_test.py`（偽の ioreg・スタブ・一時領域のみ）。
 
 ### queue.md の積み方
 
