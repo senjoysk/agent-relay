@@ -36,13 +36,19 @@ def render(relay_dir):
     if not r['determinable']:
         dup = ('<div class="c"><b>判定不能</b><span>入力の識別子の記録がなく、重複は数えない'
                f'（{r["indeterminate"]} 回）</span></div>')
+        s_dup = '重複 判定不能'
     else:
         dup = (f'<div class="c"><b>{r["duplicate_groups"]}組</b><span>同一条件の重複候補'
                f'（省ける可能性 {r["redundant_runs"]} 回・{r["redundant_seconds"] / 60:.1f}分）</span></div>')
+        s_dup = f'重複候補 {r["duplicate_groups"]}組'
         if r['indeterminate']:
             dup += f'<div class="c"><b>{r["indeterminate"]}</b><span>判定不能の回数（重複に含めない）</span></div>'
+    summary = html.escape(
+        f'実行 {r["attempts"]}回 ／ 合計 {r["seconds"] / 60:.1f}分 ／ {s_dup}（開いて詳細を見る）'
+    )
     note = ('重複候補 = 案件・worktree・revision・案件が示した入力の識別子がすべて同じ試行。'
             '再試行も数えるため、省ける回数は上限の目安。')
     if r['unreadable']:
         note += f' 読めない記録 {r["unreadable"]} 件は数えていない。'
-    return f'<h2>検証</h2><div class="k">{cards}{dup}</div><p><small>{html.escape(note)}</small></p>'
+    return (f'<h2>検証</h2><details><summary>{summary}</summary>'
+            f'<div class="k">{cards}{dup}</div><p><small>{html.escape(note)}</small></p></details>')

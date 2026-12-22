@@ -53,7 +53,7 @@ def render(relay_dir):
     if not items:
         return head + '<p><small>記録なし（relay-check の履歴も検証の記録もない）。0件ではなく、集計の対象がない。</small></p>'
     cells = []
-    tot = dict(runs=0, sec=0.0, rr=0, rs=0.0, pr=0, ps=0.0, bc=0, bs=0.0, bu=0, uj=0, judged=0, anyv=0, anyh=0, kinds=0, unread=0)
+    tot = dict(runs=0, sec=0.0, rr=0, rs=0.0, pr=0, ps=0.0, bc=0, bs=0.0, bu=0, uj=0, judged=0, anyv=0, anyh=0, kinds=0, unread=0, reused=0)
     order = sorted(items, key=_qkey)
     for q in order:
         h, v = items[q]
@@ -63,6 +63,7 @@ def render(relay_dir):
             c_run = c_rep = c_bt = '<small>履歴なし</small>'
         else:
             tot['anyh'] += 1; tot['judged'] += _n(h, 'judged'); tot['unread'] += _n(h, 'unreadable')
+            tot['reused'] += _n(h, 'reused')
             tot['kinds'] += _n(h, 'bt_with_info') + _n(h, 'bt_builds')
             un = int(_n(h, 'unreadable'))
             c_run = (_ks(runs, sec) if runs or not un else f'判定不能<br><small>記録が読めない</small>') \
@@ -91,10 +92,21 @@ def render(relay_dir):
         cells.append((html.escape(label), c_run, c_ret, c_rep, c_bt))
     shown = cells[:MAX_ROWS]
     body = ''.join(f'<tr><td>{a}</td><td>{b}</td><td>{c}</td><td>{d}</td><td>{e}</td></tr>' for a, b, c, d, e in shown)
-    t_rep = _ks(tot['pr'], tot['ps']) if tot['judged'] else ('判定不能' if tot['anyh'] and tot['runs'] else _ks(0, 0))
+    s_rep = _ks(tot['pr'], tot['ps']) if tot['judged'] else ('判定不能' if tot['anyh'] and tot['runs'] else _ks(0, 0))
+    t_rep = s_rep
     if tot['judged'] and tot['uj']: t_rep += f'<br><small>判定不能 {int(tot["uj"])}回は除く</small>'
     t_ret = _ks(tot['rr'], tot['rs']) if tot['anyv'] else '検証なし'
     t_bt = _ks(tot['bc'], tot['bs']) if tot['kinds'] or not tot['runs'] else '判定不能'
+    summary_parts = [
+        f'全{len(cells)}項目',
+        f'実行 {_ks(tot["runs"], tot["sec"])}',
+        f'全体再試行 {t_ret}',
+        f'反復 {s_rep}',
+        f'ビルド後テスト候補 {t_bt}',
+    ]
+    if tot['reused']:
+        summary_parts.append(f'再利用 {int(tot["reused"])}件')
+    summary = html.escape(' ／ '.join(summary_parts) + '（開いて詳細を見る）')
     total = (f'<tr><th>全{len(cells)}項目の合計' + (f'<br><small>読めない記録 {int(tot["unread"])}件</small>' if tot['unread'] else '')
              + f'</th><th>{_ks(tot["runs"], tot["sec"])}</th><th>{t_ret}</th>'
              f'<th>{t_rep}</th><th>{t_bt}'
@@ -104,6 +116,7 @@ def render(relay_dir):
             '全体再試行 = 検証コマンド全体の2回目以降。同一条件の反復 = 同じ項目・worktree・cwd・コマンド・revision・案件が示した入力IDのrelay-check実行の2回目以降（入力IDが不明なら判定不能で数えない）。'
             'ビルド失敗後のテスト候補 = 同じ worktree・cwd で直前のビルドが失敗し、revision・入力が変わっていないテスト（目的や依存は不明なので候補どまり）。'
             + (f'直近{MAX_ROWS}項目を表示。' if len(cells) > MAX_ROWS else ''))
-    return (head + '<table><tr><th>項目</th><th>relay-check 実行</th><th>全体再試行（検証）</th>'
+    return (head + f'<details><summary>{summary}</summary>'
+            '<table><tr><th>項目</th><th>relay-check 実行</th><th>全体再試行（検証）</th>'
             '<th>同一条件の反復（再実行にかかった時間）</th><th>ビルド失敗後のテスト候補</th></tr>'
-            + body + total + f'</table><p><small>{html.escape(note)}</small></p>')
+            + body + total + f'</table><p><small>{html.escape(note)}</small></p></details>')

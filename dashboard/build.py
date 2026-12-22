@@ -183,6 +183,7 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 [hidden]{{display:none!important}}
 .cond{{border:2px solid #8c959f;border-radius:6px;padding:6px 12px;margin:8px 0;background:#f6f8fa}} .cond.live{{border-color:#0969da;background:#ddf4ff}} .cond ul{{margin:4px 0 2px;padding-left:18px}} .cond li{{font-size:13px;margin:1px 0}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
+details{{margin:6px 0}} details>summary{{cursor:pointer;font-size:13px;color:#59636e}} details[open]>summary{{margin-bottom:8px}}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>

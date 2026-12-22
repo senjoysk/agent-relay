@@ -34,6 +34,10 @@ class View(unittest.TestCase):
         meta(L/'verify-L1.a', 1, 60); meta(L/'verify-L1.a', 2, 120)   # 既知の重複1組（省ける60秒）
         meta(L/'verify-L1.b', 1, 30, rev='r2')
         h = vv.render(str(self.dir))
+        self.assertIn('<details><summary>', h)      # 既定は折りたたむ（open なし）
+        self.assertNotIn('<details open', h)
+        self.assertIn('</details>', h)
+        self.assertIn('実行 3回 ／ 合計 3.5分 ／ 重複候補 1組', h)
         self.assertIn('<b>3</b><span>検証の実行回数', h)
         self.assertIn('<b>3.5分</b>', h)           # 210秒
         self.assertIn('<b>1組</b>', h)

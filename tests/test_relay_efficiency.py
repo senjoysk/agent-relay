@@ -145,6 +145,10 @@ class Eff(unittest.TestCase):
         text = (self.log/'efficiency/summary.json').read_text()
         for secret in (W1, A1, C1, 'abc1234', 'i1', '/secret/wt'): self.assertNotIn(secret, text)
         html = view.render(str(self.log.parent))
+        self.assertIn('<details><summary>', html)                                # 既定は折りたたむ（open なし）
+        self.assertNotIn('<details open', html)
+        self.assertIn('</details>', html)
+        self.assertIn('全1項目', html)
         self.assertIn('1件 / 5.0秒', html)                                       # 全体再試行（2回目は5秒）
         self.assertIn('1件 / 4.0秒', html)                                       # 反復（2回目の4秒。節約ではない）
         self.assertIn('節約は未測定', html)
