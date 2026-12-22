@@ -14,6 +14,8 @@ import xml.etree.ElementTree as ET
 
 for _k in [k for k in os.environ if k.startswith("AGENT_RELAY_") or k in ("RELAY_NAME", "RELAY_LANE", "RELAY_TMP", "RELAY_REVIEW_EXTERNAL")]:
     del os.environ[_k]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I でも読めるように
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "dashboard"))

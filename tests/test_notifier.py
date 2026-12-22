@@ -99,6 +99,13 @@ class NotifierUrlAndDispatchTests(unittest.TestCase):
                 "http://127.0.0.1:19001/project/demo/dashboard.html",
             )
 
+    def test_other_tests_do_not_show_real_notifications(self):
+        """親の AGENT_RELAY_* を外すテスト（agent-relay を起こすもの）は、代わりの通知アプリを必ず使う"""
+        for p in sorted((ROOT / "tests").glob("test_*.py")):
+            text = p.read_text(encoding="utf-8")
+            if "del os.environ[_k]" in text:
+                self.assertTrue("import quiet_notify" in text or "AGENT_RELAY_NOTIFIER_APP" in text, p.name)
+
     def test_send_uses_notifier_app_when_present_and_falls_back_cleanly(self):
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
