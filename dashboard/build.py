@@ -360,11 +360,19 @@ function renderNow(){{
   if(typeof d.inbox_count==='number') setKpi('kpi-inbox',d.inbox_count);
   renderLoopUsage(d);
 }}
+let _lastLoadNowAt=0;
 function loadNow(){{
-  const s=document.createElement('script'); s.src='dashboard-now.js?t='+Date.now();
+  _lastLoadNowAt=Date.now();
+  const s=document.createElement('script'); s.src='dashboard-now.js?t='+_lastLoadNowAt;
   s.onload=()=>{{renderNow(); s.remove()}}; s.onerror=()=>{{renderNow(); s.remove()}}; document.body.appendChild(s);
 }}
+function refreshNowOnReturn(){{
+  if(Date.now()-_lastLoadNowAt<1500) return;
+  loadNow();
+}}
 loadNow(); setInterval(loadNow,30000); setInterval(renderNow,15000);
+if(typeof document!=='undefined'&&typeof document.addEventListener==='function') document.addEventListener('visibilitychange',()=>{{if(!document.hidden) refreshNowOnReturn();}});
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function') window.addEventListener('focus',refreshNowOnReturn);
 // 隠した前の行を出す・また隠す（押すたびに切り替える）
 function unfold(b){{
   const rows=b.closest('.fold').querySelectorAll('[data-fold]'); const open=rows.length&&rows[0].hidden;

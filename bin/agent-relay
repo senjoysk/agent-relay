@@ -5,6 +5,7 @@
 #   agent-relay <案件> start [--count N] [--until HH:MM] … macOS バックグラウンド起動（件数・時刻の上限なしが既定。ログアウト後は手動起動）
 #   agent-relay <案件> unregister       … launchd のジョブ登録を解除（停止中のみ）
 #   agent-relay dashboard-server install|uninstall|status|run [--port 18790] [--name "Agent Relay"] … LocalOps 連携用の読み取り専用ダッシュボード閲覧サーバー（~/Library/LaunchAgents に閲覧専用 plist のみ登録）
+#   agent-relay notifier install|uninstall|status|test [案件] … クリックで関連ダッシュボードへ戻る macOS 通知アプリ（AgentRelayNotifier.app）の導入・確認・試験送信
 #   agent-relay <案件> [区切りの数]     … 従来のフォアグラウンド実行（既定 6）
 #   agent-relay <案件> watch [N]        … レーンごとの今の区切りのログを頭に [N] を付けて読みやすく追い、次の区切りにも移る（N でそのレーンだけ。Ctrl-C で抜ける）
 #   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
@@ -57,6 +58,7 @@ SCRIPT_DIR=${0:A:h}
 OPS="$SCRIPT_DIR/relay-ops"
 REV="$SCRIPT_DIR/relay-review"
 SVC="$SCRIPT_DIR/relay-service"
+NOTIFY="$SCRIPT_DIR/relay-notify"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -76,6 +78,10 @@ now_epoch() {
 }
 
 notify_osascript() {
+  if [ -x "$NOTIFY" ]; then
+    "$NOTIFY" send --home "$HOME_DIR" --project "$1" --message "$2" 2>/dev/null
+    return $?
+  fi
   osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))' -e 'end run' -- "$1" "$2" 2>/dev/null
 }
 notify() {
@@ -204,6 +210,14 @@ if [ "${1:-}" = "dashboard-server" ]; then
   [ $# -ge 1 ] || { echo "使い方：agent-relay dashboard-server install|uninstall|status|run [--port 18790] [--name \"Agent Relay\"]" >&2; exit 2; }
   ds_action=$1; shift
   "$SVC" dashboard-server "$ds_action" --home "$HOME_DIR" "$@"
+  exit $?
+fi
+
+if [ "${1:-}" = "notifier" ]; then
+  shift
+  [ $# -ge 1 ] || { echo "使い方：agent-relay notifier install|uninstall|status|test|url [オプション]" >&2; exit 2; }
+  nt_action=$1; shift
+  "$NOTIFY" "$nt_action" --home "$HOME_DIR" "$@"
   exit $?
 fi
 

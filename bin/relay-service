@@ -39,6 +39,7 @@ import time
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 AGENT_RELAY_BIN = SCRIPT_DIR / "agent-relay"
 RELAY_OPS_BIN = SCRIPT_DIR / "relay-ops"
+RELAY_NOTIFY_BIN = SCRIPT_DIR / "relay-notify"
 DASHBOARD_NOW_PY = SCRIPT_DIR.parent / "dashboard" / "now.py"
 DASHBOARD_SERVE_PY = SCRIPT_DIR.parent / "dashboard" / "serve.py"
 DASHBOARD_DEFAULT_PORT = 18790
@@ -69,6 +70,11 @@ ALLOWED_PASSTHROUGH_ENV = (
     "AGENT_RELAY_RECOVERY_WINDOW",
     "AGENT_RELAY_RECOVERY_MAX",
     "AGENT_RELAY_STALE_SEC",
+    "AGENT_RELAY_DASHBOARD_URL",
+    "AGENT_RELAY_DASHBOARD_PORT",
+    "AGENT_RELAY_DASHBOARD_LABEL",
+    "AGENT_RELAY_LAUNCH_AGENTS_DIR",
+    "AGENT_RELAY_NOTIFIER_APP",
     "RELAY_SERVICE_TICK",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
@@ -642,7 +648,21 @@ def resolve_stop_conditions(conditions, primary_hint=None, max_count=None, dispa
     return status, primary, reason, ordered
 
 
-def notify_macos(project, msg):
+def notify_macos(project, msg, home_dir=None):
+    if RELAY_NOTIFY_BIN.is_file() and os.access(str(RELAY_NOTIFY_BIN), os.X_OK):
+        cmd = [sys.executable, str(RELAY_NOTIFY_BIN), "send", "--project", project, "--message", msg]
+        if home_dir:
+            cmd.extend(["--home", home_dir])
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         subprocess.run(
             [
@@ -1955,7 +1975,7 @@ def cmd_supervise(args):
                         "next_recovery_epoch": None, "next_recovery_at": None,
                     })
                     write_summary_state(proj_dir, f"STOP: {sr}")
-                    notify_macos(args.project, f"自動復旧を停止：{sr}")
+                    notify_macos(args.project, f"自動復旧を停止：{sr}", home_dir=norm_home)
                     break
 
             # 取りまとめ本体（bin/agent-relay）を管理モードで起動
@@ -2107,7 +2127,7 @@ def cmd_supervise(args):
                     "finished_at": fmt_ts(crash_now),
                 })
                 write_summary_state(proj_dir, f"STOP: {sr}")
-                notify_macos(args.project, f"取りまとめの自動復旧を打ち切った：{sr}")
+                notify_macos(args.project, f"取りまとめの自動復旧を打ち切った：{sr}", home_dir=norm_home)
                 break
 
             delay = delays[min(len(recovery_timestamps), len(delays) - 1)]

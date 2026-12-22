@@ -14,6 +14,13 @@ for f in common.md desk.md desk.py; do link "$f" "$HOME_DIR/$f"; done
 if [ -d "$REPO/.githooks" ] && git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git -C "$REPO" config core.hooksPath .githooks && echo "hook    core.hooksPath -> .githooks"
 fi
+if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1 && [ -x "$REPO/bin/relay-notify" ]; then
+  if "$REPO/bin/relay-notify" install --home "$HOME_DIR" --no-authorize >/dev/null 2>&1; then
+    echo "notify  $HOME_DIR/.notifier/AgentRelayNotifier.app"
+  else
+    echo "注意：通知アプリのビルドに失敗した（agent-relay notifier install で再試行可）"
+  fi
+fi
 command -v jq >/dev/null || echo "注意：jq が要る（brew install jq）"
 command -v python3 >/dev/null || echo "注意：python3 が要る"
 command -v claude >/dev/null || echo "注意：Claude Code（claude）が要る"

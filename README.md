@@ -14,6 +14,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 |---|---|---|
 | `bin/agent-relay` | ループ本体・CLI（`start` / `stop` / `status` / `watch` / `unregister` / 従来フォアグラウンド起動） | 入れる |
 | `bin/relay-service` | macOS `launchd`（`gui/<uid>`）バックグラウンド起動・監視・自動復旧・状態管理ヘルパー | 入れる |
+| `bin/relay-notify`・`notifier/` | クリックで関連案件のダッシュボードへ戻る macOS 通知アプリ（`AgentRelayNotifier.app`）のビルド・送信ヘルパー | 入れる |
 | `bin/relay-full-test` | バッテリー駆動のときだけ、全件テストなどをレーン間で1つずつ実行するラッパー（macOS） | 入れる |
 | `bin/relay-review` | 独立 Codex レビューの実行・JSON 判定・別件バグ起票ヘルパー（`REVIEW_BACKEND=codex` 時） | 入れる |
 | `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
@@ -40,6 +41,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `agent-relay <案件> stop` | 停止要求を記録してすぐ戻る。新規配布と自動復旧を止め、実行中の区切りの後始末を終えて停止（待機中・復旧待ち中でも即時受理） |
 | `agent-relay <案件> unregister` | 停止中の案件の `launchd` ジョブ登録（`gui/<uid>`）と `<案件>/service/launchd.plist` を解除 |
 | `agent-relay dashboard-server install\|status\|uninstall\|run [--port 18790] [--name "Agent Relay"]` | LocalOps のメニューバー（「Web UI」）にリンクを出すための**読み取り専用**ローカルダッシュボード閲覧サーバー（`http://127.0.0.1:<ポート>`）。`~/Library/LaunchAgents/jp.agent-relay.dashboard.plist` に閲覧サーバー専用 plist のみ配置し、リレー本体の自動起動契約には干渉しない |
+| `agent-relay notifier install\|status\|test\|uninstall` | クリック時に Script Editor ではなく関連案件のダッシュボードへ戻る macOS 通知アプリ（`~/.agent-relay/.notifier/AgentRelayNotifier.app`）を導入・確認・試験送信する（未導入時は従来の `osascript` にフォールバック） |
 | `agent-relay <案件> [数]` | 従来のフォアグラウンド実行。数は区切りの上限（既定 6、`SKIP_ON_STOP` の既定は 0） |
 | `agent-relay <案件> usage` | 区切りごとの時間・費用・トークン |
 | `agent-relay <案件> queue-edit begin\|end` | ロックと差分で安全に `queue.md` を直す（`begin` で `queue.md.edit` を作り、`end` で反映・マージ） |
@@ -379,6 +381,23 @@ agent-relay dashboard-server uninstall
 - `http://127.0.0.1:18790/` で全案件の状態（`RUNNING` / `WAITING` / `RECOVERING` / `STOPPED` / `DONE` / `UNKNOWN`）・残件・受信箱件数と各案件のダッシュボードへのリンクを一覧表示する。
 - LocalOps は `~/Library/LaunchAgents/*.plist` の `LOCALOPS_NAME` / `LOCALOPS_URL` を自動で読み取るため、LocalOps 側の改修なしでメニューバーの「Web UI」に **Agent Relay** のリンクが表示される。
 - `127.0.0.1` 限定バインドの読み取り専用サーバーであり、案件の実装リレー本体（`~/.agent-relay/<案件>/service/launchd.plist`）を自動起動することはない。
+
+### 通知クリックで関連ダッシュボードへ戻る（macOS）
+
+```bash
+# 導入（./install.sh でも自動導入される。初回のみ macOS の通知許可ダイアログが出る）
+agent-relay notifier install
+
+# 状態確認・テスト通知（押すと該当案件のダッシュボードへ遷移）
+agent-relay notifier status
+agent-relay notifier test --project demo
+
+# アンインストール（従来の osascript 通知へ戻す）
+agent-relay notifier uninstall
+```
+
+- 既定の遷移先は `AGENT_RELAY_DASHBOARD_URL` → `AGENT_RELAY_DASHBOARD_PORT` → `dashboard-server` 登録 plist の `LOCALOPS_URL` → `http://127.0.0.1:18790` の順で決まり、`/project/<案件>/dashboard.html` を開く（ローカルサーバー未応答時かつ手元に `dashboard.html` がある場合はローカル HTML へフォールバック）。
+- 既定ブラウザ（Chrome・Safari・Arc 等）にその案件のダッシュボードタブが既に開いている場合は新しいタブを増やさず既存タブへ戻り、戻った瞬間に最新状態を再読み込みする。
 
 - ループの起動時・区切りを終えるたび、`queue-edit end` / `insert` で `queue.md` を書き換えたときにも裏で作り直す（dashboard.json がある案件だけ）。開いたページは5分ごとに読み直す
 - 一番上の「いま」と下の「queue：次にやる」「止めたもの」・queue 件数 KPI・「ループの区切りごと」と放置ループの回数・時間・実額 KPI（usage.tsv の集計は `dashboard/loop_usage.py` が build.py と now.py の単一ソース）は、ループが待つたび（20秒ごと）に書く `dashboard-now.js`（`dashboard/now.py`）を30秒ごとに読み直して同じソース（`dashboard/queue_view.py`）から描く。レーンごとの項目・状態・最後に話したこと・直近の動きも出る

@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""agent-relay 通知ヘルパー（クリックで関連ダッシュボードへ戻る macOS 通知・Python 3.9 互換）。
+
+サブコマンド：
+  relay-notify install   [--home <H>] [--app <PATH>] [--no-authorize]
+  relay-notify uninstall [--home <H>] [--app <PATH>]
+  relay-notify status    [--home <H>] [--app <PATH>]
+  relay-notify send      --project <P> --message <M> [--home <H>] [--url <U>] [--app <PATH>]
+  relay-notify test      [--project <P>] [--home <H>] [--message <M>] [--app <PATH>]
+  relay-notify url       [--project <P>] [--home <H>]
+"""
+import argparse
+import hashlib
+import os
+import pathlib
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+NOTIFIER_SWIFT = REPO_ROOT / "notifier" / "AgentRelayNotifier.swift"
+DASHBOARD_DIR = REPO_ROOT / "dashboard"
+
+DASHBOARD_DEFAULT_PORT = 18790
+DASHBOARD_DEFAULT_LABEL = "jp.agent-relay.dashboard"
+NOTIFIER_BUNDLE_ID = "jp.agent-relay.notifier"
+NOTIFIER_APP_NAME = "AgentRelayNotifier.app"
+NOTIFIER_EXEC_NAME = "AgentRelayNotifier"
+
+
+def is_valid_project_name(name):
+    if not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name or "\n" in name or "\r" in name:
+        return False
+    if name.startswith(".") or name.startswith("-"):
+        return False
+    return True
+
+
+def _dashboard_plist_path(env=None):
+    e = env if env is not None else os.environ
+    la_dir = (e.get("AGENT_RELAY_LAUNCH_AGENTS_DIR") or "").strip()
+    if not la_dir:
+        la_dir = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+    label = (e.get("AGENT_RELAY_DASHBOARD_LABEL") or DASHBOARD_DEFAULT_LABEL).strip() or DASHBOARD_DEFAULT_LABEL
+    return os.path.join(la_dir, f"{label}.plist")
+
+
+def _sanitize_http_url(raw):
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s or "\n" in s or "\r" in s or "\x00" in s:
+        return None
+    p = urllib.parse.urlsplit(s)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return None
+    return s
+
+
+def _sanitize_http_base_url(raw):
+    s = _sanitize_http_url(raw)
+    return s.rstrip("/") if s else None
+
+
+def resolve_dashboard_base_url(env=None):
+    """ダッシュボードサーバーのベース URL を決める。
+
+    優先順位：
+      1. AGENT_RELAY_DASHBOARD_URL
+      2. AGENT_RELAY_DASHBOARD_PORT -> http://127.0.0.1:<port>
+      3. 登録済み LaunchAgent plist の LOCALOPS_URL
+      4. 既定 http://127.0.0.1:18790
+    """
+    e = env if env is not None else os.environ
+
+    env_url = _sanitize_http_base_url(e.get("AGENT_RELAY_DASHBOARD_URL"))
+    if env_url:
+        return env_url
+
+    env_port = (e.get("AGENT_RELAY_DASHBOARD_PORT") or "").strip()
+    if env_port.isdigit() and 1 <= int(env_port) <= 65535:
+        return f"http://127.0.0.1:{int(env_port)}"
+
+    plist_path = _dashboard_plist_path(e)
+    if os.path.isfile(plist_path):
+        try:
+            with open(plist_path, "rb") as f:
+                pl = plistlib.load(f)
+            ev = pl.get("EnvironmentVariables") or {}
+            plist_url = _sanitize_http_base_url(ev.get("LOCALOPS_URL"))
+            if plist_url:
+                return plist_url
+        except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
+            pass
+
+    return f"http://127.0.0.1:{DASHBOARD_DEFAULT_PORT}"
+
+
+def project_dashboard_url(project=None, base_url=None, env=None):
+    base = _sanitize_http_base_url(base_url) or resolve_dashboard_base_url(env)
+    if project and is_valid_project_name(project):
+        return f"{base}/project/{urllib.parse.quote(project, safe='')}/dashboard.html"
+    return f"{base}/"
+
+
+def project_fallback_file_url(home_dir, project):
+    if not home_dir or not project or not is_valid_project_name(project):
+        return None
+    norm_home = os.path.realpath(os.path.expanduser(home_dir))
+    cand = os.path.realpath(os.path.join(norm_home, project, "dashboard.html"))
+    proj_dir = os.path.dirname(cand)
+    if os.path.dirname(proj_dir) != norm_home:
+        return None
+    if not os.path.isfile(cand):
+        return None
+    return pathlib.Path(cand).as_uri()
+
+
+def resolve_notifier_app_path(home_dir, explicit_app=None, env=None):
+    e = env if env is not None else os.environ
+    if explicit_app:
+        return os.path.realpath(os.path.expanduser(explicit_app))
+    env_app = (e.get("AGENT_RELAY_NOTIFIER_APP") or "").strip()
+    if env_app:
+        return os.path.realpath(os.path.expanduser(env_app))
+    norm_home = os.path.realpath(os.path.expanduser(home_dir))
+    return os.path.join(norm_home, ".notifier", NOTIFIER_APP_NAME)
+
+
+def notifier_binary_path(app_path):
+    return os.path.join(app_path, "Contents", "MacOS", NOTIFIER_EXEC_NAME)
+
+
+def source_fingerprint():
+    h = hashlib.sha256()
+    if NOTIFIER_SWIFT.is_file():
+        h.update(NOTIFIER_SWIFT.read_bytes())
+    fav = DASHBOARD_DIR / "favicon.py"
+    if fav.is_file():
+        h.update(fav.read_bytes())
+    return h.hexdigest()
+
+
+def build_icns_bytes():
+    """dashboard/favicon.py のリレー循環アイコンから純 Python で macOS .icns を生成する。"""
+    if str(DASHBOARD_DIR) not in sys.path:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+    import favicon  # noqa: E402
+
+    # icp6=64x64 PNG, ic07=128x128 PNG, ic08=256x256 PNG
+    chunks = bytearray()
+    for ostype, size in ((b"icp6", 64), (b"ic07", 128), (b"ic08", 256)):
+        png = favicon._render_base_png(size)
+        chunks.extend(ostype)
+        chunks.extend(struct.pack(">I", 8 + len(png)))
+        chunks.extend(png)
+    return b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks)
+
+
+def build_info_plist_bytes():
+    info = {
+        "CFBundleDevelopmentRegion": "ja",
+        "CFBundleDisplayName": "Agent Relay",
+        "CFBundleExecutable": NOTIFIER_EXEC_NAME,
+        "CFBundleIconFile": "AppIcon",
+        "CFBundleIdentifier": NOTIFIER_BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Agent Relay",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "12.0",
+        "LSUIElement": True,
+        "NSAppleEventsUsageDescription": (
+            "すでに開いている Agent Relay ダッシュボードのタブへ戻るためにブラウザのタブを確認します。"
+            "許可しない場合は新しいタブで開きます。"
+        ),
+    }
+    return plistlib.dumps(info, fmt=plistlib.FMT_XML)
+
+
+def is_installed_up_to_date(app_path):
+    binary = notifier_binary_path(app_path)
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        return False
+    fp_file = pathlib.Path(app_path) / "Contents" / "Resources" / "source.sha256"
+    if not fp_file.is_file():
+        return False
+    return fp_file.read_text(encoding="utf-8", errors="replace").strip() == source_fingerprint()
+
+
+def install_notifier_app(app_path, authorize=True, force=False):
+    if sys.platform != "darwin":
+        return False, "macOS 以外ではネイティブ通知アプリを作成できません（osascript 非対応環境）"
+    if not NOTIFIER_SWIFT.is_file():
+        return False, f"ソースが見つかりません：{NOTIFIER_SWIFT}"
+
+    app_dir = pathlib.Path(app_path)
+    need_build = force or not is_installed_up_to_date(app_path)
+    if need_build:
+        swiftc = shutil.which("swiftc")
+        if not swiftc:
+            return False, "swiftc が見つかりません（Xcode Command Line Tools が必要です：xcode-select --install）"
+
+        app_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix="agent-relay-notifier-") as td:
+            td_path = pathlib.Path(td)
+            stage_app = td_path / NOTIFIER_APP_NAME
+            macos_dir = stage_app / "Contents" / "MacOS"
+            res_dir = stage_app / "Contents" / "Resources"
+            mod_cache = td_path / "module-cache"
+            macos_dir.mkdir(parents=True)
+            res_dir.mkdir(parents=True)
+            mod_cache.mkdir(parents=True)
+
+            bin_out = macos_dir / NOTIFIER_EXEC_NAME
+            env = dict(os.environ)
+            env["CLANG_MODULE_CACHE_PATH"] = str(mod_cache)
+            env["TMPDIR"] = str(td_path)
+
+            compile_res = subprocess.run(
+                [
+                    swiftc,
+                    "-O",
+                    "-module-cache-path", str(mod_cache),
+                    "-framework", "AppKit",
+                    "-framework", "UserNotifications",
+                    str(NOTIFIER_SWIFT),
+                    "-o", str(bin_out),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+            if compile_res.returncode != 0:
+                err = (compile_res.stderr or compile_res.stdout).strip()
+                return False, f"swiftc コンパイル失敗：{err}"
+
+            bin_out.chmod(0o755)
+            (stage_app / "Contents" / "Info.plist").write_bytes(build_info_plist_bytes())
+            (res_dir / "AppIcon.icns").write_bytes(build_icns_bytes())
+            (res_dir / "source.sha256").write_text(source_fingerprint() + "\n", encoding="utf-8")
+
+            codesign = shutil.which("codesign") or "/usr/bin/codesign"
+            if os.path.isfile(codesign):
+                cs = subprocess.run(
+                    [codesign, "--force", "--deep", "--sign", "-", str(stage_app)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
+                if cs.returncode != 0:
+                    err = (cs.stderr or cs.stdout).strip()
+                    return False, f"codesign 失敗：{err}"
+
+            # 既存 .app と安全に差し替え
+            backup = None
+            if app_dir.exists() or app_dir.is_symlink():
+                backup = app_dir.parent / f".{app_dir.name}.old.{os.getpid()}"
+                if backup.exists():
+                    shutil.rmtree(backup)
+                os.replace(str(app_dir), str(backup))
+            try:
+                shutil.copytree(str(stage_app), str(app_dir), symlinks=True)
+            except Exception:
+                if backup and backup.exists() and not app_dir.exists():
+                    os.replace(str(backup), str(app_dir))
+                raise
+            if backup and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+
+        # LaunchServices へ登録（通知クリック時に macOS がこの .app を見つけられるようにする）
+        lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        if os.path.isfile(lsregister):
+            try:
+                subprocess.run(
+                    [lsregister, "-f", str(app_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    auth_status = None
+    if authorize:
+        try:
+            ar = subprocess.run(
+                [notifier_binary_path(str(app_dir)), "--authorize"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            auth_status = (ar.stdout or "").strip() or (f"rc={ar.returncode}")
+        except (OSError, subprocess.SubprocessError) as ex:
+            auth_status = f"未確認（{ex}）"
+
+    return True, auth_status
+
+
+def send_osascript_fallback(project, message):
+    osa = shutil.which("osascript") or "/usr/bin/osascript"
+    if not (osa and os.path.isfile(osa)):
+        return False
+    try:
+        r = subprocess.run(
+            [
+                osa,
+                "-e", "on run argv",
+                "-e", 'display notification (item 2 of argv) with title ("agent-relay " & (item 1 of argv))',
+                "-e", "end run",
+                "--", project or "", message or "",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def send_notification(home_dir, project, message, url=None, app_path=None):
+    resolved_app = resolve_notifier_app_path(home_dir, explicit_app=app_path)
+    binary = notifier_binary_path(resolved_app)
+    target_url = _sanitize_http_url(url) if url else project_dashboard_url(project)
+    if not target_url:
+        target_url = project_dashboard_url(project)
+
+    fallback_file = project_fallback_file_url(home_dir, project)
+
+    if os.path.isfile(binary) and os.access(binary, os.X_OK):
+        title = f"agent-relay {project}" if project else "agent-relay"
+        cmd = [
+            binary,
+            "--post",
+            "--title", title,
+            "--body", message or "",
+            "--url", target_url,
+        ]
+        if project:
+            cmd.extend(["--project", project])
+        if fallback_file:
+            cmd.extend(["--fallback-url", fallback_file])
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                return True, "notifier"
+            if res.returncode == 3:
+                # ユーザーがシステム設定で通知を拒否している場合は Script Editor 通知へ落とさない
+                return False, "denied"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    ok = send_osascript_fallback(project, message)
+    return ok, "osascript"
+
+
+def cmd_install(args):
+    app_path = resolve_notifier_app_path(args.home, explicit_app=args.app)
+    ok, info = install_notifier_app(app_path, authorize=not args.no_authorize, force=args.force)
+    if not ok:
+        print(f"エラー：{info}", file=sys.stderr)
+        return 1
+    print(f"通知アプリをインストールしました：{app_path}")
+    print(f"  遷移先ベース URL：{resolve_dashboard_base_url()}")
+    if info is not None:
+        print(f"  通知の許可状態：{info}")
+        if info == "denied":
+            print("  ヒント：システム設定 → 通知 → Agent Relay で通知を許可してください。")
+    return 0
+
+
+def cmd_uninstall(args):
+    app_path = resolve_notifier_app_path(args.home, explicit_app=args.app)
+    p = pathlib.Path(app_path)
+    if p.name != NOTIFIER_APP_NAME:
+        print(f"エラー：安全のため {NOTIFIER_APP_NAME} 以外は削除しません：{app_path}", file=sys.stderr)
+        return 2
+    if p.exists():
+        shutil.rmtree(p)
+        print(f"通知アプリを削除しました：{app_path}")
+    else:
+        print(f"通知アプリは未インストールです：{app_path}")
+    return 0
+
+
+def cmd_status(args):
+    app_path = resolve_notifier_app_path(args.home, explicit_app=args.app)
+    binary = notifier_binary_path(app_path)
+    installed = os.path.isfile(binary) and os.access(binary, os.X_OK)
+    up_to_date = False
+    auth_status = "-"
+    if installed:
+        fp_file = pathlib.Path(app_path) / "Contents" / "Resources" / "source.sha256"
+        if fp_file.is_file():
+            up_to_date = fp_file.read_text(encoding="utf-8", errors="replace").strip() == source_fingerprint()
+        try:
+            r = subprocess.run([binary, "--check"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                auth_status = r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            auth_status = "unknown"
+
+    print(f"通知アプリ：{app_path}（{'導入済み' if installed else '未導入'}）")
+    if installed:
+        print(f"  最新ソース一致：{'はい' if up_to_date else 'いいえ（agent-relay notifier install で更新可）'}")
+        print(f"  通知の許可状態：{auth_status}")
+    else:
+        print("  現在のフォールバック：osascript（クリック時は Script Editor が開きます）")
+        print("  導入方法：agent-relay notifier install")
+    print(f"  遷移先ベース URL：{resolve_dashboard_base_url()}")
+    return 0
+
+
+def cmd_send(args):
+    send_notification(
+        args.home,
+        args.project,
+        args.message,
+        url=args.url,
+        app_path=args.app,
+    )
+    return 0
+
+
+def cmd_test(args):
+    proj = args.project
+    url = project_dashboard_url(proj)
+    msg = args.message or (
+        f"テスト通知：クリックすると {proj} のダッシュボードへ戻ります"
+        if proj else
+        "テスト通知：クリックするとダッシュボードへ戻ります"
+    )
+    ok, via = send_notification(args.home, proj or "", msg, url=url, app_path=args.app)
+    print(f"送信経路：{via}（{'成功' if ok else '失敗'}）")
+    print(f"遷移先 URL：{url}")
+    if via == "osascript":
+        print("注意：通知アプリが未導入のため osascript にフォールバックしました。`agent-relay notifier install` を実行してください。")
+    elif via == "denied":
+        print("注意：macOS の通知が拒否されています。システム設定 → 通知 → Agent Relay を確認してください。")
+    return 0 if ok else 1
+
+
+def cmd_url(args):
+    print(project_dashboard_url(args.project))
+    return 0
+
+
+def main(argv=None):
+    default_home = os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay"))
+    parser = argparse.ArgumentParser(description="agent-relay 通知ヘルパー")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_in = sub.add_parser("install")
+    p_in.add_argument("--home", default=default_home)
+    p_in.add_argument("--app", default=None)
+    p_in.add_argument("--no-authorize", action="store_true")
+    p_in.add_argument("--force", action="store_true")
+
+    p_un = sub.add_parser("uninstall")
+    p_un.add_argument("--home", default=default_home)
+    p_un.add_argument("--app", default=None)
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--home", default=default_home)
+    p_st.add_argument("--app", default=None)
+
+    p_send = sub.add_parser("send")
+    p_send.add_argument("--home", default=default_home)
+    p_send.add_argument("--project", default="")
+    p_send.add_argument("--message", required=True)
+    p_send.add_argument("--url", default=None)
+    p_send.add_argument("--app", default=None)
+
+    p_test = sub.add_parser("test")
+    p_test.add_argument("--home", default=default_home)
+    p_test.add_argument("--project", default=None)
+    p_test.add_argument("--message", default=None)
+    p_test.add_argument("--app", default=None)
+
+    p_url = sub.add_parser("url")
+    p_url.add_argument("--home", default=default_home)
+    p_url.add_argument("--project", default=None)
+
+    args = parser.parse_args(argv)
+    handlers = {
+        "install": cmd_install,
+        "uninstall": cmd_uninstall,
+        "status": cmd_status,
+        "send": cmd_send,
+        "test": cmd_test,
+        "url": cmd_url,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
