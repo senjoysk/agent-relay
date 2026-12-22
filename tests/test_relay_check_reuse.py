@@ -2,6 +2,10 @@
 採否基準: 同条件の lint の起動が減り、要約・show・終了値が変わらないこと。変更・不明・直近失敗・改ざんは必ず起動すること。"""
 import json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = str(ROOT/'bin/relay-check')

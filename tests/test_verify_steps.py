@@ -6,6 +6,10 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'templates'))
 from verify_steps import run_steps, verify

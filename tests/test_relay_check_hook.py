@@ -2,6 +2,10 @@
 Q03 の実例（テスト出力を直接 tail する再実行）が起動前に拒否され、誤拒否が無いことを確かめる。"""
 import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = str(ROOT/'bin/relay-check-hook')

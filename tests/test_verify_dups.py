@@ -1,6 +1,11 @@
 """合成ログで verify-dups を検証する。既知の重複だけを報告し、別worktree・別入力・条件不明は一致扱いしない。"""
 import importlib.machinery, importlib.util, tempfile, unittest
 from pathlib import Path
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 root = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader('verify_dups', str(root/'bin/verify-dups'))

@@ -2,6 +2,7 @@
 
 レーン内（agent-relay 配下）で流すと、親ループの設定が子の agent-relay に漏れ、件数上限なしの管理起動になる・
 最初の STOP で全体停止しない、などでテストが落ちる。テストは必要な値を自分で与える。
+tests/test_*.py はすべて読み込む（新しいテストも。tests/test_notifier.py が確かめる）。
 bin/relay-service の ALLOWED_PASSTHROUGH_ENV に名前を足したら、ここにも足す（tests/test_notifier.py が確かめる）。
 """
 import os

@@ -1,6 +1,10 @@
 """検証の表示（dashboard/verify_view.py）を合成ログで確認する。集計は bin/verify-dups と一致し、記録のない案件は推測値を出さない。"""
 import json, os, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root/'dashboard'))

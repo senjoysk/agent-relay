@@ -1,6 +1,10 @@
 """relay-full-test の軽量テスト（偽の ioreg と短いスタブ・一時領域のみ。実際の給電状態は読まない）。"""
 import os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 BIN = str(Path(__file__).resolve().parents[1]/'bin/relay-full-test')
 BATTERY = '  |   "ExternalConnected" = No\n  |   "AppleRawExternalConnected" = Yes\n  |   "FedDetails" = ({"FedExternalConnected"=1})\n'

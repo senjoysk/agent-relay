@@ -1,6 +1,11 @@
 """実際の取り込み関数を一時リポジトリで動かす。外部サービスは使わない。"""
 import os, subprocess as sp, tempfile, unittest, unittest.mock
 from pathlib import Path
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 class Verify(unittest.TestCase):
     def setUp(self):

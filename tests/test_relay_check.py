@@ -2,6 +2,10 @@
 Q03 相当の失敗（模擬）を、直接2回実行した場合と run＋show 2回で比べ、起動数 2→1 を実測する。"""
 import os, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 
 BIN = str(Path(__file__).resolve().parents[1]/'bin/relay-check')
 

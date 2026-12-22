@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -106,6 +107,12 @@ class NotifierUrlAndDispatchTests(unittest.TestCase):
             text = p.read_text(encoding="utf-8")
             if "import clean_env" in text:
                 self.assertTrue("import quiet_notify" in text or "AGENT_RELAY_NOTIFIER_APP" in text, p.name)
+
+    def test_every_test_drops_the_callers_settings(self):
+        """どのテストも clean_env を読み込み、呼び出し元の agent-relay の設定を持ち込まない"""
+        missing = [p.name for p in sorted((ROOT / "tests").glob("test_*.py"))
+                   if not re.search(r"^import clean_env\b", p.read_text(encoding="utf-8"), re.M)]
+        self.assertEqual(missing, [])
 
     def test_clean_env_covers_settings_passed_to_the_loop(self):
         """relay-service がループへ渡す設定は、テストの冒頭（clean_env）で外れる"""

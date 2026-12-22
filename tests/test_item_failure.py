@@ -13,6 +13,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外す）
+import quiet_notify  # noqa: E402,F401  （本物の通知を出さない）
 import test_idle_watch as iw  # noqa: E402（環境変数を除き、本物の通知を止める）
 
 wait_for = iw.wait_for
