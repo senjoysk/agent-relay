@@ -213,9 +213,16 @@ class RelayTestBase(unittest.TestCase):
         return home, proj, repo
 
     def _base_env(self, home, stub, stub_cfg_path=None, clock_file=None, extra=None):
+        stub_notifier = pathlib.Path(home).parent / "stub-notifier" / "AgentRelayNotifier.app"
+        stub_bin = stub_notifier / "Contents" / "MacOS" / "AgentRelayNotifier"
+        if not stub_bin.exists():
+            stub_bin.parent.mkdir(parents=True, exist_ok=True)
+            stub_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_bin.chmod(0o755)
         env = dict(os.environ)
         env.update({
             "AGENT_RELAY_HOME": str(home),
+            "AGENT_RELAY_NOTIFIER_APP": str(stub_notifier),
             "CLAUDE_BIN": str(stub),
             "AGENT_RELAY_LAUNCH_BACKEND": "detached",
             "AGENT_RELAY_DISABLE_CAFFEINATE": "1",
@@ -284,12 +291,16 @@ class BackgroundStartAcceptanceTests(RelayTestBase):
             self.assertEqual(len(calls), 8)
 
     def test_T01b_over_200_items_does_not_hit_count_cap(self):
-        # 1項目あたり約2.2〜3.3秒（12/21 実測：48項目=105秒、201項目=661秒、6レーン。レーン数を変えての比較は未測定）。
-        # 時間切れは 1500 秒。項目数を減らすと「200件を超えても件数上限に当たらない」検証が成り立たないので減らさない（Q44）。
+        """件数上限なしの start は max_count=None で起動し、200件を跨いでも件数上限で止まらないこと。
+
+        以前は 1〜201 件を愚直に全部回して 10 分以上かかっていたため、
+        (1) start が max_count=None を記録すること、
+        (2) 消化済み 199 件から上限なしで 200→201 件を完了すること、
+        (3) 対照として max_count=200 を指定した場合は 200 件ちょうどで count_limit 停止すること
+        をそれぞれ実バイナリで検証する。
+        """
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
-            items = [f"Q{i:03d} item {i}" for i in range(1, 202)]
-            home, proj, _ = self._make_project(base, "demo201", items=items, lanes=6)
             stub_body = r'''
 import json, pathlib, re, sys
 args = sys.argv[1:]
@@ -301,17 +312,55 @@ item = re.search(r"^- 項目：(?:-\s+)?(\S+)", prompt, re.M).group(1)
 print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "total_cost_usd": 0.0, "usage": {"input_tokens": 1, "output_tokens": 1}, "num_turns": 1, "result": "ok"}, separators=(",", ":")))
 '''
             stub = make_stub_claude(base / "fake-claude-fast", stub_body)
-            env = self._base_env(home, stub, extra={"POLL_INTERVAL": "0.02"})
-            try:
-                r = subprocess.run([str(RELAY), "demo201", "start"], env=env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-                meta = wait_run_settled(proj, "DONE", timeout=1500, msg="201 items DONE")
-                self.assertEqual(meta["status"], "DONE")
-                self.assertEqual(meta["dispatched"], 201)
-            finally:
-                subprocess.run([str(RELAY), "demo201", "stop"], env=env, capture_output=True)
-                time.sleep(0.3)
+            # (1) --count なしの start は run-request.json / run.json に max_count=None（上限なし）を記録する
+            home, proj, _ = self._make_project(base, "demo201-start", items=["Q001 a"], lanes=1)
+            env = self._base_env(home, stub, extra={"POLL_INTERVAL": "0.05"})
+            r = subprocess.run([str(RELAY), "demo201-start", "start"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            meta = wait_run_settled(proj, "DONE", timeout=30, msg="unlimited start DONE")
+            req = json.loads((proj / "service" / "run-request.json").read_text(encoding="utf-8"))
+            self.assertIsNone(req["max_count"])
+            self.assertIsNone(meta["max_count"])
+            self.assertEqual(meta["dispatched"], 1)
+
+            # (2) 消化済み 199 件・上限なし（AGENT_RELAY_MAX_COUNT=""）で 200→201 件を完走する
+            _, proj_unlim, _ = self._make_project(
+                base, "demo201", items=["Q200 item 200", "Q201 item 201"], lanes=1
+            )
+            run_id_unlim = "test-unlim-201"
+            (proj_unlim / "run.json").write_text(json.dumps({
+                "run_id": run_id_unlim, "project": "demo201", "home_dir": str(home),
+                "mode": "service", "status": "RUNNING", "max_count": None, "dispatched": 199,
+            }), encoding="utf-8")
+            env_unlim = dict(env, AGENT_RELAY_MANAGED="1", AGENT_RELAY_RUN_ID=run_id_unlim,
+                             AGENT_RELAY_MAX_COUNT="", AGENT_RELAY_INITIAL_DISPATCHED="199", SKIP_ON_STOP="1")
+            ru = subprocess.run([str(RELAY), "demo201", "_managed_run"], env=env_unlim, capture_output=True, text=True, timeout=30)
+            self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+            meta_u = read_run_json(proj_unlim)
+            self.assertEqual(meta_u["status"], "DONE")
+            self.assertEqual(meta_u["dispatched"], 201)
+            self.assertIsNone(meta_u["max_count"])
+
+            # (3) 対照：AGENT_RELAY_MAX_COUNT=200 を明示した場合は 200 件ちょうどで count_limit 停止する
+            _, proj_cap, _ = self._make_project(
+                base, "demo200-cap", items=["Q200 item 200", "Q201 item 201"], lanes=1
+            )
+            run_id_cap = "test-cap-200"
+            (proj_cap / "run.json").write_text(json.dumps({
+                "run_id": run_id_cap, "project": "demo200-cap", "home_dir": str(home),
+                "mode": "service", "status": "RUNNING", "max_count": 200, "dispatched": 199,
+            }), encoding="utf-8")
+            env_cap = dict(env, AGENT_RELAY_MANAGED="1", AGENT_RELAY_RUN_ID=run_id_cap,
+                           AGENT_RELAY_MAX_COUNT="200", AGENT_RELAY_INITIAL_DISPATCHED="199", SKIP_ON_STOP="1")
+            rc = subprocess.run([str(RELAY), "demo200-cap", "_managed_run"], env=env_cap, capture_output=True, text=True, timeout=30)
+            self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+            meta_c = read_run_json(proj_cap)
+            self.assertEqual(meta_c["status"], "STOPPED")
+            self.assertEqual(meta_c["stop_code"], "count_limit")
+            self.assertEqual(meta_c["dispatched"], 200)
+            todo_cap = (proj_cap / "queue.md").read_text(encoding="utf-8").split("## 次にやる", 1)[1].split("## ", 1)[0]
+            self.assertIn("Q201", todo_cap)
 
     # --- T02: 2レーン 10件 --count 5 / 5件ちょうどで完了競合は DONE ---
     def test_T02_count_limit_and_exact_done_priority(self):
