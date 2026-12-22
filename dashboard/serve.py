@@ -28,6 +28,7 @@ if HERE not in sys.path:
 
 import now as relay_now  # noqa: E402
 import favicon  # noqa: E402
+import queue_events  # noqa: E402
 
 e = html.escape
 DEFAULT_HOST = "127.0.0.1"
@@ -202,6 +203,7 @@ small{{color:#59636e}} a{{color:#0969da}}
 {(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}</p>
 <p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
 {diag_html}<h2>レーン</h2>{lanes_html}
+<h2>queue の最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
 </body></html>"""

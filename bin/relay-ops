@@ -21,6 +21,8 @@
 import collections
 import datetime
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -66,6 +68,27 @@ def read_text(path, default=""):
         return pathlib.Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
         return default
+
+
+def queue_changed(d, before, after, by, item=""):
+    """queue.md を書き換えたら、直後にロックの中で必ず呼ぶ。変化を記録し（通知はロックを放したあと取りまとめ側が出す）、
+    この書き換えの変化を返す。記録の失敗で更新を止めない。番号の払い出しだけの書き換えでは呼ばなくてよい。"""
+    try:
+        return _queue_events().record(d, before, after, by, item)
+    except Exception as e:
+        print(f"queue の変更の履歴を残せなかった（{type(e).__name__}。queue.md は更新した）", file=sys.stderr)
+        return {}
+
+
+def _queue_events():
+    loader = importlib.machinery.SourceFileLoader("relay_queue_events", str(pathlib.Path(__file__).resolve().with_name("relay-queue-events")))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = old
+    return module
 
 
 def sha256_text(text):
@@ -1199,6 +1222,7 @@ def cmd_queue_optimize(argv):
     except OSError as e:
         print(f"書けなかったので変えていない（{type(e).__name__}）", file=sys.stderr)
         return 2
+    queue_changed(d, q_text, after_text, "optimize")
     print("queue.md を並べ替えた")
     return 0
 
@@ -2110,6 +2134,16 @@ def _hold_additions(base, raw_new, raw_notes, errors, running, allowed_groups, i
     return text, note_issues, moved
 
 
+def _queue_note(change, told):
+    """区切りの後始末で足した項目と、まだ通知の文に出ていない「止めたもの」の番号を1行にする。なければ空。"""
+    added = change.get("top", []) + change.get("added", [])
+    held = [i for i in change.get("held", []) if i not in told]
+    parts = [f"新しく {_queue_events().names(added, 5)} を追加"] if added else []
+    if held:
+        parts.append(f"{'・'.join(held)} を「止めたもの」に置いた")
+    return "。".join(parts) + ("\n" if parts else "")
+
+
 def cmd_finish_lane(argv):
     if len(argv) < 3:
         sys.exit(2)
@@ -2127,8 +2161,9 @@ def cmd_finish_lane(argv):
     append_handover(d, state_text)
 
     q_path = d / "queue.md"
-    q_text = read_text(q_path)
+    q_text = before_text = read_text(q_path)
     warnings = []
+    change, told = {}, set()      # told＝警告の文に番号が出る「止めたもの」
 
     if kind in ("continue", "done", "approve_halt", "approve_skip"):
         raw_done = read_text(lane_dir / "done.md")
@@ -2182,6 +2217,7 @@ def cmd_finish_lane(argv):
                 base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
             )
             q_text = skip_self(q_text)
+            told.update(stopped)
             tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
             msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
             warnings.append(msg)
@@ -2192,6 +2228,7 @@ def cmd_finish_lane(argv):
                 joined_ids = "・".join(info["held"])
                 prefix = f"要承認 {item} が足した" if item else "要承認が足した"
                 warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
+                told.update(info["held"])
         for rej in info["rejected"]:
             append_handover_lines(d, [f"NEW（形式外）：{rej}"])
             warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
@@ -2212,6 +2249,7 @@ def cmd_finish_lane(argv):
 
         if q_path.exists() or q_text:
             atomic_write(q_path, q_text)
+            change = queue_changed(d, before_text, q_text, "finish", item)
 
         append_decisions(d, raw_dec)
         append_handoff(memory_index, raw_handoff)
@@ -2229,6 +2267,13 @@ def cmd_finish_lane(argv):
             new_q = skip_item_in_queue(q_text, item, why)
             if new_q != q_text:
                 atomic_write(q_path, new_q)
+                change = queue_changed(d, before_text, new_q, "finish", item)
+
+    # 取りまとめが「終わった」「止まった」の通知に添える（別の通知にはしない。同じ番号を2度言わない）
+    first = (state_text.splitlines() or [""])[0]
+    if first.startswith("STOP"):      # 通知の文に入るのは止まったときの理由だけ
+        told.update(re.findall(r"Q\d+", first))
+    atomic_write(lane_dir / "queue_note", _queue_note(change, told))
 
     if warnings:
         existing_w = read_text(lane_dir / "warnings")
@@ -2462,6 +2507,7 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
         if rejected(edit_text):
             return 3
         atomic_write(q_path, edit_text)
+        queue_changed(d, cur_text, edit_text, "edit")
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
         print("queue.md を更新した")
         return 0
@@ -2476,6 +2522,7 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
         if rejected(res.stdout):
             return 3
         atomic_write(q_path, res.stdout)
+        queue_changed(d, cur_text, res.stdout, "edit")
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
         print("begin からの変更とマージして queue.md を更新した")
         return 0

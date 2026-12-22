@@ -16,6 +16,7 @@ import sys
 from cost import estimate
 import now as relay_now
 import loop_usage
+import queue_events
 import queue_view
 import verify_view
 import efficiency_view
@@ -362,7 +363,15 @@ function renderNow(){{
   if(Array.isArray(d.queue_stopped)) renderQueueList(document.getElementById('queue-stopped'),d.queue_stopped);
   if(typeof d.queue_done_count==='number') setKpi('kpi-queue-done',d.queue_done_count);
   if(typeof d.inbox_count==='number') setKpi('kpi-inbox',d.inbox_count);
+  renderQueueEvents(d.queue_events);
   renderLoopUsage(d);
+}}
+// queue_events.html_of（Python）と同じ形
+function renderQueueEvents(q){{
+  const el=document.getElementById('queue-events');
+  if(!el||!q||!Array.isArray(q.rows)) return;
+  el.innerHTML=(q.note?'<p><small>'+esc(q.note)+'</small></p>':'')
+    +(q.rows.length?'<ul>'+q.rows.map(r=>'<li><small>'+esc(r.at)+'　'+esc(r.by)+'</small>　'+esc(r.text)+'</li>').join('')+'</ul>':'');
 }}
 let _lastLoadNowAt=0;
 function loadNow(){{
@@ -434,6 +443,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 {verify_view.render(relay_dir)}
 {efficiency_view.render(relay_dir)}
 <h2>いま</h2><div class="now"></div>
+<h2>queue の最近の変化（新しい順・{queue_events.LIMIT}件まで）</h2><div id="queue-events">{queue_events.html_of(queue_events.recent(relay_dir))}</div>
 <h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>
 <h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul>
 </body></html>'''

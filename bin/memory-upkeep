@@ -61,6 +61,7 @@ def add_item(queue, item_for):
     tmp = queue.with_name(".queue.md.new")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, queue)
+    ops.queue_changed(queue.parent, before, text, "upkeep")
     return q
 
 

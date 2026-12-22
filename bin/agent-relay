@@ -45,6 +45,7 @@
 #                           REVIEW_PROMPT_FILE=・REVIEW_TIMEOUT=（無進捗秒。既定 600）・
 #                           QUEUE_ADVICE=（1 で、必要なときだけ Claude に queue の直し方を提案させる。既定 0）・QUEUE_ADVICE_IDLE_MIN=（既定 10 分）・
 #                           QUEUE_ADVICE_ADD_COUNT=（既定 5 件）・QUEUE_ADVICE_TIMEOUT=（既定 900 秒）・QUEUE_ADVICE_MODEL=（既定 opus）・
+#                           QUEUE_NOTIFY=（0 で、キューの通常の変更の通知を出さない。既定 1。承認待ち・保留が増えた通知は止めない）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
 #                           INVENTORY_EVERY=（この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す。0 で足さない）
@@ -63,6 +64,7 @@ REV="$SCRIPT_DIR/relay-review"
 SVC="$SCRIPT_DIR/relay-service"
 NOTIFY="$SCRIPT_DIR/relay-notify"
 ADV="$SCRIPT_DIR/relay-advice"
+QEV="$SCRIPT_DIR/relay-queue-events"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -245,6 +247,7 @@ COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
 RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run npm run lint の成功結果の再利用を許す（lint に副作用がなく、入力IDが完全な入力を表すと案件が保証するときだけ）
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
+QUEUE_NOTIFY=1
 QUEUE_ADVICE=0; QUEUE_ADVICE_IDLE_MIN=10; QUEUE_ADVICE_ADD_COUNT=5; QUEUE_ADVICE_TIMEOUT=900; QUEUE_ADVICE_MODEL=opus
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
@@ -270,7 +273,31 @@ if [ "${1:-}" = "queue-check" ]; then
   "$OPS" queue-check "$DIR" "$@"
   exit $?
 fi
-# queue-optimize も queue.md 以外は書かない。--apply だけロックの中で読み直して計算する
+# ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
+# ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す。
+# 先に処理効率の集計（relay-efficiency・新規分だけ・失敗しても続ける）を更新してから描く
+refresh_dashboard() {
+  [ -f "$DIR/dashboard.json" ] || return 0
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 -I "$SCRIPT_DIR/relay-efficiency" update "$DIR/log" >/dev/null 2>&1; python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null >/dev/null 2>&1 &!
+  return 0
+}
+
+# キューの変化の通知を裏で出す（記録は queue.md を書いた relay-ops がロックの中で済ませている。ロックを放してから呼ぶ）。
+# 続いた変更を10秒まとめるので、終わりを待たない。出すものがなければすぐ終わる。待つのは案件ごとに1つだけ
+queue_flush() {
+  local off=()
+  [ "$QUEUE_NOTIFY" = 0 ] && off=(--off)
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; exec "$QEV" flush "$DIR" "${off[@]}" ) </dev/null >/dev/null 2>&1 &!
+  return 0
+}
+
+# 直接編集（queue-edit などを通らない変更）を探して記録し、まだ出していない通知があれば出す。失敗しても配分は続ける
+queue_observe() {
+  [ "$("$QEV" observe "$DIR" "$@" 2>/dev/null)" = send ] && queue_flush
+  return 0
+}
+
+# queue-optimize は queue.md と変更の履歴以外は書かない。--apply だけロックの中で読み直して計算する
 if [ "${1:-}" = "queue-optimize" ]; then
   shift
   [ $# -le 1 ] || { echo "使い方：agent-relay $NAME queue-optimize [--dry-run|--apply]" >&2; exit 2; }
@@ -279,6 +306,10 @@ if [ "${1:-}" = "queue-optimize" ]; then
     --apply)
       with_lock "$DIR/lock" "$OPS" queue-optimize "$DIR" "$LANES" --apply
       rc=$?
+      if [ "$rc" -eq 0 ]; then
+        queue_flush
+        refresh_dashboard
+      fi
       exit $rc ;;
     *) echo "使い方：agent-relay $NAME queue-optimize [--dry-run|--apply]" >&2; exit 2 ;;
   esac
@@ -301,15 +332,6 @@ fi
 STATE=$DIR/state
 STOPFLAG=$DIR/stop
 mkdir -p "$DIR/log"
-
-# ダッシュボード（dashboard.json がある案件だけ）を裏で作り直す。
-# ロックの外で走らせ、終わりを待たない。失敗は止めず、dashboard.err に残す。
-# 先に処理効率の集計（relay-efficiency・新規分だけ・失敗しても続ける）を更新してから描く
-refresh_dashboard() {
-  [ -f "$DIR/dashboard.json" ] || return 0
-  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 -I "$SCRIPT_DIR/relay-efficiency" update "$DIR/log" >/dev/null 2>&1; python3 "$SCRIPT_DIR/../dashboard/build.py" "$NAME" >/dev/null 2>"$DIR/dashboard.err" && rm -f "$DIR/dashboard.err" ) </dev/null &!
-  return 0
-}
 
 counter_repo_max() {
   local cname=$1 max_cmd repo_max=0
@@ -416,6 +438,7 @@ case "${1:-}" in
               notify_osascript "$NAME" "$qe_line" ;;
           esac
         done <<< "$qe_out"
+        queue_flush
         refresh_dashboard
       fi
       exit "$rc"
@@ -423,6 +446,7 @@ case "${1:-}" in
     with_lock "$DIR/lock" "$OPS" queue-edit "$DIR" "$@"
     rc=$?
     if [ "$rc" -eq 0 ] && [ "${1:-}" = "end" ]; then
+      queue_flush
       refresh_dashboard
     fi
     exit "$rc" ;;
@@ -986,7 +1010,7 @@ clear_lane_files() {
   for f in item line session state done.md new.md handoff phase pid fixes newnums \
            decisions.md notes.md merged stopped_ref stopped_kind leftover_ref leftover_kind \
            save_failed HOLD waiting_merge fix_priority need_verify temp_stash orig_approval \
-           saved_pub usage_recorded extra review_warn warnings upkeep_msg \
+           saved_pub usage_recorded extra review_warn warnings queue_note upkeep_msg \
            merge_fail_reason merge_fail_m merge_fail_tail verify.out verify_active fix_logs \
            review_backend review_rounds review_fix_cycles review_passed_head \
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
@@ -2160,6 +2184,7 @@ reap_lane() {
       if [ -s "$lane_dir/warnings" ]; then
         extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
       fi
+      [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
       if [ -s "$lane_dir/upkeep_msg" ]; then
         extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
       fi
@@ -2183,6 +2208,7 @@ reap_lane() {
       if [ -f "$lane_dir/HOLD" ]; then
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
@@ -2196,6 +2222,7 @@ reap_lane() {
         STOPS=$((STOPS + 1))
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_skip "$start" "$item" "$model" "$log" "$st"
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まったので次へ：${st#STOP: }$usum$extra"
@@ -2203,6 +2230,7 @@ reap_lane() {
       else
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
+        [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった：${st#STOP: }$usum$extra"
@@ -2233,6 +2261,7 @@ reap_lane() {
       elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
         with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
+        [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まったので飛ばして次へ：${st#STOP: }$usum$extra"
         clear_lane "$n"
@@ -2274,6 +2303,8 @@ reap_lane() {
         fi
       fi ;;
   esac
+  # 後始末の前に見つかった直接編集の通知（後始末の変化は、上の通知に添えてある）
+  queue_flush
   # clear_lane 完了後にロック外で再生成する（CONTINUE で queue に残る項目を実行中扱いしないため）
   run_meta_heartbeat
   refresh_dashboard
@@ -2427,6 +2458,7 @@ done
 
 MAIN_PID=$$
 echo "$MAIN_PID" > "$DIR/running.pid"
+queue_observe --startup   # 止まっていた間の直接編集は、記録だけして通知しない（前の回の後始末より先に見る）
 lane_wait_start
 
 typeset -A LANE_PID
@@ -2934,6 +2966,7 @@ while true; do
   fi
 
   lane_wait_sync
+  queue_observe
   advice_tick
 
   # 6. $DIR/state の要約と run.json を書く

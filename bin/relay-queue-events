@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""キュー（queue.md）の変化の記録と通知。Python 3.9 互換。
+
+queue.md を書き換えた処理（relay-ops・memory-upkeep）が、案件のロックの中で書いた直後に record() を呼ぶ。
+queue.md を書き換える処理を足したら、そこでも relay-ops の queue_changed() を呼ぶ（呼び忘れると「変更元不明」になる）。
+
+  relay-queue-events observe <DIR> [--startup]  … 直接編集を探して記録する。まだ出していない通知があれば send と出す
+  relay-queue-events flush   <DIR> [--off]      … まだ出していない通知を出す（ロックの外・裏で呼ぶ。--off は通常の変更を出さない）
+
+<DIR>/log/queue-events/ に置くもの（項目の本文は残さない）：
+  events.jsonl    … 変化の記録（追記だけ）
+  last.json       … 最後に記録した状態（番号・行のハッシュ・順）
+  seen.json       … 見回りで見つけた、まだ記録していない違い
+  sent-*.json     … events.jsonl のどこまで通知したか（now＝止めたものが増えた・batch＝通常の変更）。*.lock は通知を出す1つだけが持つ
+"""
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+
+NOTIFY = str(pathlib.Path(__file__).resolve().parent / "relay-notify")
+NOTIFY_SEC = 20      # relay-notify が自分で打ち切る時間（通知アプリ 8 秒＋osascript 5 秒）より長くする
+BATCH_SEC = 10       # 最初の変更からこの間に続いた変更を1つの通知にまとめる
+LOOKS = 2            # 直接編集は、続けてこの回数同じ内容を見てから記録する
+PARTIAL_LOOKS = 15   # 項目のあった見出しが消えたままのとき（ふつうは編集の途中）は、この回数まで待つ
+STARTUP_LOCK_SEC = 5
+MAX_NUMBERS = 5
+SKIP_BYTES = 65536   # 通知の対象でない記録がこれだけたまったら、読み始める位置を進める
+BLANK = "番号なし"
+_QID = re.compile(r"Q\d+")
+KINDS = {
+    "held": "を「止めたもの」へ",
+    "top": "を先頭に追加",
+    "added": "を追加",
+    "returned": "を「次にやる」へ戻した",
+    "removed": "を削除",
+    "changed": "の内容を変更",
+    "done": "を済みへ",
+}
+
+
+# --- 状態と差 ---
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _section(text, heading):
+    """節の項目を {鍵: ハッシュ} で返す。見出しがなければ None。続きの行は前の項目に含める。"""
+    m = re.search(r"^## " + heading + r"[^\n]*$", text, re.M)
+    if not m:
+        return None
+    blocks = []
+    for line in re.split(r"^## ", text[m.end():], maxsplit=1, flags=re.M)[0].splitlines():
+        if line.startswith("- "):
+            blocks.append([line.rstrip()])
+        elif blocks and line.strip():
+            blocks[-1].append(line.rstrip())
+    out = {}
+    for block in blocks:
+        tok = block[0][2:].split()
+        name = tok[0].rstrip("：:") if tok else ""
+        sha = _sha("\n".join(block))
+        key = name if _QID.fullmatch(name) else f"{BLANK}:{sha}"
+        n, base = 2, key
+        while key in out:            # 同じ番号が2つあるとき
+            key, n = f"{base}#{n}", n + 1
+        out[key] = sha
+    return out
+
+
+def state_of(text):
+    """queue.md の状態。「## 次にやる」がない（空・編集の途中）なら None。
+    「済んだもの」は番号だけを見る（文の直しと、番号のない行は変化に数えない）。"""
+    todo = _section(text, "次にやる")
+    if todo is None:
+        return None
+    stopped, done = _section(text, "止めたもの"), _section(text, "済んだもの")
+    return {"todo": list(map(list, todo.items())), "stopped": None if stopped is None else list(map(list, stopped.items())),
+            "done": None if done is None else sorted({k.split("#")[0] for k in done if not k.startswith(BLANK)})}
+
+
+def _digest(state):
+    return _sha(json.dumps([state["todo"], state["stopped"] or [], state["done"] or []], ensure_ascii=False))
+
+
+def _label(key):
+    return BLANK if key.startswith(BLANK) else key.split("#")[0]
+
+
+def diff(before, after):
+    """state_of の2つを比べ、変化を {種類: [番号]} と reordered で返す。なければ {}。"""
+    if before is None or after is None:
+        return {}
+    b_todo, a_todo = dict(before["todo"]), dict(after["todo"])
+    b_stop, a_stop = dict(before["stopped"] or []), dict(after["stopped"] or [])
+    b_done, a_done = set(before["done"] or []), set(after["done"] or [])
+    was = {**b_stop, **b_todo}
+    c = {k: [] for k in KINDS}
+    top = True
+    for k in a_todo:
+        if k in b_todo:
+            top = False
+            if a_todo[k] != b_todo[k]:
+                c["changed"].append(k)
+        elif k in b_stop or k in b_done:
+            top = False
+            c["returned"].append(k)
+        else:
+            c["top" if top else "added"].append(k)
+    for k in a_stop:
+        if k not in b_stop:
+            c["held"].append(k)
+        elif a_stop[k] != b_stop[k]:
+            c["changed"].append(k)
+    c["done"] = sorted(a_done - b_done)
+    for k in was:
+        if k not in a_todo and k not in a_stop and k not in c["done"]:
+            c["done" if k in a_done else "removed"].append(k)
+    out = {k: [_label(x) for x in v] for k, v in c.items() if v}
+    if [k for k in b_todo if k in a_todo] != [k for k in a_todo if k in b_todo]:
+        out["reordered"] = True
+    return out
+
+
+# --- 文 ---
+def names(ids, limit):
+    """番号を limit 個まで並べ、残りは「ほか n 件」。"""
+    nums = list(dict.fromkeys(i for i in ids if i != BLANK))
+    blank = sum(i == BLANK for i in ids)
+    if nums and limit <= 0:
+        return f"{len(nums) + blank} 件"
+    parts = nums[:limit] + ([f"{BLANK} {blank} 件"] if blank else [])
+    rest = len(nums) - len(nums[:limit])
+    return "・".join(parts) + (f" ほか {rest} 件" if rest else "")
+
+
+def describe(change, limit=MAX_NUMBERS):
+    parts = []
+    for kind, tail in KINDS.items():
+        ids = change.get(kind)
+        if ids:
+            head = names(ids, limit)
+            limit = max(0, limit - len({i for i in ids if i != BLANK}))
+            parts.append(f"{head}{' ' if head.endswith(tuple('0123456789')) else ''}{tail}")
+    if change.get("reordered"):
+        parts.append("並べ替えあり")
+    return "／".join(parts)
+
+
+def merge(events):
+    """続いた変化を1つにまとめる。足してすぐ消したものは言わない。止めたものへ移った分は、すぐの通知で言うので入れない。"""
+    kind_of, blank, reordered = {}, {}, False
+    for ev in events:
+        reordered = reordered or bool(ev.get("reordered"))
+        # 移動や追加より前に起きたことにできるよう、削除を先に見る（1回の変化の中では番号は重ならない）
+        for kind in ("removed", "held", "top", "added", "returned", "changed", "done"):
+            for i in ev.get(kind) or []:
+                old = kind_of.get(i)
+                if i == BLANK:
+                    if kind != "held":
+                        blank[kind] = blank.get(kind, 0) + 1
+                elif kind == "held" or (kind == "removed" and old in ("top", "added")):
+                    kind_of.pop(i, None)
+                elif kind in ("top", "added") and old == "removed":
+                    kind_of[i] = "returned"      # 本文が同じかは分からないので「変更」とは言わない
+                elif kind != "changed" or old is None:
+                    kind_of.pop(i, None)
+                    kind_of[i] = kind
+    out = {}
+    for kind in KINDS:
+        ids = [i for i, k in kind_of.items() if k == kind] + [BLANK] * blank.get(kind, 0)
+        if ids:
+            out[kind] = ids
+    if reordered:
+        out["reordered"] = True
+    return out
+
+
+# --- 置き場所 ---
+def folder_of(d):
+    return pathlib.Path(d) / "log" / "queue-events"
+
+
+def _load(path):
+    """読めない・壊れているときは None（last.json なら、今の状態から基準を取り直す）。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save(path, data):
+    tmp = path.with_name(f".{path.name}.tmp")     # 書くのはロックを持つ1つだけなので名前は決め打ち
+    tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_last(folder):
+    last = _load(folder / "last.json")
+    try:
+        _digest(last)
+        diff(last, last)
+        return last
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _parse(raw):
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _last_digest(folder):
+    """最後に記録した変化の、書き換え後の状態。記録したあと last.json を書く前に落ちた分を、もう一度数えないために見る。"""
+    try:
+        with open(folder / "events.jsonl", "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+    ev = _parse(lines[-1]) if lines else None
+    return ev.get("state") if ev else None
+
+
+def _append(folder, events):
+    path = folder / "events.jsonl"
+    with open(path, "ab+") as f:
+        end = f.seek(0, os.SEEK_END)
+        torn = False
+        if end:
+            f.seek(end - 1)
+            torn = f.read(1) != b"\n"             # 前の書き込みが途中で切れた行に続けない
+        body = "".join(json.dumps(ev, ensure_ascii=False) + "\n" for ev in events)
+        f.write((("\n" if torn else "") + body).encode("utf-8"))
+
+
+def _event(by, change, state, send, item="", startup=False):
+    now = time.time()
+    ev = {"at": datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"), "at_epoch": now, "by": by, **change,
+          "send": send, "state": _digest(state)}
+    if _QID.fullmatch(item) or item == "inbox":
+        ev["item"] = item
+    if startup:
+        ev["startup"] = True
+    return ev
+
+
+def _whole(state, last):
+    """前に項目のあった見出しがそろっているか（欠けていれば編集の途中とみなす）。"""
+    return all(state[k] is not None or not last[k] for k in ("stopped", "done"))
+
+
+def _outside(folder, last, cur):
+    """最後の記録のあとに、記録なしで起きた変化。"""
+    change = diff(last, cur)
+    return {} if change and _last_digest(folder) == _digest(cur) else change
+
+
+# --- 書き換えた処理が呼ぶ ---
+def record(d, before, after, by, item=""):
+    """queue.md を before から after に書き換えた直後に、案件のロックの中で呼ぶ。この書き換えの変化を返す。
+    前に記録した状態と before が違えば（直接編集など）、それを先に「変更元不明」として記録する。
+    区切りの後始末（finish）と棚卸し（upkeep）は、今ある通知に番号が載るので send を付けない。"""
+    b, a = state_of(before), state_of(after)
+    change = diff(b, a)
+    if not change:
+        return change       # 直接編集との差は last.json に残っているので、見回りが拾う
+    try:
+        folder = folder_of(d)
+        folder.mkdir(parents=True, exist_ok=True)
+        last = _load_last(folder)
+        whole = last is None or _whole(b, last)
+        events = []
+        if last and whole:
+            outside = _outside(folder, last, b)
+            if outside:
+                events.append(_event("unknown", outside, b, True))
+        events.append(_event(by, change, a, by not in ("finish", "upkeep"), item))
+        _append(folder, events)
+        if not whole:       # 編集の途中で消えている節は、前の状態のまま覚えておく
+            a = {k: last[k] if a[k] is None else a[k] for k in a}
+        _save(folder / "last.json", a)
+    except (OSError, ValueError) as e:
+        print(f"queue の変更の履歴を残せなかった（{type(e).__name__}。queue.md は更新した）", file=sys.stderr)
+    return change
+
+
+# --- 見回り ---
+def _lock_queue(d, wait):
+    """案件のロック（zsh の zsystem flock と同じ fcntl のロック）。ほかが持っていれば wait 秒であきらめて None。"""
+    f = open(pathlib.Path(d) / "lock", "a")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.monotonic() >= end:
+                f.close()
+                return None
+            time.sleep(0.05)
+
+
+def observe(d, startup=False):
+    folder = folder_of(d)
+    lock = _lock_queue(d, STARTUP_LOCK_SEC if startup else 0)
+    if lock is None:
+        return
+    with lock:
+        text = (pathlib.Path(d) / "queue.md").read_text(encoding="utf-8")
+        cur = state_of(text)
+        if cur is None:
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        last = _load_last(folder)
+        seen_path = folder / "seen.json"
+        change = _outside(folder, last, cur) if last else {}
+        if not change:
+            if cur != last and (last is None or _whole(cur, last)):
+                _save(folder / "last.json", cur)
+            if seen_path.exists():
+                _save(seen_path, {})
+            return
+        whole = _whole(cur, last)
+        if startup and not whole:
+            return
+        seen, sha = _load(seen_path) or {}, _sha(text)
+        looks = seen.get("looks", 0) + 1 if seen.get("text") == sha else 1
+        if looks < (1 if startup else LOOKS if whole else PARTIAL_LOOKS):
+            _save(seen_path, {"text": sha, "looks": looks})
+            return
+        _append(folder, [_event("unknown", change, cur, not startup, startup=startup)])
+        _save(folder / "last.json", cur)
+        _save(seen_path, {})
+
+
+# --- 通知 ---
+def _has(ev, kind):
+    if not ev.get("send"):
+        return False
+    return bool(ev.get("held")) if kind == "now" else any(ev.get(k) for k in (*KINDS, "reordered") if k != "held")
+
+
+def unsent(d, kind):
+    """(まだ出していない変化, 読んだ終わりの位置, 読み始めの位置)"""
+    folder = folder_of(d)
+    try:
+        with open(folder / "events.jsonl", "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = (_load(folder / f"sent-{kind}.json") or {}).get("offset", 0)
+            if not isinstance(start, int) or not 0 <= start <= size:
+                start = 0           # 記録が作り直された
+            f.seek(start)
+            data = f.read()
+    except FileNotFoundError:
+        return [], 0, 0
+    data = data[:data.rfind(b"\n") + 1]
+    events = [ev for ev in map(_parse, data.splitlines()) if ev and _has(ev, kind)]
+    return events, start + len(data), start
+
+
+def notice(events, kind):
+    unknown = [ev.get("by") == "unknown" for ev in events]
+    who = "（変更元不明）" if all(unknown) else "（変更元不明の分を含む）" if any(unknown) else ""
+    if kind == "now":
+        return f"「止めたもの」が増えた{who}：{names([i for ev in events for i in ev['held']], MAX_NUMBERS)}（人が見る）"
+    text = describe(merge(events))
+    return f"キューが変わった{who}：{text}" if text else ""
+
+
+def send(d, text):
+    """relay-notify で出す。時間切れ・停止のときは子ごと止める。"""
+    d = pathlib.Path(d)
+    proc = subprocess.Popen([NOTIFY, "send", "--home", str(d.parent), "--project", d.name, "--message", text],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc.wait(timeout=NOTIFY_SEC)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def drain(d, kind, wait, on=True):
+    """まだ出していない分を1つにまとめて出す。ほかが待っていれば任せて帰る。
+    待っている間に落ちたら出していないままなので、次の変更のときに一緒に出る。出す直前に「出した」と書く
+    （出している最中に落ちると、その1つは出ないことがある。二重には出さない）。"""
+    folder = folder_of(d)
+    while True:
+        events, end, start = unsent(d, kind)
+        if not events and end - start < SKIP_BYTES:
+            return
+        with open(folder / f"{kind}.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return              # 持っている方が、放したあとにもう一度見る
+            events, end, _ = unsent(d, kind)
+            if not events:          # 対象でない記録がたまっただけ。次から読み直さないよう、位置だけ進める
+                _save(folder / f"sent-{kind}.json", {"offset": end})
+                continue
+            if wait and on:
+                first = events[0].get("at_epoch")
+                left = first + wait - time.time() if isinstance(first, (int, float)) else 0
+                time.sleep(min(max(left, 0), wait))
+                events, end, _ = unsent(d, kind)
+            if not events:
+                continue
+            _save(folder / f"sent-{kind}.json", {"offset": end})
+            text = notice(events, kind) if on else ""
+            if text:
+                send(d, text)
+
+
+def flush(d, on=True):
+    try:
+        wait = max(0.0, float(os.environ.get("AGENT_RELAY_QUEUE_NOTIFY_SEC") or BATCH_SEC))
+    except ValueError:
+        wait = BATCH_SEC
+    drain(d, "now", 0)
+    drain(d, "batch", wait, on)
+
+
+def main(argv):
+    if len(argv) < 3 or argv[1] not in ("observe", "flush"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    d, opts = os.path.abspath(argv[2]), argv[3:]
+    try:
+        if argv[1] == "observe":
+            observe(d, "--startup" in opts)
+            if any(unsent(d, k)[0] for k in ("now", "batch")):
+                print("send")
+        else:
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+            flush(d, "--off" not in opts)
+    except (OSError, ValueError) as e:      # 記録や通知の失敗で、呼んだ側を止めない
+        print(f"queue の変更の記録・通知に失敗した（{type(e).__name__}）", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

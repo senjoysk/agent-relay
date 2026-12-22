@@ -10,9 +10,13 @@ import pathlib
 import random
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I でも読めるように
+import quiet_notify  # noqa: E402  （本物の通知を出さない）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 AGENT_RELAY = ROOT / "bin" / "agent-relay"
@@ -40,6 +44,7 @@ class QueueOptimize(unittest.TestCase):
         self.config(2)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_RELAY_", "RELAY_"))}
         self.env["AGENT_RELAY_HOME"] = str(self.home)
+        self.env["AGENT_RELAY_NOTIFIER_APP"] = str(quiet_notify.APP)
 
     def tearDown(self):
         self.tmp.cleanup()
