@@ -27,6 +27,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import now as relay_now  # noqa: E402
+import favicon  # noqa: E402
 
 e = html.escape
 DEFAULT_HOST = "127.0.0.1"
@@ -138,6 +139,7 @@ def render_index_html(home_dir):
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
 <title>Agent Relay Dashboard</title>
+{favicon.link_tag()}
 <style>
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1200px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:22px;margin-bottom:4px}}
@@ -183,6 +185,7 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
 <title>{e(name)} — Agent Relay</title>
+{favicon.link_tag(st)}
 <style>
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:960px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
@@ -217,6 +220,14 @@ def dispatch_request(norm_home, method, raw_path):
 
     if path in ("/", "/index.html"):
         return 200, "text/html; charset=utf-8", render_index_html(norm_home).encode("utf-8"), {}
+
+    if path == "/favicon.svg":
+        qs = urllib.parse.parse_qs(parsed.query)
+        st = (qs.get("status") or [None])[0]
+        return 200, "image/svg+xml; charset=utf-8", favicon.render_svg(st).encode("utf-8"), {}
+
+    if path == "/favicon.ico":
+        return 200, "image/x-icon", favicon.render_ico(), {}
 
     if path == "/api/projects":
         data = {
@@ -253,6 +264,9 @@ def dispatch_request(norm_home, method, raw_path):
                     nav = '<div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="/">← Agent Relay 全案件一覧</a></div>'
                     if "<body>" in raw:
                         raw = raw.replace("<body>", "<body>\n" + nav, 1)
+                if not re.search(r'<link\b[^>]*\brel\s*=\s*["\'][^"\']*\bicon\b', raw, re.I):
+                    snap = relay_now.snapshot(pdir)
+                    raw = favicon.inject_into_html(raw, snap.get("status"))
                 return 200, "text/html; charset=utf-8", raw.encode("utf-8"), {}
             # 読み取り専用サーバーのため GET/HEAD で build.py 実行やファイル生成は行わず簡易表示を返す
             snap = relay_now.snapshot(pdir)

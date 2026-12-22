@@ -19,6 +19,7 @@ import loop_usage
 import queue_view
 import verify_view
 import efficiency_view
+import favicon
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -168,7 +169,7 @@ def main(name):
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     home_url = dashboard_index_url()
 
-    page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta http-equiv="refresh" content="300"><title>{e(cfg.get("title", name))}</title><style>
+    page = f'''<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta http-equiv="refresh" content="300"><title>{e(cfg.get("title", name))}</title>{favicon.link_tag()}<style>
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:1100px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:22px}} h2{{font-size:17px;margin-top:32px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .k{{display:flex;gap:12px;flex-wrap:wrap}} .c{{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:150px}}
@@ -188,7 +189,7 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
-function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
+{favicon.js_updater()}function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
 function renderBadges(badges){{
   return (badges||[]).map(b=>'<span class="t '+esc(b.cls)+'">'+esc(b.label)+'</span>').join(' ');
 }}
@@ -284,6 +285,7 @@ function renderNow(){{
   const isActive=(st==='RUNNING'||st==='WAITING'||st==='RECOVERING');
   const stale=isActive&&age>staleSec;
   if(stale) st='UNKNOWN';
+  setRelayFavicon(st);
   const badgeCls=st==='RUNNING'?'ok':st==='DONE'?'ok':(st==='WAITING'||st==='RECOVERING'||st==='UNKNOWN')?'mid':'ng';
   const stLabel=labels[st]||st;
   let h='<p><small>集計時点：'+esc(d.at)+'（'+(age<90?age+'秒前':Math.floor(age/60)+'分前')+'）';
