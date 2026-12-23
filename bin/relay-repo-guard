@@ -2,7 +2,7 @@
 """agent-relay リポジトリ専用の混入防止ガード（commit-msg / pre-commit / pre-push / check-range）。
 
 このリポジトリに別案件の情報・個人パス・他案件の項目番号が混入するのをコミット前・push 前・
-取り込み前（VERIFY_CMD）・CI で止める。案件名はリポジトリ内に直書きせず、実行時にローカル環境から
+取り込み前（VERIFY_CMD）に止める。案件名はリポジトリ内に直書きせず、実行時にローカル環境から
 動的に取得する。Python 3.9 互換・標準ライブラリのみ。
 """
 import argparse
