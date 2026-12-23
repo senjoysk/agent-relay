@@ -2,11 +2,17 @@
 
 Claude Code の会話を区切りごとに新しく起こし、queue の項目を順に人の操作なしに進める放置ループと、その周りの道具。
 
+## 実行する前に
+
+- AI がファイルを変更し、コマンドを実行します。作業中の変更はコミットするかバックアップを取り、まずは小さな作業を1件だけ試してください。
+- 設定ファイル（`config`）はシェルで読み込みます。信頼できる設定だけを使い、作業対象や指示に不要な秘密情報を含めないでください。ログを共有する前にも内容を確認してください。
+- 自動実行や再試行のたびに利用枠を消費し、契約によっては料金が発生します。開始前に利用上限を確認してください。
+
 ## 入れる
 
     ./install.sh     # ~/.local/bin/agent-relay と ~/.agent-relay/{common.md,desk.*} をこの repo への symlink にする
 
-要るもの：Claude Code（`claude`）・jq・zsh（レビューだけ Codex で回す場合は Codex CLI `codex` も）。新しい Mac では mac-setup の setup.sh が clone して流す。
+要るもの：Claude Code（`claude`）・jq・zsh（レビューだけ Codex で回す場合は Codex CLI `codex` も）。
 
 ## 置き場所
 
@@ -509,3 +515,7 @@ agent-relay notifier uninstall
 - 2つの案件を同時に回してもよい（案件ごとに state・log が分かれる）。週の利用の上限は共有なので、合わせて考える
 - common.md は全案件に効く。案件だけの決まりは prompt.md に書く
 - 共通の指示ごと分けて試すときは `AGENT_RELAY_HOME=~/.agent-relay-try agent-relay foo` で全部を別のフォルダにする
+
+## ライセンス
+
+agent-relay は [MIT License](LICENSE) で公開しています。
