@@ -536,6 +536,7 @@ agent-relay notifier uninstall
 - すぐ最新にしたいときは build.py を流す
 - 材料：`usage.tsv`（ループの実額）・`queue.md`・案件の要件一覧・`~/.claude/projects/` の会話の記録（対話の会話の時間と、推定の費用）
 - 案件ごとの設定は `~/.agent-relay/<案件>/dashboard.json`：題・目的・会話の記録の場所（`~/.claude/projects/` の下のフォルダ名）・要件の番号の数え方（なくてもよい）・画面ごとの「できた／一部／未着手」（scope。これだけは手で直す）。repo の場所は `~/.agent-relay/<案件>/config` の REPO から読む
+- ヒアリングと仮決めを表示するには、`dashboard.json` に `"hearings": {"file": "docs/questions.md", "aliases": ["担当者"]}` を追加する。`file` は REPO 内の Markdown 表（列は `#`・`質問`・`相手`・`優先`・`状態`・`回答・メモ`、番号は一意の整数）。`aliases` は相手欄で自分宛てとみなす文字列（部分一致、共同宛てを含む。省略可）。生成時に回答済・不要を除き、回答・メモに「暫定案」か「【仮」があるものを仮決めとして数える。折りたたみを開くと保留を含む全件が優先度順に並ぶ。未決の質問・相手・メモの全文が HTML に入るので、閲覧範囲を確認する。
 - 節目の数字は `~/.agent-relay/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
 - ほかの案件では `~/.agent-relay/<見本案件>/dashboard.json` を `~/.agent-relay/<案件>/` に写して直すだけで、スクリプトは直さない
 

@@ -22,6 +22,7 @@ import queue_view
 import verify_view
 import efficiency_view
 import favicon
+import hearings
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -187,6 +188,7 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 details{{margin:6px 0}} #queue-advice-panel{{font-size:13px;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px;color:#59636e}} details[open]>summary{{margin-bottom:8px}}
 details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
+{hearings.CSS if cfg.get("hearings") else ""}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>
@@ -436,6 +438,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 }}
 </script>
 <dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
+{hearings.render(repo, cfg.get("hearings"))}
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
