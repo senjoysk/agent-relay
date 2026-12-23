@@ -197,7 +197,7 @@ body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
 .t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
-small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}}
+small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
 </style></head><body>
 <p><a href="/">← 全案件一覧へ戻る</a></p>
 <h1>{e(name)}</h1>

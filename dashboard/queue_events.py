@@ -13,6 +13,7 @@ import sys
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'bin', 'relay-queue-events')
 TAIL_BYTES = 256 << 10
 LIMIT = 20
+VISIBLE = 5
 MAX_NUMBERS = 10
 BY = {'edit': 'queue-edit', 'optimize': 'queue-optimize', 'finish': '区切りの後始末', 'upkeep': 'memory の棚卸し', 'unknown': '変更元不明'}
 
@@ -97,5 +98,12 @@ def html_of(data):
     """build.py・serve.py の表示。build.py の renderQueueEvents（JS）と同じ形にする。"""
     e = html.escape
     note = f'<p><small>{e(data["note"])}</small></p>' if data['note'] else ''
-    rows = ''.join(f'<li><small>{e(r["at"])}　{e(r["by"])}</small>　{e(r["text"])}</li>' for r in data['rows'])
-    return note + (f'<ul>{rows}</ul>' if rows else '')
+    rows = data['rows']
+    if not rows:
+        return note
+    li = lambda r: f'<li><small>{e(r["at"])}　{e(r["by"])}</small>　{e(r["text"])}</li>'
+    head = ''.join(li(r) for r in rows[:VISIBLE])
+    rest = rows[VISIBLE:]
+    tail = (f'<details class="fold-more"><summary>前の{len(rest)}件</summary>'
+            f'<ul>{"".join(li(r) for r in rest)}</ul></details>') if rest else ''
+    return f'{note}<ul>{head}</ul>{tail}'

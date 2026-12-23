@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -656,6 +657,96 @@ class Screen(Base):
         self.assertIn('<div id="queue-events">', page)
         self.assertIn("Q50 を先頭に追加", page)
         self.assertIn("d.queue_events", page)
+
+    def test_html_of_folds_after_five_rows(self):
+        def row(n):
+            return {"at": f"2026-01-02 03:04:{n:02d}", "by": "queue-edit", "text": f"Q{n} を追加"}
+
+        zero = view.html_of({"rows": [], "note": "0 件"})
+        self.assertIn("0 件", zero)
+        self.assertNotIn("<ul>", zero)
+        self.assertNotIn("<details", zero)
+
+        five = view.html_of({"rows": [row(i) for i in range(5)], "note": ""})
+        self.assertEqual(five.count("<li>"), 5)
+        self.assertNotIn("<details", five)
+
+        six = view.html_of({"rows": [row(i) for i in range(6)], "note": ""})
+        head, tail = six.split('<details class="fold-more">', 1)
+        self.assertEqual(head.count("<li>"), 5)
+        self.assertIn("Q0 を追加", head)
+        self.assertIn("Q4 を追加", head)
+        self.assertNotIn("Q5 を追加", head)
+        self.assertNotIn("<details open", six)
+        self.assertTrue(tail.startswith("<summary>前の1件</summary><ul>"), tail)
+        self.assertEqual(tail.count("<li>"), 1)
+        self.assertIn("Q5 を追加", tail)
+
+        twenty = view.html_of({"rows": [row(i) for i in range(20)], "note": "注意"})
+        self.assertTrue(twenty.startswith("<p><small>注意</small></p><ul>"))
+        self.assertIn('<details class="fold-more"><summary>前の15件</summary><ul>', twenty)
+        self.assertEqual(twenty.count("<li>"), 20)
+
+    def test_fold_in_build_serve_and_js_sync(self):
+        text = self.queue(["Q1 甲"])
+        for n in range(100, 108):
+            new = queue([f"Q{n} 新"])
+            EV.record(self.d, text, new, "edit")
+            text = new
+        snap = relay_now.snapshot(str(self.d))
+        want = view.html_of(snap["queue_events"])
+        self.assertIn('<details class="fold-more"><summary>前の3件</summary>', want)
+        fallback = relay_serve.render_fallback_project_html("p", snap)
+        self.assertIn(want, fallback)
+        self.assertIn('details.fold-more[open]>summary::after{content:"を閉じる"}', fallback)
+        (self.d / "dashboard.json").write_text(json.dumps({"title": "demo", "goal": "g", "scope": []}), encoding="utf-8")
+        self.run_py(ROOT / "dashboard" / "build.py", "p")
+        page = (self.d / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(f'<div id="queue-events">{want}</div>', page)
+        self.assertIn('details.fold-more[open]>summary::after{content:"を閉じる"}', page)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node がない")
+        esc = page[page.index("function esc("):].split("\n", 1)[0]
+        fn = page[page.index("let _eventsSig"):page.index("let _lastLoadNowAt")]
+        js = esc + "\n" + fn + """
+let det=null;
+const el={_h:'',n:0,
+  set innerHTML(v){this._h=v; this.n++; det=/<details\\b/.test(v)?{open:false}:null;},
+  querySelector(s){return s==='details'?det:null;}};
+const document={getElementById:id=>id==='queue-events'?el:null};
+const cases=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const out={};
+renderQueueEvents(cases.zero); out.zero=el._h;
+renderQueueEvents(cases.five); out.five=el._h;
+renderQueueEvents(cases.eight); out.eight=el._h;
+const nBefore=el.n;
+det.open=true;
+renderQueueEvents(cases.eight);
+out.sameNoRedraw=(el.n===nBefore && det.open===true);
+renderQueueEvents(cases.nine);
+out.keepOpen=(det.open===true && el._h.includes('<summary>前の4件</summary>'));
+det.open=false;
+renderQueueEvents(cases.ten);
+out.keepClosed=(det.open===false && el._h.includes('<summary>前の5件</summary>'));
+renderQueueEvents(cases.five);
+out.shrinkNoDetails=(det===null && !el._h.includes('<details'));
+console.log(JSON.stringify(out));"""
+        def make_data(k):
+            return {"state": "ok", "note": "" if k else "0 件",
+                    "rows": [{"at": f"2026-01-02 03:04:{i:02d}", "by": "queue-edit", "text": f"Q{i} を追加"} for i in range(k)]}
+        cases = {"zero": make_data(0), "five": make_data(5), "eight": snap["queue_events"], "nine": make_data(9), "ten": make_data(10)}
+        r = subprocess.run([node, "-e", js], input=json.dumps(cases), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual(got["zero"], view.html_of(cases["zero"]))
+        self.assertEqual(got["five"], view.html_of(cases["five"]))
+        self.assertEqual(got["eight"], want)
+        self.assertTrue(got["sameNoRedraw"])
+        self.assertTrue(got["keepOpen"])
+        self.assertTrue(got["keepClosed"])
+        self.assertTrue(got["shrinkNoDetails"])
 
 
 if __name__ == "__main__":

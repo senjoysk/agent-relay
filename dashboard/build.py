@@ -186,6 +186,7 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 .cond{{border:2px solid #8c959f;border-radius:6px;padding:6px 12px;margin:8px 0;background:#f6f8fa}} .cond.live{{border-color:#0969da;background:#ddf4ff}} .cond ul{{margin:4px 0 2px;padding-left:18px}} .cond li{{font-size:13px;margin:1px 0}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 details{{margin:6px 0}} #queue-advice-panel{{font-size:13px;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px;color:#59636e}} details[open]>summary{{margin-bottom:8px}}
+details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>
@@ -370,12 +371,21 @@ function renderNow(){{
   renderAdvicePanel(d.queue_advice_panel);
   renderLoopUsage(d);
 }}
-// queue_events.html_of（Python）と同じ形
+// queue_events.html_of（Python）と同じ形。中身が同じなら描き直さず、変わったときも開いていた折りたたみを保つ
+let _eventsSig='';
 function renderQueueEvents(q){{
   const el=document.getElementById('queue-events');
   if(!el||!q||!Array.isArray(q.rows)) return;
+  const sig=JSON.stringify(q); if(sig===_eventsSig) return;
+  _eventsSig=sig;
+  const det=el.querySelector('details');
+  const wasOpen=!!(det&&det.open);
+  const li=r=>'<li><small>'+esc(r.at)+'　'+esc(r.by)+'</small>　'+esc(r.text)+'</li>';
+  const head=q.rows.slice(0,{queue_events.VISIBLE}), rest=q.rows.slice({queue_events.VISIBLE});
   el.innerHTML=(q.note?'<p><small>'+esc(q.note)+'</small></p>':'')
-    +(q.rows.length?'<ul>'+q.rows.map(r=>'<li><small>'+esc(r.at)+'　'+esc(r.by)+'</small>　'+esc(r.text)+'</li>').join('')+'</ul>':'');
+    +(head.length?'<ul>'+head.map(li).join('')+'</ul>':'')
+    +(rest.length?'<details class="fold-more"><summary>前の'+rest.length+'件</summary><ul>'+rest.map(li).join('')+'</ul></details>':'');
+  if(wasOpen){{const d=el.querySelector('details'); if(d) d.open=true;}}
 }}
 let _lastLoadNowAt=0;
 // queue_advice.html_of（Python）と同じ形。中身が同じなら描き直さず、変わったときも開いていた回は開いたままにする
