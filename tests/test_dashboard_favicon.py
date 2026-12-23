@@ -148,8 +148,7 @@ class DashboardFaviconTests(unittest.TestCase):
             subprocess.run(
                 [sys.executable, str(ROOT / "dashboard" / "build.py"), "demo"],
                 env=env,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.DEVNULL,
                 check=True,
             )
             html_text = (proj / "dashboard.html").read_text(encoding="utf-8")

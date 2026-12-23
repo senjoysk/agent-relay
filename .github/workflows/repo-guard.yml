@@ -31,5 +31,12 @@ jobs:
           echo "Checking range: $RANGE"
           python3 bin/relay-repo-guard check-range "$RANGE" --home "" --no-os-user
 
+      - name: Install zsh for the dashboard build
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+
       - name: Run guard and favicon unit tests
         run: python3 -m unittest tests/test_repo_guard.py tests/test_dashboard_favicon.py
