@@ -22,6 +22,7 @@ import queue_advice
 import queue_diagnosis
 import queue_events
 import queue_view
+import stop_view
 import verify_activity
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -488,7 +489,8 @@ def snapshot(relay_dir, now=None):
     running_pid = coord_pid
     state_lines = read(f'{relay_dir}/state').splitlines()[:1]
     state_first = state_lines[0].strip() if state_lines else ''
-    stop_flag = os.path.exists(f'{relay_dir}/stop')
+    stop_mark = stop_view.read_mark(relay_dir)
+    stop_flag = stop_mark is not None
 
     backoff = read(f'{relay_dir}/backoff').strip()
     bo_ts = int(backoff) if backoff.isdigit() else None
@@ -629,6 +631,9 @@ def snapshot(relay_dir, now=None):
             lane['tag'] = '再開待ち' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'再開待ち（{base_tag}）'
         else:
             lane['tag'] = '停止中（途中）' if base_tag in ('作業中', '作業の準備中（作業ツリーを整えている）') else f'停止中（{base_tag}）'
+        left_why = read(f'{ld}/left_why').strip() if item and not hold and not lane_running else ''
+        if left_why:
+            lane['tag'] += f'・残した理由：{left_why}'
         fails = read(f'{ld}/item_fails').strip() if item and not hold else ''
         if fails:
             why = read(f'{ld}/item_fail_why').strip()
@@ -686,6 +691,9 @@ def snapshot(relay_dir, now=None):
         until_ts = None
     tz = tz_label(datetime.datetime.fromtimestamp(until_ts) if until_ts else now)
     advice = queue_advice.view_of(relay_dir)
+    stopping = bool(stop_requested and status in ('RUNNING', 'WAITING', 'RECOVERING'))
+    stop_kind = (stop_mark['kind'] if stop_mark else (meta or {}).get('stop_kind') or 'drain') if stop_requested else None
+    stop_at = stop_mark['at'] if stop_mark else ((meta or {}).get('stop_requested_at') if stop_requested else None)
     remaining = max(0, max_count - dispatched) if isinstance(max_count, int) and not isinstance(max_count, bool) else None
 
     return {
@@ -694,7 +702,12 @@ def snapshot(relay_dir, now=None):
         'stale_sec': stale_sec,
         'status': status,
         'status_label': STATUS_LABELS.get(status, status),
-        'stopping_in_progress': bool(stop_requested and status in ('RUNNING', 'WAITING', 'RECOVERING')),
+        'stopping_in_progress': stopping,
+        'stop_kind': stop_kind,
+        'stop_kind_label': stop_view.LABELS.get(stop_kind),
+        'stop_requested_at': stop_at,
+        'stop_text': f"停止待ち：{stop_view.request_text(stop_kind, stop_at)}" if stopping else None,
+        'stop_left': (stop_view.left_text(stop_view.left_items(relay_dir)) or 'なし') if stopping else None,
         'run_id': meta.get('run_id') if meta else None,
         'started_at': meta.get('started_at') if meta else None,
         'updated_at': meta.get('updated_at') if meta else now.strftime('%Y-%m-%d %H:%M:%S'),

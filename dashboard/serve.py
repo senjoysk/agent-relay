@@ -107,7 +107,9 @@ def render_index_html(home_dir):
         cls = status_badge_cls(st)
         href = f"/project/{urllib.parse.quote(p['name'], safe='')}/dashboard.html"
         stop_badge = (
-            ' <span class="t mid">停止要求中</span>' if s.get("stopping_in_progress") else ""
+            f' <span class="t mid">{e(s.get("stop_text") or "停止待ち")}</span>'
+            f'<div class="sub">停止までに残っている項目：{e(s.get("stop_left") or "なし")}</div>'
+            if s.get("stopping_in_progress") else ""
         )
         lanes_active = [
             f"L{l['n']}:{l['item']}（{l['tag']}）"
@@ -201,7 +203,8 @@ small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:an
 <h1>{e(name)}</h1>
 <p><small>集計時点：{e(snap.get("at") or "-")}（{e(note)}）</small></p>
 <p>状態：<span class="t {cls}">{e(st)}（{e(st_label)}）</span>
-{(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}</p>
+{(' — ' + e(snap.get('stop_reason'))) if snap.get('stop_reason') else ''}
+{(' — ' + e(snap.get('stop_text')) + '（残っている項目：' + e(snap.get('stop_left')) + '）') if snap.get('stop_text') else ''}</p>
 <p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
 {diag_html}<h2>レーン</h2>{lanes_html}
 <h2>queue の最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}

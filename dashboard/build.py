@@ -296,13 +296,14 @@ function renderNow(){{
   let h='<p><small>集計時点：'+esc(d.at)+'（'+(age<90?age+'秒前':Math.floor(age/60)+'分前')+'）';
   if(stale) h+=' ⚠ 更新が途絶えているため確認不能に切り替え（agent-relay {e(name)} status で実プロセスを確認）';
   h+='</small></p><p>状態：<span class="t '+badgeCls+'">'+esc(st)+'（'+esc(stLabel)+'）</span>';
-  if(!stale&&d.stopping_in_progress) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
-  else if(!stale&&d.stop_requested&&isActive) h+=' <span class="t mid">停止要求済み・現在の区切りを処理中</span>';
+  const stopping=!stale&&(d.stopping_in_progress||(d.stop_requested&&isActive));
+  if(stopping) h+=' <span class="t mid">'+esc(d.stop_text||'停止待ち')+'</span>';
   if(!stale&&d.backoff_min&&st!=='DONE'&&st!=='STOPPED') h+=' <span class="t mid">待機：あと'+d.backoff_min+'分</span>';
   if(d.coordinator_alive!=null){{
     h+=' <small>実行管理：'+(stale?'確認不能':(d.coordinator_alive?'稼働中（pid '+esc(d.running_pid)+'）':'停止'))+'</small>';
   }}
   h+='</p>';
+  if(stopping&&d.stop_left) h+='<p><small>停止までに残っている項目：'+esc(d.stop_left)+'</small></p>';
   h+=renderCondition(d,isActive&&!stale);
   const meta=[];
   if(d.run_id) meta.push('実行ID：'+d.run_id);

@@ -21,12 +21,15 @@ class Verify(unittest.TestCase):
         self.git('commit','--allow-empty','-qm','base')
         self.git('worktree','add','-qb','relay/lane1','wt/1')
         self.git('-C','wt/1','commit','--allow-empty','-qm','candidate')
-        s=(Path(__file__).resolve().parents[1]/'bin/agent-relay').read_text()
+        self.bin=Path(__file__).resolve().parents[1]/'bin'
+        s=(self.bin/'agent-relay').read_text()
+        part=lambda a,b: s[s.index(a):s.index(b,s.index(a))+len(b)]
         self.script = """set -u
 zmodload zsh/system
 NAME=trial DIR=$PWD REPO=$PWD LANE_ROOT=$PWD/wt STOPFLAG=$PWD/stop
 other_lane_has_fix_priority() { return 1; }
-""" + s[s.index('verify_attempt() {'):s.index('\n}\n',s.index('merge_lane_once() {'))+3] + '\nmerge_lane_once 1\n'
+WATCH='""" + str(self.bin/'relay-watch') + """' WATCH_ID=''
+""" + part('watch_new_id() {','\n}\n') + part('watch_start_stop_only() {','\n}\n') + part('watch_end() {','\n}\n') + s[s.index('CUT_OK=0 CUT_PENDING=0'):s.index('\n}\n',s.index('lane_wait_child() {'))+3] + s[s.index('verify_attempt() {'):s.index('\n}\n',s.index('merge_lane_once() {'))+3] + '\nmerge_lane_once 1\n'
 
     def git(self,*args):
         return sp.check_output(['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args],cwd=self.root,text=True).strip()

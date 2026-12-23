@@ -239,7 +239,9 @@ def snapshot(d):
     print(f"- 申し送り（handover）：{read(p(d, 'handover')).strip().replace(chr(10), ' ／ ') or 'なし'}")
     print(f"- 終わる時刻（until）：{read(p(d, 'until')).strip() or 'なし'}")
     print(f"- モデルの指定（models）：{read(p(d, 'models')).strip().replace(chr(10), '、') or 'なし'}")
-    print(f"- 止めの印：{'あり' if os.path.exists(p(d, 'stop')) else 'なし'}")
+    first = (read(p(d, "stop")).splitlines() or [""])[0].strip()
+    kind = "すぐ停止" if first == "now" else "終わったら停止"
+    print(f"- 停止の印：{kind + 'が頼まれている' if os.path.exists(p(d, 'stop')) else 'なし'}")
     inbox = [f for f in os.listdir(p(d, "inbox"))] if os.path.isdir(p(d, "inbox")) else []
     print(f"- 区切りの会話にまだ渡していない inbox：{len([f for f in inbox if f.endswith('.md')])} 件")
     print("- 次にやる（上から3つ）：")

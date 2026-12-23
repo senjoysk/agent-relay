@@ -7,7 +7,8 @@
 - ログも裏の作業も --idle 秒動かなければ止める（sleep・until のループだけが残った会話）。
 - 裏の作業が動いていても、ログが --max 秒動かなければ止める（--idle より短い値は --idle に上げる）。
 止めるときは、先に印のファイルへ「idle 秒」か「max 秒」と書く（agent-relay が使用量の上限などと区別する）。
-SIGTERM・SIGINT：印を書かずに全部止めて終わる（人が agent-relay を止めたとき）。SIGUSR1：何も止めずに終わる（会話が自分で終わったとき）。
+--stop-only では自分からは止めない（ログも裏の作業も見ない。検証・レビューに付ける）。
+SIGTERM・SIGINT：印を書かずに全部止めて終わる（人が agent-relay を止めたとき・すぐ停止）。SIGUSR1：何も止めずに終わる（会話が自分で終わったとき）。
 
 作りの決まり：
 - 「動いている」は、裏の作業のまとまりごとの CPU 時間（終わった子の分も含む）が1コアの BUSY_RATE 以上か、
@@ -233,6 +234,7 @@ def main():
     ap.add_argument('--idle', type=float, default=600)
     ap.add_argument('--max', type=float, default=3600)
     ap.add_argument('--grace', type=float, default=10)
+    ap.add_argument('--stop-only', action='store_true')
     a = ap.parse_args()
     cap = max(a.idle, a.max)
 
@@ -278,7 +280,7 @@ def main():
                 return 0
             continue
         now = time.monotonic()
-        if now >= next_look:
+        if now >= next_look and not a.stop_only:   # stop_only は、5秒ごとと fork のたびに子孫を覚えるだけ
             next_look = now + tick
             log.look()
             if activity.moved(tr):
@@ -297,7 +299,7 @@ def main():
                 stop_all(tr, a.token, a.grace)
                 return 0
         time.sleep(0.05)   # 続けて起きた fork をまとめる
-        kq.control(None, 8, max(0, next_look - time.monotonic()))
+        kq.control(None, 8, 5 if a.stop_only else max(0, next_look - time.monotonic()))
 
 
 if __name__ == '__main__':

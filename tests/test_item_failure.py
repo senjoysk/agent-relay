@@ -131,7 +131,7 @@ class FailBase(iw.RelayBase):
         return subprocess.run([str(iw.RELAY), "demo", "status"], env=self.env, capture_output=True, text=True).stdout
 
     def stop(self, p):
-        (self.proj / "stop").touch()
+        (self.proj / "stop").write_text("now\n")
         self.assertEqual(p.wait(timeout=40), 4, self.out())
 
 
@@ -175,8 +175,8 @@ class ItemOnlyTest(FailBase):
         self.assertNotIn("切れた理由", self.prompts()[0])
 
     def test_count_survives_restart_and_stop_request(self):
-        """2回目の途中で止めの印：起こし直さず、回数は残る。起動し直したあとの1回で上限に達する。"""
-        self.project("if nth == 2: (D/'home/demo/stop').touch()\n" + CUT)
+        """2回目の途中ですぐ停止の印：起こし直さず、回数は残る。起動し直したあとの1回で上限に達する。"""
+        self.project("if nth == 2: (D/'home/demo/stop').write_text('now\\n'); time.sleep(60)\n" + CUT)
         p = self.start()
         self.assertEqual(p.wait(timeout=60), 4, self.out())
         self.assertEqual((self.proj / "lanes/1/item_fails").read_text().strip(), "1")

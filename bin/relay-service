@@ -3,7 +3,7 @@
 
 サブコマンド：
   relay-service start       --home <H> --project <P> [--count N] [--until HH:MM] [--skip-on-stop 0|1]
-  relay-service stop        --home <H> --project <P>
+  relay-service stop        --home <H> --project <P> [--now]
   relay-service status      --home <H> --project <P> [--json]
   relay-service unregister  --home <H> --project <P>
   relay-service supervise   --home <H> --project <P>
@@ -615,7 +615,7 @@ def resolve_stop_conditions(conditions, primary_hint=None, max_count=None, dispa
             reason = f"完了（時刻 {until_hm} と同時到達）"
     elif primary == "manual_stop":
         status = "STOPPED"
-        reason = "手動停止"
+        reason = detail or "手動停止"
     elif primary == "until_limit":
         status = "STOPPED"
         reason = f"時刻到達（{until_hm}）" if until_hm else "時刻到達"
@@ -962,6 +962,7 @@ def active_lane_summary(proj_dir, cfg_lanes):
             "start": read_text(ld / "start").strip(),
             "item_fails": read_text(ld / "item_fails").strip(),
             "item_fail_why": read_text(ld / "item_fail_why").strip(),
+            "left_why": read_text(ld / "left_why").strip(),
         })
     return lanes
 
@@ -994,7 +995,9 @@ def compute_status_report(norm_home, project):
 
     state_lines = read_text(os.path.join(proj_dir, "state")).splitlines()
     state_first = state_lines[0].strip() if state_lines else ""
-    stop_flag = os.path.exists(os.path.join(proj_dir, "stop"))
+    stop_view = _dashboard_module("stop_view")
+    mark = stop_view.read_mark(proj_dir)
+    stop_flag = mark is not None
 
     backoff_s = read_text(os.path.join(proj_dir, "backoff")).strip()
     backoff_ts = int(backoff_s) if backoff_s.isdigit() else None
@@ -1106,6 +1109,7 @@ def compute_status_report(norm_home, project):
     recovery_attempts = int(meta.get("recovery_attempts", 0)) if meta else 0
 
     label = (meta.get("launchd_label") if meta else None) or make_label(norm_home, project)
+    stop_kind = mark["kind"] if mark else ((meta.get("stop_kind") if meta else None) or ("drain" if stop_requested else None))
 
     return {
         "project": project,
@@ -1114,6 +1118,10 @@ def compute_status_report(norm_home, project):
         "status_label": STATUS_LABELS.get(status, status),
         "stopping_in_progress": bool(stop_requested and status in ("RUNNING", "WAITING", "RECOVERING")),
         "stop_requested": stop_requested,
+        "stop_kind": stop_kind if stop_requested else None,
+        "stop_kind_label": stop_view.LABELS.get(stop_kind) if stop_requested else None,
+        "stop_requested_at": mark["at"] if mark else (meta.get("stop_requested_at") if meta and stop_requested else None),
+        "left_items": stop_view.left_items(proj_dir),
         "run_id": meta.get("run_id") if meta else None,
         "mode": meta.get("mode") if meta else ("direct" if coord_alive else None),
         "started_at": meta.get("started_at") if meta else None,
@@ -1169,6 +1177,38 @@ def check_residual_lane_workers(proj_dir, project):
             if verify_process(pid, "lane", expected_project=project):
                 live.append((int(ld.name), pid))
     return live
+
+
+def terminate_lane_workers(proj_dir, project, live, limit=60.0):
+    """残ったレーンに止まるよう伝え、消えるまで待つ（取り込みなど短い処理を終えてから止まる）。止まりきれば True。"""
+    for _, pid in live:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + limit
+    while check_residual_lane_workers(proj_dir, project):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    for n, _ in live:
+        ld = pathlib.Path(proj_dir) / "lanes" / str(n)
+        if read_text(ld / "phase").strip() not in ("merged", "finished", "reaped", "held") and not read_text(ld / "left_why").strip():
+            atomic_write_text(ld / "left_why", "人がすぐ停止で止めた\n")
+            atomic_write_text(ld / "rc", "")   # 次の起動で、別の失敗をこの停止のせいと取り違えない
+    return True
+
+
+def wake_coordinator(proj_dir, project):
+    """停止の印に早く気づかせる。合図を受けられる版（run.json の stop_kinds）だけに送る（古い版は SIGUSR1 で落ちる）。"""
+    meta = read_json(os.path.join(proj_dir, "run.json"), None) or {}
+    pid = meta.get("coordinator_pid")
+    if meta.get("stop_kinds") and pid and verify_process(pid, "coordinator", expected_project=project,
+                                                         expected_lstart=meta.get("coordinator_lstart")):
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except OSError:
+            pass
 
 
 def recovery_preflight_check(proj_dir, project, cfg):
@@ -1299,6 +1339,13 @@ def cmd_start(args):
                     time.sleep(0.05)
         if try_check_run_lock(proj_dir):
             rep = compute_status_report(norm_home, args.project)
+            if rep["stopping_in_progress"]:
+                stop_view = _dashboard_module("stop_view")
+                print(f"停止を待っているところなので、何も起動しませんでした：{args.project}", file=sys.stderr)
+                print(f"  停止：{stop_view.request_text(rep['stop_kind'], rep['stop_requested_at'])}", file=sys.stderr)
+                print(f"  残っている項目：{stop_view.left_text(rep['left_items']) or 'なし'}", file=sys.stderr)
+                print(f"  `agent-relay {args.project} status` で STOPPED になったのを確かめてから、もう一度 start してください。", file=sys.stderr)
+                return 1
             print(f"既に実行中です（実行条件の変更や追加起動は行いません）：{args.project}")
             print(f"  状態：{rep['status']}（{rep['status_label']}）")
             if rep["run_id"]:
@@ -1490,7 +1537,7 @@ def cmd_start(args):
         print(f"  状態：{st}（{STATUS_LABELS.get(st, st)}）")
         print(f"  ログ：{log_path}")
         print(f"  サービスログ：{svc_log}")
-        print(f"  確認：agent-relay {args.project} status ／ ログ追跡：agent-relay {args.project} watch ／ 停止：agent-relay {args.project} stop")
+        print(f"  確認：agent-relay {args.project} status ／ ログ追跡：agent-relay {args.project} watch ／ 終わったら停止：agent-relay {args.project} stop ／ すぐ停止：agent-relay {args.project} stop --now")
         return 0
     finally:
         release_lock_fd(start_lock_fd)
@@ -1506,56 +1553,96 @@ def cmd_stop(args):
         print(f"案件 {args.project} の設定がない（{proj_dir}/config）", file=sys.stderr)
         return 1
 
+    stop_view = _dashboard_module("stop_view")
+    kind = "now" if args.now else "drain"
+    name = args.project
     stop_flag = pathlib.Path(proj_dir) / "stop"
-    stop_flag.parent.mkdir(parents=True, exist_ok=True)
+    rep = compute_status_report(norm_home, name)   # 頼んだとたんに止まり終わることがあるので、先に見る
     # まず即時 stop 印を置いて進行中の配布処理（select-item / allocate_for_lane）に停止を伝える
-    stop_flag.touch()
+    mark, before = stop_view.write_mark(proj_dir, kind, now_epoch())
+
+    def record():
+        meta = read_json(os.path.join(proj_dir, "run.json"), None)
+        if meta and meta.get("status") in ACTIVE_STATUSES and meta.get("run_id"):
+            update_run_meta(
+                proj_dir,
+                meta["run_id"],
+                {"stop_requested": True, "stop_kind": mark["kind"], "stop_requested_at": mark["at"]},
+                allow_create=False,
+            )
+            trigger_refresh_now(norm_home, name)
+
+    wake_coordinator(proj_dir, name)
     # その上で配布ロック（lock）を取得して進行中の配布との競合を確実に直列化する
     lock_timeout = float(os.environ.get("AGENT_RELAY_STOP_LOCK_TIMEOUT", "30.0"))
     stop_lock_fd = acquire_lock_file(os.path.join(proj_dir, "lock"), blocking=True, timeout=lock_timeout)
     if stop_lock_fd is None:
-        meta = read_json(os.path.join(proj_dir, "run.json"), None)
-        if meta and meta.get("status") in ACTIVE_STATUSES and meta.get("run_id"):
-            now = now_epoch()
-            update_run_meta(
-                proj_dir,
-                meta["run_id"],
-                {"stop_requested": True, "stop_requested_at": fmt_ts(now)},
-                allow_create=False,
-            )
-            trigger_refresh_now(norm_home, args.project)
+        record()
         print(
             f"エラー：停止印は記録しましたが（{stop_flag}）、配布ロックの取得が {lock_timeout:g} 秒でタイムアウトしました。"
-            f"配布処理との競合が解消したか `agent-relay {args.project} status` で確認してください。",
+            f"配布処理との競合が解消したか `agent-relay {name} status` で確認してください。",
             file=sys.stderr,
         )
         return 1
-    try:
-        stop_flag.touch()
-    finally:
-        release_lock_fd(stop_lock_fd)
+    release_lock_fd(stop_lock_fd)
 
-    rep = compute_status_report(norm_home, args.project)
-    meta = read_json(os.path.join(proj_dir, "run.json"), None)
-    if meta and meta.get("status") in ACTIVE_STATUSES and meta.get("run_id"):
-        now = now_epoch()
-        update_run_meta(
-            proj_dir,
-            meta["run_id"],
-            {"stop_requested": True, "stop_requested_at": fmt_ts(now)},
-            allow_create=False,
-        )
-        trigger_refresh_now(norm_home, args.project)
+    # start の途中（run.lock を取る前）も動いているとみなす
+    start_fd = acquire_lock_file(os.path.join(proj_dir, "start.lock"), blocking=False)
+    if start_fd is not None:
+        release_lock_fd(start_fd)
+    if not (rep["coordinator_alive"] or rep["service_alive"] or rep["lock_held"] or start_fd is None):
+        try:
+            stop_flag.unlink()   # 残すと、次に直接起動したときにすぐ止まってしまう
+        except OSError:
+            pass
+        live = check_residual_lane_workers(proj_dir, name)
+        print(f"ループは動いていません（{rep['status_label']}）。停止の印は残していません：{name}")
+        if live and args.now:
+            gone = terminate_lane_workers(proj_dir, name, live)
+            print("  取りまとめがいないまま動いていたレーンを止めました：" if gone else "  取りまとめがいないまま動いているレーンに止まるよう伝えましたが、まだ残っています：",
+                  "・".join(f"レーン{n}" for n, _ in live), sep="")
+            if not gone:
+                return 1
+        elif live:
+            print(f"  取りまとめがいないまま動いているレーンがあります（{'・'.join(f'レーン{n}' for n, _ in live)}）。"
+                  f"取り込みまで進んで終わります（REPO の直しかけなどで取り込めない間は待ちます）。すぐ止めるなら：agent-relay {name} stop --now")
+        left = stop_view.left_text(stop_view.left_items(proj_dir))
+        if left:
+            print(f"  レーンに残っている項目：{left}。次の start で続きから")
+        return 0
 
-    if rep["status"] in ("RUNNING", "WAITING", "RECOVERING"):
-        if rep["status"] == "RECOVERING":
-            print(f"停止要求を記録しました（復旧待ちを中止して停止します）：{stop_flag}")
-        elif rep["status"] == "WAITING":
-            print(f"停止要求を記録しました（待機を中止して停止します）：{stop_flag}")
-        else:
-            print(f"停止要求を記録しました（新規配布と自動復旧を止め、実行中の区切りが終わり次第停止します）：{stop_flag}")
+    record()
+    LABELS = stop_view.LABELS
+    if before is None:
+        print(f"{LABELS[kind]}（{stop_view.COMMANDS[kind]}）を頼みました：{name}")
+    elif before["kind"] == kind:
+        print(f"停止はもう頼まれています（二重の依頼）：{name}\n  いまの停止：{stop_view.request_text(before['kind'], before['at'])}")
+    elif kind == "now":
+        print(f"{stop_view.request_text(before['kind'], before['at'])}を、{LABELS['now']}に切り替えました：{name}")
     else:
-        print(f"今の区切りが終わったら止める（{stop_flag}）")
+        print(f"停止はもう頼まれています（二重の依頼）：{name}\n  いまの停止：{stop_view.request_text(before['kind'], before['at'])}。"
+              f"{LABELS['drain']}には戻しません")
+    working = stop_view.left_text(rep["left_items"])
+    print(f"  作業中の項目：{working or 'なし'}")
+    if mark["kind"] == "now":
+        print("  待つもの：会話・検証・レビューが止まるまで（main への取り込みなど途中で切れない短い処理は、終えてから止める）")
+        print("  終わったあと：取り込みを終えたもの以外は、変更・コミット・段階ごとレーンに残る。次の start で続きから（失敗には数えない）")
+        print(f"  もう一方：agent-relay {name} stop（終わったら停止）には、もう切り替えられない")
+    else:
+        if rep["status"] == "RECOVERING":
+            print("  待つもの：動いているレーンが取り込みまで進むのを待ち、復旧はしない")
+        elif rep["status"] == "WAITING":
+            print("  待つもの：動いている会話だけ。全体の待機は明けるのを待たない")
+        else:
+            print("  待つもの：作業中の項目の会話・レビュー・検証・main への取り込み・後始末。新しい項目は配らない")
+        print("  終わったあと：レーンは空。取り込めない・全体の待機中などで進めない項目だけは、理由を付けてレーンに残る")
+        print(f"  もう一方：すぐ止めるなら agent-relay {name} stop --now")
+    if rep["coordinator_alive"] and rep["run_id"]:
+        meta = read_json(os.path.join(proj_dir, "run.json"), None) or {}
+        if meta.get("initialized") and not meta.get("stop_kinds"):
+            print("  ⚠ 動いているループは停止の種類を知らない前の版です。どちらの停止でも会話の終わりを待ち、"
+                  "取り込みの手前で止まることがあります。次の start から新しい止まり方になります")
+    print(f"  止まったのを確かめる：agent-relay {name} status")
     return 0
 
 
@@ -1607,6 +1694,7 @@ def cmd_status(args):
         return 1
 
     rep = compute_status_report(norm_home, args.project)
+    stop_view = _dashboard_module("stop_view")
     rep["queue_diagnosis"] = _dashboard_module("queue_diagnosis").lines_of(proj_dir)
     rep["queue_advice"] = _dashboard_module("queue_advice").lines_of(proj_dir)
     if args.json:
@@ -1615,8 +1703,10 @@ def cmd_status(args):
 
     st_line = f"{rep['status']}（{rep['status_label']}）"
     if rep["stopping_in_progress"]:
-        st_line += "・停止要求済み・現在の区切りを処理中"
+        st_line += f"・停止待ち：{stop_view.request_text(rep['stop_kind'], rep['stop_requested_at'])}"
     print(f"状態：{st_line}")
+    if rep["stopping_in_progress"]:
+        print(f"停止までに残っている項目：{stop_view.left_text(rep['left_items']) or 'なし'}")
 
     if rep["coordinator_alive"]:
         print(f"取りまとめ：動いている（pid {rep['coordinator_pid']}）")
@@ -1686,6 +1776,8 @@ def cmd_status(args):
             tag = "レビュー停止・退避中"
         elif ph == "fixing":
             tag = "起こし直し"
+        elif ph == "merging":
+            tag = "取り込み中（rebase・検証）"
         elif ph == "merged":
             tag = "取り込み済み・後始末"
         if l["item_fails"]:   # その項目だけの失敗のあとの続き
@@ -1713,6 +1805,8 @@ def cmd_status(args):
                 age = f"・会話ログ {age_m}分前"
         else:
             tag = f"停止中・{tag}" if tag else "停止中"
+            if l["left_why"]:
+                tag += f"・残した理由：{l['left_why']}"
             if lg:
                 last_s = datetime.datetime.fromtimestamp(os.path.getmtime(lg)).strftime("%m/%d %H:%M")
                 age = f"・最終更新 {last_s}"
@@ -1783,13 +1877,68 @@ def cmd_supervise(args):
 
     caf_proc = None
     coord_proc = None
-    sig_stop = {"flag": False}
+    sig_stop = {"now": False}
+    stop_view = _dashboard_module("stop_view")
+
+    def stop_mark():
+        """停止の依頼の種類（drain・now）。なければ None。"""
+        if sig_stop["now"]:
+            return "now"
+        mark = stop_view.read_mark(proj_dir)
+        return mark["kind"] if mark else None
+
+    def settle_lanes():
+        """取りまとめがいないあとに残ったレーンを片付ける。すぐ停止なら止め、それ以外は取り込みまで終わるのを待つ。"""
+        while True:
+            live = check_residual_lane_workers(proj_dir, args.project)
+            if not live:
+                return
+            if stop_mark() == "now":
+                if not terminate_lane_workers(proj_dir, args.project, live):
+                    sig_stop["stuck"] = "・".join(f"レーン{n}" for n, _ in live)
+                return
+            update_run_meta(proj_dir, run_id, {
+                "status": "RECOVERING",
+                "wait_reason": "残存レーンの完了を待機中",
+                "updated_epoch": now_epoch(),
+                **({"stop_requested": True, "stop_kind": "drain"} if stop_mark() else {}),
+            })
+            trigger_refresh_now(norm_home, args.project)
+            time.sleep(min(tick_sec, 0.5))
+
+    def finish_manual(extra=None):
+        """取りまとめがいないまま、人の停止で終える。配り直しも復旧もしない。"""
+        kind = stop_mark() or (read_json(os.path.join(proj_dir, "run.json"), {}) or {}).get("stop_kind") or "drain"
+        left = stop_view.left_text(stop_view.left_items(proj_dir))
+        detail = f"手動停止・{stop_view.LABELS.get(kind, stop_view.LABELS['drain'])}" + (
+            f"（取りまとめが動いていなかったので、次の start で続きから。残り：{left}）" if left else "（レーンは空）")
+        if sig_stop.get("stuck"):
+            detail += f"。止めきれなかったプロセスがある：{sig_stop['stuck']}"
+        st, sc, sr, conds = resolve_stop_conditions(["manual_stop"], detail=detail)
+        fin_now = now_epoch()
+        try:
+            os.unlink(os.path.join(proj_dir, "stop"))
+        except OSError:
+            pass
+        update_run_meta(proj_dir, run_id, {
+            "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
+            "stop_requested": True, "stop_kind": kind,
+            "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
+            "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
+            "wait_reason": None, "next_recovery_epoch": None, "next_recovery_at": None,
+            **(extra or {}),
+        })
+        write_summary_state(proj_dir, "CONTINUE")
 
     def handle_term(signum, _frame):
-        sig_stop["flag"] = True
+        # ログアウト・ジョブの解除など。待つと途中で強制終了されるので「すぐ停止」にする
+        if sig_stop["now"]:   # 重ねて届いた合図で、印のロックを自分で待ち合わない
+            return
+        sig_stop["now"] = True
         try:
-            (pathlib.Path(proj_dir) / "stop").touch()
-        except OSError:
+            stop_view.write_mark(proj_dir, "now", now_epoch())
+            wake_coordinator(proj_dir, args.project)
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
     signal.signal(signal.SIGTERM, handle_term)
@@ -1884,7 +2033,8 @@ def cmd_supervise(args):
             "launchd_label": req.get("launchd_label") or make_label(norm_home, args.project),
             "service_log": svc_log_path,
             "coordinator_log": coord_log_path,
-            "stop_requested": os.path.exists(os.path.join(proj_dir, "stop")),
+            "stop_requested": stop_mark() is not None,
+            "stop_kind": stop_mark(),
             "stop_requested_at": None,
             "stop_code": None,
             "stop_reason": None,
@@ -1922,55 +2072,17 @@ def cmd_supervise(args):
                     })
                     break
 
-                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or cur_meta.get("stop_requested"):
-                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
-                    fin_now = now_epoch()
-                    try:
-                        os.unlink(os.path.join(proj_dir, "stop"))
-                    except OSError:
-                        pass
-                    update_run_meta(proj_dir, run_id, {
-                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
-                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
-                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
-                        "next_recovery_epoch": None, "next_recovery_at": None,
-                    })
-                    write_summary_state(proj_dir, "CONTINUE")
+                if stop_mark() or cur_meta.get("stop_requested"):
+                    settle_lanes()
+                    finish_manual()
                     break
 
                 # 残存レーンワーカーがまだ動いていれば、終了するまで安全に待つ（無関係PIDは対象外）
-                while True:
-                    live_lanes = check_residual_lane_workers(proj_dir, args.project)
-                    if not live_lanes:
-                        break
-                    update_run_meta(proj_dir, run_id, {
-                        "status": "RECOVERING",
-                        "wait_reason": "残存レーンの完了を待機中",
-                        "updated_epoch": now_epoch(),
-                    })
-                    trigger_refresh_now(norm_home, args.project)
-                    if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")):
-                        # 停止指示が来ても、実行中のレーンの後始末を待ってから止める
-                        update_run_meta(proj_dir, run_id, {"stop_requested": True})
-                    time.sleep(min(tick_sec, 0.5))
+                settle_lanes()
 
-                # 残存レーン完了後に停止要求があったか再確認
-                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or (read_json(os.path.join(proj_dir, "run.json"), {}) or {}).get("stop_requested"):
-                    # 残存レーンが phase=merged / finished なら安全に後始末するため stop 印を残さず手動停止扱いで終わるか？
-                    # 既に merged/finished なら次の手動 start で綺麗に reap される。新規配布・復旧は行わない。
-                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
-                    fin_now = now_epoch()
-                    try:
-                        os.unlink(os.path.join(proj_dir, "stop"))
-                    except OSError:
-                        pass
-                    update_run_meta(proj_dir, run_id, {
-                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
-                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
-                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
-                        "next_recovery_epoch": None, "next_recovery_at": None,
-                    })
-                    write_summary_state(proj_dir, "CONTINUE")
+                # 残存レーン完了後に停止要求があったか再確認。取り込み済みの項目は次の手動 start で後始末される
+                if stop_mark() or (read_json(os.path.join(proj_dir, "run.json"), {}) or {}).get("stop_requested"):
+                    finish_manual()
                     break
 
                 cfg_now, cfg_err = load_project_config(proj_dir)
@@ -2027,6 +2139,7 @@ def cmd_supervise(args):
                 "status": "RUNNING",
                 "coordinator_pid": coord_proc.pid,
                 "coordinator_lstart": c_info[0] if c_info else None,
+                "stop_kinds": None,   # 取りまとめが合図（SIGUSR1）を受けられるようになったら自分で立てる
                 "wait_reason": None,
                 "next_recovery_epoch": None,
                 "next_recovery_at": None,
@@ -2038,7 +2151,7 @@ def cmd_supervise(args):
             post_meta = read_json(os.path.join(proj_dir, "run.json"), {}) or {}
             post_status = post_meta.get("status")
             post_initialized = bool(post_meta.get("initialized"))
-            stop_now = bool(sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")) or post_meta.get("stop_requested"))
+            stop_now = bool(stop_mark() or post_meta.get("stop_requested"))
 
             print(
                 f"[{fmt_ts(now_epoch())}] coordinator exited rc={rc} status={post_status} init={post_initialized} stop={stop_now}",
@@ -2049,6 +2162,10 @@ def cmd_supervise(args):
             if post_status in TERMINAL_STATUSES or rc in (0, 2, 3, 4) or stop_now:
                 fin_now = now_epoch()
                 if post_status in TERMINAL_STATUSES:
+                    try:
+                        os.unlink(os.path.join(proj_dir, "stop"))   # 終わりぎわに届いた依頼を残さない
+                    except OSError:
+                        pass
                     update_run_meta(proj_dir, run_id, {
                         "coordinator_pid": None,
                         "service_pid": None,
@@ -2061,12 +2178,10 @@ def cmd_supervise(args):
                     conds_in = []
                     detail = None
                     if stop_now or rc == 4:
-                        conds_in.append("manual_stop")
-                        try:
-                            os.unlink(os.path.join(proj_dir, "stop"))
-                        except OSError:
-                            pass
-                        write_summary_state(proj_dir, "CONTINUE")
+                        # 停止を待つ間に取りまとめが落ちた：残ったレーンを片付けてから終える
+                        settle_lanes()
+                        finish_manual({"last_exit_code": rc})
+                        break
                     elif rc == 3:
                         conds_in.append("max_fails")
                     elif rc == 2:
@@ -2175,20 +2290,9 @@ def cmd_supervise(args):
             aborted = False
             last_hb = time.monotonic()
             while now_epoch() < next_try:
-                if sig_stop["flag"] or os.path.exists(os.path.join(proj_dir, "stop")):
-                    st, sc, sr, conds = resolve_stop_conditions(["manual_stop"])
-                    fin_now = now_epoch()
-                    try:
-                        os.unlink(os.path.join(proj_dir, "stop"))
-                    except OSError:
-                        pass
-                    update_run_meta(proj_dir, run_id, {
-                        "status": st, "stop_code": sc, "stop_reason": sr, "stop_conditions": conds,
-                        "finished_epoch": fin_now, "finished_at": fmt_ts(fin_now),
-                        "coordinator_pid": None, "service_pid": None, "caffeinate_pid": None,
-                        "next_recovery_epoch": None, "next_recovery_at": None,
-                    })
-                    write_summary_state(proj_dir, "CONTINUE")
+                if stop_mark():
+                    settle_lanes()
+                    finish_manual()
                     aborted = True
                     break
                 if get_login_session() != cur_session:
@@ -2217,8 +2321,8 @@ def cmd_supervise(args):
         if coord_proc is not None and coord_proc.poll() is None:
             try:
                 coord_proc.terminate()
-                # 取りまとめの後始末は、見張りを約9秒まで待つ。それより先に抜けない
-                coord_proc.wait(timeout=15)
+                # 取りまとめの後始末は、レーンを約9秒、力ずくで止めた見張りを約9秒まで待つ。それより先に抜けない
+                coord_proc.wait(timeout=25)
             except (OSError, subprocess.SubprocessError):
                 pass
         if caf_proc is not None and caf_proc.poll() is None:
@@ -2485,6 +2589,7 @@ def main(argv):
     p_stop = sub.add_parser("stop")
     p_stop.add_argument("--home", required=True)
     p_stop.add_argument("--project", required=True)
+    p_stop.add_argument("--now", action="store_true")
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--home", required=True)

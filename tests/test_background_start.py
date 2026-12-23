@@ -559,7 +559,7 @@ print(json.dumps({"type": "result", "subtype": "success", "duration_ms": 10, "to
             wait_until(lambda: q1_s.exists(), msg="demo-run Q01 started")
             subprocess.run([str(RELAY), "demo-run", "stop"], env=env, check=True, capture_output=True)
             st_mid = subprocess.run([str(RELAY), "demo-run", "status"], env=env, capture_output=True, text=True).stdout
-            self.assertIn("停止要求済み・現在の区切りを処理中", st_mid)
+            self.assertIn("停止待ち：終わったら停止", st_mid)
             q1_g.write_text("go\n", encoding="utf-8")
             wait_run_settled(proj, "STOPPED", timeout=20, msg="demo-run STOPPED")
             self.assertEqual(read_run_json(proj)["stop_code"], "manual_stop")

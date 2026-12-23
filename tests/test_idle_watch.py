@@ -205,6 +205,24 @@ class WatchTest(Base):
         self.assertGone(a), self.assertGone(d)
         self.assertFalse(self.mark.exists())
 
+    def test_stop_only_never_cuts_but_stops_everything_on_term(self):
+        """検証・レビューに付ける見張り：動きがなくても止めず、合図が来たら、孫が残した孤児まで止める。"""
+        p = self.talk("g=subprocess.Popen([PY,'-c','import subprocess,sys,time; time.sleep(1); "
+                      "subprocess.Popen([\"/bin/sh\",\"-c\",\"/bin/sh -c \\\\\"$0\\\\\" sh \\\\\"$1\\\\\" & sleep 0.3\",sys.argv[1],sys.argv[2]]).wait(); "
+                      "time.sleep(60)',LOOP,D+'/deep.pid'],stdout=out,start_new_session=True); g.wait()")
+        self.mark = self.dir / "mark"
+        w = subprocess.Popen([str(WATCH), "--pid", str(p.pid), "--log", str(self.log), "--mark", str(self.mark),
+                              "--token", self.token, "--idle", "1", "--max", "1", "--stop-only"])
+        self.addCleanup(lambda: (w.kill(), w.wait()))
+        deep = self.pid("deep")
+        time.sleep(6)
+        self.assertIsNone(p.poll()), self.assertIsNone(w.poll())
+        w.terminate()
+        self.assertEqual(w.wait(timeout=15), 0)
+        p.wait(timeout=5)
+        self.assertGone(deep)
+        self.assertFalse(self.mark.exists())
+
     def test_usr1_only_ends_the_watch(self):
         p = self.talk("a=loop('a',start_new_session=True); time.sleep(60)")
         w = self.watch(p, idle=60)
@@ -420,7 +438,7 @@ class RelayTest(RelayBase):
         self.project("result(); loop('w').wait()\n")
         p = self.start()
         w = self.pid("w")
-        (self.proj / "stop").touch()
+        (self.proj / "stop").write_text("now\n")
         self.assertEqual(p.wait(timeout=60), 4, self.out())
         self.assertGone(w)
         self.assertEqual(len(self.prompts()), 1)

@@ -8,7 +8,8 @@
 #   agent-relay notifier install|uninstall|status|test [案件] … クリックで関連ダッシュボードへ戻る macOS 通知アプリ（AgentRelayNotifier.app）の導入・確認・試験送信
 #   agent-relay <案件> [区切りの数]     … 従来のフォアグラウンド実行（既定 6）
 #   agent-relay <案件> watch [N]        … レーンごとの今の区切りのログを頭に [N] を付けて読みやすく追い、次の区切りにも移る（N でそのレーンだけ。Ctrl-C で抜ける）
-#   agent-relay <案件> stop             … 今の区切りが終わったら止める（止めの印を置く）
+#   agent-relay <案件> stop             … 終わったら停止：新しい項目を配らず、作業中の項目を main に入れてレーンを空けてから止まる
+#   agent-relay <案件> stop --now       … すぐ停止：会話・検証・レビューをその場で止め、続きをレーンに残す（次の start で続きから）
 #   agent-relay <案件> status           … 取りまとめが動いているか・レーンごとの項目と状態・state・「次にやる」の一番上
 #   agent-relay <案件> usage            … 区切りごとの時間・費用・トークン
 #   agent-relay <案件> queue-edit begin|end|insert … ロックと差分で安全に queue.md を直す（insert --top|--after Qnn [--exclusive <名|Qnn>] [--barrier] "<行>"）
@@ -19,7 +20,7 @@
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
-#     窓口が書くもの：<案件>/inbox/*.md（区切りの会話への答え・指示）・until（HH:MM）・models（「Q12 opus」）・stop・desk/resume
+#     窓口が書くもの：<案件>/inbox/*.md（区切りの会話への答え・指示）・until（HH:MM）・models（「Q12 opus」）・stop（空か drain＝終わったら停止、now＝すぐ停止）・desk/resume
 #     DESK_INTERVAL=秒（リレーが動いている間。既定 180）・DESK_IDLE=秒（止まっている間。既定 600）
 # 退避ブランチ（relay/stopped/...・relay/leftover/...）からの戻し方（REPO で実行）：
 #   stopped（コミット＋未コミット変更）：git checkout -b restore/<項目> main && git cherry-pick main..<ブランチ>^1 && git stash apply <ブランチ>
@@ -201,11 +202,19 @@ WATCH_ID=""
 watch_prepare() {
   : > "$1/idle_kill"
   : > "$1/rc"   # 会話の途中で子が落ちたとき、前の会話の終了コードで失敗を分けない
+  watch_new_id
+}
+watch_new_id() {
   WATCH_ID="${RELAY_WATCH_ID:+$RELAY_WATCH_ID:}relay-${sysparams[pid]}-$(date +%s)-${RANDOM}."
 }
 # 使い方：watch_start 会話のPID ログ レーンのフォルダ（WPID に見張りの PID を入れる）
 watch_start() {
   "$WATCH" --pid "$1" --log "$2" --mark "$3/idle_kill" --token "$WATCH_ID" --idle "$IDLE_KILL" --max "$IDLE_KILL_MAX" </dev/null &
+  WPID=$!
+}
+# 検証・レビューにつける見張り。自分からは止めず、レーンが止められたときに子孫と孤児を残さず止めるためだけに付ける
+watch_start_stop_only() {
+  "$WATCH" --pid "$1" --log /dev/null --mark /dev/null --token "$WATCH_ID" --stop-only </dev/null &
   WPID=$!
 }
 # 会話が終わったら呼ぶ。見張りが止めている途中なら、残りを止め終わるまで待つ
@@ -380,6 +389,15 @@ fi
 [ -n "$LANE_ROOT" ] || LANE_ROOT="${REPO}-lanes"
 STATE=$DIR/state
 STOPFLAG=$DIR/stop
+STOPV="$SCRIPT_DIR/../dashboard/stop_view.py"   # 停止の印の中身と言葉の決まり（種類は drain＝終わったら停止・now＝すぐ停止）
+
+# すぐ停止が頼まれているか（中身が空・知らない語の印は「終わったら停止」）
+stop_now_requested() {
+  local k=""
+  [ -e "$STOPFLAG" ] || return 1
+  { read -r k < "$STOPFLAG"; } 2>/dev/null
+  [ "$k" = now ]
+}
 mkdir -p "$DIR/log"
 
 counter_repo_max() {
@@ -459,8 +477,14 @@ case "${1:-}" in
     done ;;
   stop)
     shift
-    [ $# -eq 0 ] || { echo "エラー：stop に不要な引数があります：$*" >&2; exit 2; }
-    "$SVC" stop --home "$HOME_DIR" --project "$NAME"
+    sp_args=(stop --home "$HOME_DIR" --project "$NAME")
+    if [ $# -eq 1 ] && [ "$1" = "--now" ]; then
+      sp_args+=(--now)
+    elif [ $# -gt 0 ]; then
+      echo "エラー：stop に使えない引数です：$*（何もしていない。使い方：agent-relay $NAME stop ＝終わったら停止 ／ agent-relay $NAME stop --now ＝すぐ停止）" >&2
+      exit 2
+    fi
+    "$SVC" "${sp_args[@]}"
     exit $? ;;
   status)
     shift
@@ -1070,7 +1094,7 @@ clear_lane_files() {
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
            dispatched_run_id log logs start model rc commits idle_kill idle_kills \
-           item_fails item_fail_why item_failed; do
+           item_fails item_fail_why item_failed left_why; do
     rm -f "$lane_dir/$f"
   done
 }
@@ -1139,6 +1163,34 @@ other_lane_has_fix_priority() {
   return 1
 }
 
+# --- レーンを止める所（すぐ停止・取りまとめの SIGTERM）---
+# レーンは SIGTERM を受けても、切ってよい所（会話・検証・レビューの終わりを待つ間と、取り込み待ちの間）でだけ止まる。
+# それ以外（rebase・main への取り込み・退避・段階の記録）は終えてから、次の切れ目で止まる。
+# 長くかかるものを足すときは、裏で起こして lane_wait_child で待つ（前で待つと、終わるまで止まらない）
+CUT_OK=0 CUT_PENDING=0 CUTTING=0 LANE_RC=0 CPID="" WPID=""
+
+lane_cut() {
+  [ "$CUTTING" -eq 0 ] || return 0
+  CUTTING=1
+  [ -n "$WPID" ] && kill_tree "$WPID"   # 見張りに先に伝える（会話が消えたあとも、覚えておいた子孫・孤児を止める）
+  [ -n "$CPID" ] && kill_tree "$CPID"
+  while [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; do wait "$WPID" 2>/dev/null; done
+  echo 143 > "$lane_dir/rc"
+  exit 143
+}
+lane_cut_check() {
+  [ "$CUT_PENDING" -eq 0 ] || lane_cut
+}
+# CPID の終わりを待つ（見張り WPID は起こしてあること）。終了コードは LANE_RC
+lane_wait_child() {
+  CUT_OK=1
+  lane_cut_check
+  wait "$CPID"; LANE_RC=$?
+  CUT_OK=0
+  watch_end
+  CPID=""; WPID=""
+}
+
 # 検証コマンド1回分の実行と記録。
 # merge_lane_once のローカル変数を参照する。レーンを片付けても案件の log に試行を残す。
 # 記録に失敗したら verify_infra=1 を立てて 125 を返す（過去の verify.out を今回の結果として渡さず、流し直しもしない）。
@@ -1164,9 +1216,14 @@ verify_attempt() {
   { printf 'item=%s\nlane=%s\nattempt=%s\nlog=%s\n' "$task" "$n" "$2" "$base.log" > "$base.active" \
     && mv -f "$base.active" "$lane_dir/verify_active"; } 2>/dev/null
   started=$EPOCHREALTIME
-  ( cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" \
-      RELAY_VERIFY_ID="${1:t}" RELAY_VERIFY_ATTEMPT="$2" RELAY_VERIFY_DIR="$1" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1
-  rc=$?
+  # zsh は裏で起こした子に SIGINT・SIGQUIT を無視させる。検証の中のテストが困らないよう、既定に戻す（一度 trap を張らないと戻らない）
+  ( trap : INT QUIT; trap - INT QUIT
+    cd "$wt" && export RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" CHANGED="$changed" RELAY_WATCH_ID="$WATCH_ID" \
+      RELAY_VERIFY_ID="${1:t}" RELAY_VERIFY_ATTEMPT="$2" RELAY_VERIFY_DIR="$1" && eval "$VERIFY_CMD" ) > "$base.log" 2>&1 &
+  CPID=$!
+  watch_start_stop_only "$CPID"
+  lane_wait_child
+  rc=$LANE_RC
   { : > "$base.done" && mv -f "$base.done" "$lane_dir/verify_active"; } 2>/dev/null
   # noclobber（O_EXCL）で新規作成のみ。シンボリックリンク・ディレクトリには書き込まない。
   ( set -o noclobber; cat "$base.log" > "$lane_dir/verify.out" ) || return 125
@@ -1189,33 +1246,39 @@ record_merge_wait() {
 
 # 戻り値：
 #   0 = 取り込み成功（phase=merged）
-#   3 = stop 印で待ちを中断（phase=merging のまま）
+#   3 = 「終わったら停止」が頼まれていて、いまは取り込めない（left_why に理由。phase=merging のまま次の起動へ）
 #  10 = rebase 衝突（merge_fail_* を書いてロック解放済み）
 #  11 = VERIFY_CMD が最終的に落ちた（merge_fail_* を書いてロック解放済み）
 merge_lane_once() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" br="relay/lane$1" work_tmp="$DIR/lanes/$1/work"
   local fd M cur_br wait_reason notified=0 waited yield_cnt=0 rebase_out changed vrc verify_infra=0
-  local wait_from="" wait_min=0 head verified=""
+  local wait_from="" wait_min=0 head verified="" stop_seen
   zmodload zsh/datetime 2>/dev/null && wait_from=$EPOCHREALTIME
   echo merging > "$lane_dir/phase"
   while true; do
-    if [ -e "$STOPFLAG" ]; then
-      rm -f "$lane_dir/waiting_merge"
-      return 3
-    fi
+    lane_cut_check
+    # 停止が頼まれていても取り込みは試す。頼まれたあとに試してだめなら、待たずに次の起動へ回す
+    stop_seen=0
+    [ -e "$STOPFLAG" ] && stop_seen=1
 
     # 起こし直しが終わったレーンを先に通す
     if [ ! -f "$lane_dir/fix_priority" ]; then
       yield_cnt=0
       while [ "$yield_cnt" -lt 30 ] && other_lane_has_fix_priority "$n"; do
-        [ -e "$STOPFLAG" ] && { rm -f "$lane_dir/waiting_merge"; return 3; }
+        lane_cut_check
         sleep 1
         yield_cnt=$((yield_cnt + 1))
       done
     fi
 
     : >> "$DIR/merge.lock"
-    zsystem flock -f fd "$DIR/merge.lock" || return 1
+    # ロックを待つ間は合図で抜けられないので、1秒ごとに区切って見る（2＝時間切れ）
+    while true; do
+      lane_cut_check
+      zsystem flock -t 1 -f fd "$DIR/merge.lock" && break
+      [ $? -eq 2 ] || return 1
+    done
+    lane_cut_check
     # 最初の1回は 0 秒でも残す。下の「取り込み待ち」のやり直しでは、1秒以上待ったときだけ足す（やり直しのたびに行を増やさない）
     record_merge_wait "$n" "$wait_from" "$wait_min"
     wait_min=1
@@ -1224,10 +1287,10 @@ merge_lane_once() {
       M=$(git -C "$REPO" rev-parse main)
       local need_verify=0
       if ! git -C "$wt" merge-base --is-ancestor "$M" HEAD; then
+        echo 1 > "$lane_dir/need_verify"   # rebase の直後に落ちても、次の起動で検証を抜かさない
         rebase_out=$(git -C "$wt" rebase "$M" 2>&1)
         if [ $? -ne 0 ]; then
           git -C "$wt" rebase --abort >/dev/null 2>&1
-          echo 1 > "$lane_dir/need_verify"
           rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority"
           printf "conflict\n" > "$lane_dir/merge_fail_reason"
           printf "%s\n" "$M" > "$lane_dir/merge_fail_m"
@@ -1235,7 +1298,6 @@ merge_lane_once() {
           zsystem flock -u "$fd" 2>/dev/null
           return 10
         fi
-        echo 1 > "$lane_dir/need_verify"
         need_verify=1
       elif [ -f "$lane_dir/need_verify" ] || [ -f "$lane_dir/fix_priority" ]; then
         need_verify=1
@@ -1257,6 +1319,7 @@ merge_lane_once() {
           zsystem flock -u "$fd" 2>/dev/null
           return 1
         }
+        watch_new_id   # 流し直しでも同じ印にする（環境変数が変わると、工程の再利用が効かなくなる）
         for attempt in 1 2; do
           verify_attempt "$session" "$attempt"
           vrc=$?
@@ -1301,11 +1364,21 @@ merge_lane_once() {
         zsystem flock -u "$fd" 2>/dev/null
         return 0
       fi
+      if [ "$(git -C "$REPO" rev-parse main 2>/dev/null)" != "$M" ]; then
+        # 検証の間に main が進んだだけなら、待たずに載せ直す
+        zsystem flock -u "$fd" 2>/dev/null
+        continue
+      fi
       wait_reason="REPO の直しかけと重なる"
     else
       wait_reason="REPO が main でない（現在：${cur_br:-detached}）"
     fi
     zsystem flock -u "$fd" 2>/dev/null
+    if [ "$stop_seen" -eq 1 ]; then
+      rm -f "$lane_dir/waiting_merge"
+      echo "停止を頼まれたが main に取り込めない：${wait_reason}" > "$lane_dir/left_why"
+      return 3
+    fi
     echo 1 > "$lane_dir/waiting_merge"
     if [ "$notified" -eq 0 ]; then
       notify "$NAME" "[レーン$n] main への取り込み待ち（${wait_reason}）。解消まで待つ"
@@ -1313,10 +1386,8 @@ merge_lane_once() {
     fi
     waited=0
     while [ "$waited" -lt "$MERGE_RETRY_SEC" ]; do
-      if [ -e "$STOPFLAG" ]; then
-        rm -f "$lane_dir/waiting_merge"
-        return 3
-      fi
+      lane_cut_check
+      [ -e "$STOPFLAG" ] && break   # 待たずにもう1回だけ試す
       sleep 1
       waited=$((waited + 1))
     done
@@ -1328,7 +1399,7 @@ merge_lane_once() {
 # 戻り値：
 #   0 = 取り込み成功（phase=merged）
 #   2 = STOP（state 更新済み。呼び出し元で relay/stopped に退避する）
-#   3 = stop 印で中断（phase=merging のまま）
+#   3 = 停止が頼まれていて取り込めない（phase=merging のまま）
 #   4 = 起こし直しが途中で落ちた（state 未記入。phase=fixing のまま backoff へ）
 # 引数：n [temp_stash_var_name]
 merge_and_fix_lane() {
@@ -1436,14 +1507,14 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
         local fix_ext_rev=0
         [ "$rb_fix" = "codex" ] && fix_ext_rev=1
         relay_check_prepare "$work_tmp"
+        lane_cut_check
         watch_prepare "$lane_dir"
         ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
         watch_start "$CPID" "$fix_log" "$lane_dir"
-        wait "$CPID"; fix_rc=$?
-        watch_end
-        CPID=""; WPID=""
+        lane_wait_child
+        fix_rc=$LANE_RC
         echo "$fix_rc" > "$lane_dir/rc"
         echo "$fix_log" >> "$lane_dir/logs"
 
@@ -1540,7 +1611,6 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
 # 戻り値：
 #   0 = PASS（またはレビュー不要でスキップ）
 #   2 = STOP（phase=review_stopped または HOLD を記録済み）
-#   3 = stop 印で中断（stop_paused を立て phase=reviewing のまま）
 #   4 = 一時失敗／修正途中落ち（FAIL → backoff へ）
 review_gate_lane() {
   local n=$1 item=$2 scope=${3:-full} base_override=${4:-} max_cycles=${5:-${REVIEW_MAX_FIX_CYCLES:-2}}
@@ -1646,7 +1716,8 @@ review_gate_lane() {
         fi ;;
       *)
         # 修正途中で落ちた場合：保存済み prev_json があれば同じ blocking 指摘で修正を再開する
-        if [ -n "$prev_json" ] && [ -f "$prev_json" ]; then
+        # full が PASS 済みなら、切れたのは取り込みの直しのあとの再レビュー（fix_diff）の指摘の直し。古い PASS の結果では直せないので、レビューからやり直す
+        if [ -n "$prev_json" ] && [ -f "$prev_json" ] && [ ! -s "$lane_dir/review_passed_head" ]; then
           resume_fix_now=1
         fi ;;
     esac
@@ -1655,12 +1726,6 @@ review_gate_lane() {
   while true; do
     local out_json="$prev_json"
     if [ "$resume_fix_now" -eq 0 ]; then
-      if [ -e "$STOPFLAG" ]; then
-        echo reviewing > "$lane_dir/phase"
-        echo 1 > "$lane_dir/stop_paused"
-        return 3
-      fi
-
       head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null); git_rc=$?
       base_sha=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
       if [ "$git_rc" -ne 0 ] || [ -z "$head_sha" ] || [ -z "$base_sha" ]; then
@@ -1673,7 +1738,7 @@ review_gate_lane() {
       local total_rev_num=$((total_rounds_persisted + 1))
 
       echo reviewing > "$lane_dir/phase"
-      rm -f "$lane_dir/stop_paused"
+      lane_cut_check
 
       local rev_ts=$(date +%Y%m%d-%H%M%S)
       out_json="$DIR/review/${rev_ts}-L${n}-rev${total_rev_num}.json"
@@ -1704,11 +1769,12 @@ review_gate_lane() {
       [ -s "$lane_dir/review_rebuttal.md" ] && rev_args+=(--rebuttal-file "$lane_dir/review_rebuttal.md")
 
       echo "[レーン$n] $item Codex レビュー開始（${next_round}回目・scope=${scope}）→ $out_json"
-      "$REV" "${rev_args[@]}" &
+      watch_new_id
+      RELAY_WATCH_ID="$WATCH_ID" "$REV" "${rev_args[@]}" &
       CPID=$!
-      wait "$CPID"
-      local rrc=$?
-      CPID=""
+      watch_start_stop_only "$CPID"
+      lane_wait_child
+      local rrc=$LANE_RC
 
       if [ "$rrc" -eq 20 ]; then
         write_hold "$n" "$item" "Codex レビュー後に作業ツリーが変化した（read-only 逸脱）"
@@ -1760,12 +1826,6 @@ review_gate_lane() {
       return 2
     fi
 
-    if [ -e "$STOPFLAG" ]; then
-      echo reviewing > "$lane_dir/phase"
-      echo 1 > "$lane_dir/stop_paused"
-      return 3
-    fi
-
     local sid=$(cat "$lane_dir/session" 2>/dev/null)
     if [ -z "$sid" ]; then
       printf "STOP: %s session_id がなく Codex レビュー指摘の修正に起こし直しできない\n" "$item" > "$lane_dir/state"
@@ -1790,14 +1850,14 @@ review_gate_lane() {
     local fix_log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L${n}-fix-rev${total_rounds_persisted}.jsonl"
     echo "[レーン$n] $item Codex 指摘修正（${next_cycle}/${max_cycles}回目・$fix_model・--resume $sid）→ $fix_log"
     relay_check_prepare "$work_tmp"
+    lane_cut_check
     watch_prepare "$lane_dir"
     ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
         --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
     CPID=$!
     watch_start "$CPID" "$fix_log" "$lane_dir"
-    wait "$CPID"; local fix_rc=$?
-    watch_end
-    CPID=""; WPID=""
+    lane_wait_child
+    local fix_rc=$LANE_RC
     echo "$fix_rc" > "$lane_dir/rc"
     echo "$fix_log" >> "$lane_dir/logs"
 
@@ -1842,6 +1902,25 @@ review_gate_lane() {
   done
 }
 
+# 作業ツリーの未コミット残りを一時退避（TEMP_STASH）して clean にする。できなければ HOLD を書いて 1
+stash_uncommitted() {
+  local n=$1 item=$2 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1"
+  [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ] || return 0
+  if [ -n "$TEMP_STASH" ]; then
+    write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で作業ツリーにも未コミット残りがある"
+    return 1
+  fi
+  git -C "$wt" add -A >/dev/null 2>&1
+  TEMP_STASH=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
+  if [ -z "$TEMP_STASH" ]; then
+    write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
+    return 1
+  fi
+  printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
+  git -C "$wt" reset --hard HEAD >/dev/null 2>&1
+  return 0
+}
+
 # コミットがあるときの取り込み＋後処理（leftover は取り込み成功後にのみ作る）
 commit_and_merge_phase() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" item=$2
@@ -1849,24 +1928,15 @@ commit_and_merge_phase() {
   TEMP_STASH=$(cat "$lane_dir/temp_stash" 2>/dev/null)
 
   # レビュー停止後にクラッシュ復旧した場合：再レビュー・マージせず退避だけを完遂する
-  local pre_ph=$(cat "$lane_dir/phase" 2>/dev/null)
-  if [ "$pre_ph" != "review_stopped" ]; then
-    if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
-      if [ -n "$TEMP_STASH" ]; then
-        write_hold "$n" "$item" "既に未コミット残り（$TEMP_STASH）がある状態で作業ツリーにも未コミット残りがある"
-        echo finished > "$lane_dir/phase"
-        return 0
-      fi
-      git -C "$wt" add -A >/dev/null 2>&1
-      TEMP_STASH=$(git -C "$wt" stash create "relay leftover: $item" 2>/dev/null)
-      if [ -z "$TEMP_STASH" ]; then
-        write_hold "$n" "$item" "未コミット残りの一時退避に失敗した（作業ツリーはそのまま残した）"
-        echo finished > "$lane_dir/phase"
-        return 0
-      fi
-      printf "%s\n" "$TEMP_STASH" > "$lane_dir/temp_stash"
-      git -C "$wt" reset --hard HEAD >/dev/null 2>&1
-    fi
+  local pre_ph=$(cat "$lane_dir/phase" 2>/dev/null) keep_tree=0
+  # レビュー指摘の直しの途中で切れた場合：書きかけの直しは、同じ会話が続きに使うので作業ツリーに残す
+  if [ "$pre_ph" = "review_fixing" ] && [ ! -s "$lane_dir/state" ] && [ -s "$lane_dir/session" ] && [ ! -s "$lane_dir/review_passed_head" ] \
+     && [ -f "$(jq -r '.last_json // empty' "$lane_dir/review_checkpoint.json" 2>/dev/null)" ]; then
+    keep_tree=1
+  fi
+  if [ "$pre_ph" != "review_stopped" ] && [ "$keep_tree" -eq 0 ] && ! stash_uncommitted "$n" "$item"; then
+    echo finished > "$lane_dir/phase"
+    return 0
   fi
 
   review_gate_lane "$n" "$item" full "" "${REVIEW_MAX_FIX_CYCLES:-2}"
@@ -1881,9 +1951,11 @@ commit_and_merge_phase() {
         rrc=2 ;;
     esac
   fi
-  if [ "$rrc" -eq 3 ]; then
+  if [ "$rrc" -eq 0 ] && [ "$keep_tree" -eq 1 ] && ! stash_uncommitted "$n" "$item"; then
+    echo finished > "$lane_dir/phase"
     return 0
-  elif [ "$rrc" -eq 4 ]; then
+  fi
+  if [ "$rrc" -eq 4 ]; then
     return 0
   elif [ "$rrc" -ne 0 ]; then
     rm -f "$lane_dir/fix_priority"
@@ -1918,7 +1990,7 @@ commit_and_merge_phase() {
     fi
     return 0
   elif [ "$mrc" -eq 3 ]; then
-    # stop 印で取り込み待ち中断：temp_stash はファイルに保持したまま phase=merging で抜ける
+    # 停止が頼まれていて取り込めない：temp_stash はファイルに保持したまま phase=merging で抜ける
     return 0
   elif [ "$mrc" -eq 4 ]; then
     # 起こし直しが途中で落ちた：temp_stash・need_verify・saved_pub を残して phase=fixing のまま抜ける
@@ -1950,15 +2022,18 @@ run_lane_worker() {
   local n=$1 mode=$2
   [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null
   local lane_dir="$DIR/lanes/$n" wt="$LANE_ROOT/$n" br="relay/lane$n" work_tmp="$DIR/lanes/$n/work"
-  local CPID="" WPID="" TEMP_STASH=""
-  trap - EXIT
-  trap '[ -n "$WPID" ] && kill_tree "$WPID"; [ -n "$CPID" ] && kill_tree "$CPID"; [ -n "$WPID" ] && wait "$WPID" 2>/dev/null; echo 143 > "$lane_dir/rc"; exit 143' INT TERM
+  local TEMP_STASH=""
+  trap - EXIT USR1
+  trap 'CUT_PENDING=1; [ "$CUT_OK" -eq 1 ] && lane_cut' TERM
+  trap 'lane_cut' INT   # 端末の Ctrl-C は動いている git などにも届くので、続けずにその場で止まる
 
   local item=$(cat "$lane_dir/item" 2>/dev/null)
   local line=$(cat "$lane_dir/line" 2>/dev/null)
   local newnums=$(cat "$lane_dir/newnums" 2>/dev/null)
   local cut_why=$(idle_kill_text "$lane_dir") fail_why=$(cat "$lane_dir/item_fail_why" 2>/dev/null)
+  local left_why=$(cat "$lane_dir/left_why" 2>/dev/null) prev_ph=$(cat "$lane_dir/phase" 2>/dev/null)
   : > "$lane_dir/idle_kill"
+  rm -f "$lane_dir/left_why"
 
   if [ "$mode" = "merge_only" ]; then
     mkdir -p "$work_tmp"
@@ -2038,8 +2113,13 @@ run_lane_worker() {
 - 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
     [ -n "$cut_why" ] && PROMPT="$PROMPT
 - 切れた理由：${cut_why}。終わらない待ち（until・sleep のループなど）を裏に残さず、長いテストは分けて流す。"
-    [ -z "$cut_why" ] && [ -n "$fail_why" ] && PROMPT="$PROMPT
+    [ -z "$cut_why" ] && [ -n "$left_why" ] && PROMPT="$PROMPT
+- 切れた理由：${left_why}（会話の失敗ではない）。"
+    [ -z "$cut_why" ] && [ -z "$left_why" ] && [ -n "$fail_why" ] && PROMPT="$PROMPT
 - 切れた理由：${fail_why}。終わるときは必ず state の1行目を書く。"
+    [ "$prev_ph" = fixing ] && [ -s "$lane_dir/merge_fail_tail" ] && PROMPT="$PROMPT
+- main に取り込めなかった（$(cat "$lane_dir/merge_fail_reason" 2>/dev/null)）のを直している途中だった。git rebase main で載せ直し、次の失敗を直す：
+$(cat "$lane_dir/merge_fail_tail")"
     if [ -s "$lane_dir/temp_stash" ]; then
       PROMPT="$PROMPT
 - コミットしなかった変更は agent-relay が退避していて、作業ツリーには出ていない（取り込みのあとで relay/leftover の枝に残す）。作り直さない。"
@@ -2050,14 +2130,14 @@ run_lane_worker() {
   [ "$RB" = "codex" ] && EXT_REV=1
   echo "[レーン$n] $item（$M・review:$RB）開始 $START → $LOG（途中は agent-relay $NAME watch）"
   relay_check_prepare "$work_tmp"
+  lane_cut_check
   watch_prepare "$lane_dir"
   ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$EXT_REV" "$CLAUDE_BIN" -p "$PROMPT" --permission-mode "$PERMISSION_MODE" --model "$M" "${RC_HOOK_ARGS[@]}" \
       --output-format stream-json --verbose > "$LOG" 2>&1 ) &
   CPID=$!
   watch_start "$CPID" "$LOG" "$lane_dir"
-  wait "$CPID"; local RC=$?
-  watch_end
-  CPID=""; WPID=""
+  lane_wait_child
+  local RC=$LANE_RC
   echo "$RC" > "$lane_dir/rc"
 
   local SID
@@ -2255,13 +2335,12 @@ reap_lane() {
   local n=$1 lane_dir="$DIR/lanes/$1"
   local ph=$(cat "$lane_dir/phase" 2>/dev/null)
 
-  # 取り込み待ち・レビュー中に stop 印で抜けた場合：phase と item と作業ツリーを残して止まる
-  if [ "$ph" = "merging" ] || [ -f "$lane_dir/stop_paused" ]; then
-    rm -f "$lane_dir/waiting_merge" "$lane_dir/stop_paused"
-    DRAINING=1
-    COND_MANUAL=1
-    [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+  # 停止が頼まれていて取り込めなかった場合：phase と item と作業ツリーを残して止まる
+  if [ "$ph" = "merging" ]; then
+    rm -f "$lane_dir/waiting_merge"
+    [ -s "$lane_dir/left_why" ] || echo "取り込みの途中でレーンのプロセスが終わった" > "$lane_dir/left_why"
+    notify "$NAME" "[レーン$n] $(cat "$lane_dir/item" 2>/dev/null)：$(cat "$lane_dir/left_why")。レーンに残し、次の start で取り込みから続ける"
+    note_manual_stop
     return 0
   fi
 
@@ -2295,7 +2374,7 @@ reap_lane() {
   local start=$(cat "$lane_dir/start" 2>/dev/null)
   local rc=$(cat "$lane_dir/rc" 2>/dev/null)
 
-  # 区切りを終えられなかった：止めの印（stop）・全体（global）・この項目だけ（item）に分ける
+  # 区切りを終えられなかった：停止待ちの間に人が会話を止めた（stop）・全体（global）・この項目だけ（item）に分ける
   local fail_kind="" fail_why="" fail_n=0
   case "$st" in
     CONTINUE*|DONE*|STOP*) ;;
@@ -2304,7 +2383,7 @@ reap_lane() {
       if [ "${rc:-}" = "143" ]; then rc_why="終了コード 143＝外から止められた"
       else rc_why="${rc_why}。使用量の上限かもしれない"
       fi
-      if [ -e "$STOPFLAG" ] && { [ "${rc:-}" = "143" ] || [ -n "$cut_why" ]; }; then
+      if [ -e "$STOPFLAG" ] && [ "${rc:-}" = "143" ] && [ -z "$cut_why" ]; then
         fail_kind=stop
       else
         judged=$("$OPS" classify-failure "$ph" "${rc:--}" "$(tail -1 "$lane_dir/logs" 2>/dev/null)" 2>/dev/null)
@@ -2490,11 +2569,8 @@ reap_lane() {
       local waiting=0 bo_now=$(cat "$DIR/backoff" 2>/dev/null)
       [[ "$bo_now" == <-> ]] && [ "$(now_epoch)" -lt "$bo_now" ] && waiting=1
       if [ "$fail_kind" = stop ]; then
-        if [ -n "$cut_why" ]; then
-          echo "[レーン$n] $item：${cut_why}。止めの印があるので起こし直さない"
-        else
-          echo "[レーン$n] 止めの印があり終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
-        fi
+        echo "停止を待つ間に、会話が外から止められた（終了コード 143）" > "$lane_dir/left_why"
+        echo "[レーン$n] 停止が頼まれていて終了コード 143 で止まったため人が止めた扱いとし、backoff は書かない（$item）"
       elif [ "$fail_kind" = item ] && [ "$fail_n" -ge "$(item_fail_limit)" ]; then   # ここに来るのは inbox だけ
         : > "$lane_dir/item_fails"   # 人が見たあとの起動では数え直す
         STOP_REASON="STOP: $item が${fail_n}回区切りを終えられなかった（${fail_why}）"
@@ -2506,8 +2582,13 @@ reap_lane() {
       elif [ "$fail_kind" = item ]; then
         local again="待たずに続きから起こし直す（${fail_n}回目）。ほかのレーンは続ける"
         [ "$waiting" -eq 1 ] && again="全体の待ちが明けたら続きから起こし直す（${fail_n}回目）"
-        # 件数の上限だけで止まりかけているときは、失敗した分を戻すので、この起動のうちに起こし直す
-        { [ -n "$COND_SAFETY" ] || [ "$COND_MANUAL" -eq 1 ] || [ "$COND_UNTIL" -eq 1 ] || [ -e "$STOPFLAG" ]; } && again="次の起動で続きから起こし直す（${fail_n}回目）"
+        # 件数の上限だけで止まりかけているときは失敗した分を戻すので、「終わったら停止」では retry_draining_lanes が、この起動のうちに起こし直す
+        LANE_RETRY[$n]=1
+        if [ -e "$STOPFLAG" ] && [ -z "$COND_SAFETY" ] && [ "$waiting" -eq 0 ]; then
+          again="停止の前に続きから起こし直す（${fail_n}回目）"
+        elif [ -n "$COND_SAFETY" ] || [ "$COND_MANUAL" -eq 1 ] || [ "$COND_UNTIL" -eq 1 ] || [ -e "$STOPFLAG" ]; then
+          again="次の起動で続きから起こし直す（${fail_n}回目）"
+        fi
         notify "$NAME" "[レーン$n] $item：${fail_why}。${again}"
       else
         # 待っている間に、先に始まっていたほかのレーンも落ちたのは同じ不調なので、数えない（数えるとレーンの数だけで上限に届く）
@@ -2524,6 +2605,7 @@ reap_lane() {
           [ "$waiting" -eq 1 ] || print -r -- "全体で待機（$item：${fail_why}）" > "$DIR/backoff_why"
           echo $(( $(now_epoch) + BACKOFF_SEC )) > "$DIR/backoff"
           local wait_msg="[レーン$n] $item：区切りを終えられなかった（${fail_why}）。全レーンで$(( BACKOFF_SEC / 60 ))分待ってやり直す"
+          [ -e "$STOPFLAG" ] && wait_msg="[レーン$n] $item：区切りを終えられなかった（${fail_why}）。停止が頼まれているので待たずに止まる。続きは次の start で、待ち（$(( BACKOFF_SEC / 60 ))分）が明けてから"
           if [ "$waiting" -eq 1 ]; then print -r -- "$wait_msg"; else notify "$NAME" "$wait_msg"; fi
         fi
       fi ;;
@@ -2557,7 +2639,7 @@ run_meta_init() {
       --argjson disp "$DISPATCHED" \
       --argjson fails "$FAILS" \
       --argjson stops "$STOPS" \
-      '{initialized: true, initialized_epoch: $init_ep, status: "RUNNING", coordinator_pid: $cpid, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops}')
+      '{initialized: true, initialized_epoch: $init_ep, stop_kinds: true, status: "RUNNING", coordinator_pid: $cpid, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops}')
     "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" >/dev/null 2>&1
   else
     local start_str
@@ -2579,15 +2661,15 @@ run_meta_init() {
       --argjson uts "$until_ts_json" \
       --argjson skip "$skip_b" \
       --argjson cpid "$MAIN_PID" \
-      '{project: $proj, home_dir: $home, mode: "direct", login_session: $ls, status: "RUNNING", started_epoch: $sep, started_at: $sat, updated_epoch: $sep, updated_at: $sat, finished_epoch: null, finished_at: null, initialized: true, initialized_epoch: $sep, max_count: $maxc, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, until_hm: $uhm, until_ts: $uts, skip_on_stop: $skip, service_pid: null, coordinator_pid: $cpid, stop_requested: false, stop_code: null, stop_reason: null, stop_conditions: [], wait_reason: null, wait_until_epoch: null, wait_until_at: null, recovery_attempts: 0, recovery_timestamps: [], next_recovery_epoch: null, next_recovery_at: null}')
+      '{project: $proj, home_dir: $home, mode: "direct", login_session: $ls, status: "RUNNING", started_epoch: $sep, started_at: $sat, updated_epoch: $sep, updated_at: $sat, finished_epoch: null, finished_at: null, initialized: true, initialized_epoch: $sep, max_count: $maxc, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, until_hm: $uhm, until_ts: $uts, skip_on_stop: $skip, service_pid: null, coordinator_pid: $cpid, stop_kinds: true, stop_requested: false, stop_kind: null, stop_code: null, stop_reason: null, stop_conditions: [], wait_reason: null, wait_until_epoch: null, wait_until_at: null, recovery_attempts: 0, recovery_timestamps: [], next_recovery_epoch: null, next_recovery_at: null}')
     "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --create --json-patch "$patch" >/dev/null 2>&1
   fi
 }
 
 run_meta_heartbeat() {
   [ -n "${MAIN_PID:-}" ] || return 0
-  local st_val="RUNNING" w_reason_json="null" w_ep_json="null" w_at_json="null" stop_b=false
-  [ -e "$STOPFLAG" ] && stop_b=true
+  local st_val="RUNNING" w_reason_json="null" w_ep_json="null" w_at_json="null" stop_b=false stop_k=""
+  [ -e "$STOPFLAG" ] && { stop_b=true; stop_k=$(stop_kind_name); }
   if [ "${IN_BACKOFF:-0}" -eq 1 ] && [ "$DRAINING" -eq 0 ] && [ -n "${BO_TS:-}" ]; then
     st_val="WAITING"
     local w_why=$(cat "$DIR/backoff_why" 2>/dev/null)
@@ -2605,10 +2687,11 @@ run_meta_heartbeat() {
     --argjson stops "$STOPS" \
     --argjson cpid "$MAIN_PID" \
     --argjson sreq "$stop_b" \
+    --arg skind "$stop_k" \
     --argjson wr "$w_reason_json" \
     --argjson wep "$w_ep_json" \
     --argjson wat "$w_at_json" \
-    '{status: $st, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, coordinator_pid: $cpid, stop_requested: $sreq, wait_reason: $wr, wait_until_epoch: $wep, wait_until_at: $wat}')
+    '{status: $st, dispatched: $disp, consecutive_fails: $fails, consecutive_stops: $stops, coordinator_pid: $cpid, stop_requested: $sreq, stop_kind: (if $skind == "" then null else $skind end), wait_reason: $wr, wait_until_epoch: $wep, wait_until_at: $wat}')
   "$SVC" update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" >/dev/null 2>&1
 }
 
@@ -2625,6 +2708,9 @@ run_meta_finalize() {
   # until ファイルで止まったときは until_hm と組で until_ts・until_source も書く（古い until_ts との食い違いを残さない）
   if [ -n "${UNTIL_HIT_TS:-}" ] && [[ "$UNTIL_HIT_TS" == <-> ]]; then
     patch=$(jq -cn --argjson p "$patch" --argjson uts "$UNTIL_HIT_TS" '$p + {until_ts: $uts, until_source: "file"}')
+  fi
+  if [ "$COND_MANUAL" -eq 1 ]; then
+    patch=$(jq -cn --argjson p "$patch" --arg k "$(stop_kind_name)" '$p + {stop_requested: true, stop_kind: $k}')
   fi
   local upd_args=(update-run --home "$HOME_DIR" --project "$NAME" --run-id "$RUN_ID" --json-patch "$patch" --finalize-conditions "$conds")
   [ -n "$detail" ] && upd_args+=(--detail "$detail")
@@ -2688,22 +2774,47 @@ queue_observe --startup   # 止まっていた間の直接編集は、記録だ�
 lane_wait_start
 
 typeset -A LANE_PID
+typeset -A LANE_RETRY   # 「終わったら停止」の間に、この起動のうちに起こし直すレーン
 POLL_SLEEP_PID=""   # 見回りの合間の sleep
+STOP_NOW=0          # すぐ停止に入ったか。一度入ったら、印が書き換わっても戻さない
 
-cleanup_all() {
+stop_kind_name() {
+  if [ "$STOP_NOW" -eq 1 ] || stop_now_requested; then echo now; else echo drain; fi
+}
+
+# 人の停止の依頼に入る（すぐ停止かは STOP_NOW）
+note_manual_stop() {
+  COND_MANUAL=1
+  DRAINING=1
+  [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
+  [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+  stop_now_requested && STOP_NOW=1
+  return 0
+}
+
+# 動いているレーンに止まるよう伝え、消えるまで待つ（レーンは途中で切れない処理を終えてから止まる。lane_cut）。
+# 引数の秒を過ぎても残るものは、子孫ごと力ずくで止める
+stop_lanes() {
   local n p i
-  local -a watchers
-  [ -n "$POLL_SLEEP_PID" ] && kill -TERM "$POLL_SLEEP_PID" 2>/dev/null
-  [ -n "$ADVICE_PID" ] && kill -TERM "$ADVICE_PID" 2>/dev/null   # 合図だけ先に送り、待つのはレーンを止めたあと
+  local -a pids watchers
   for n in $(seq 1 "$LANES"); do
     p=${LANE_PID[$n]:-$(cat "$DIR/lanes/$n/pid" 2>/dev/null)}
     if [ -n "$p" ] && is_relay_pid "$p" "$NAME"; then
-      # 見張りに先に伝える（会話が消えたあとも、覚えておいた子孫・孤児を止める）
-      watchers+=( $(pgrep -P "$p" -f relay-watch 2>/dev/null) )
-      (( $#watchers )) && kill -TERM "${watchers[@]}" 2>/dev/null
-      kill_tree "$p"
+      pids+=("$p")
+      kill -TERM "$p" 2>/dev/null
     fi
-    rm -f "$DIR/lanes/$n/pid"
+  done
+  for i in {1..$(( $1 * 10 ))}; do
+    for p in "${pids[@]}"; do
+      kill -0 "$p" 2>/dev/null && { sleep 0.1; continue 2; }
+    done
+    return 0
+  done
+  for p in "${pids[@]}"; do
+    kill -0 "$p" 2>/dev/null || continue
+    watchers+=( $(pgrep -P "$p" -f relay-watch 2>/dev/null) )
+    (( $#watchers )) && kill -TERM "${watchers[@]}" 2>/dev/null
+    kill_tree "$p"
   done
   for i in {1..90}; do   # 見張りは長くても約8秒で諦める
     for p in "${watchers[@]}"; do
@@ -2711,6 +2822,16 @@ cleanup_all() {
     done
     break
   done
+  for p in "${pids[@]}"; do kill -KILL "$p" 2>/dev/null; done
+  return 0
+}
+
+cleanup_all() {
+  local n
+  [ -n "$POLL_SLEEP_PID" ] && kill -TERM "$POLL_SLEEP_PID" 2>/dev/null
+  [ -n "$ADVICE_PID" ] && kill -TERM "$ADVICE_PID" 2>/dev/null   # 合図だけ先に送り、待つのはレーンを止めたあと
+  stop_lanes 9
+  for n in $(seq 1 "$LANES"); do rm -f "$DIR/lanes/$n/pid"; done
   advice_stop
   if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then
     rm -f "$DIR/running.pid"
@@ -2718,7 +2839,95 @@ cleanup_all() {
   [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null
 }
 
+# すぐ停止：動いているレーンを止める。終わっていた項目（取り込み済みなど）は後始末し、途中の項目は段階ごとレーンに残す。
+# 人が止めたので、失敗の回数（FAILS・item_fails）にも backoff にも数えない
+cut_active_lanes() {
+  local n p ph item lane_dir
+  local -a cut
+  for n in $(seq 1 "$LANES"); do [ -n "${LANE_PID[$n]:-}" ] && cut+=("$n"); done
+  echo "すぐ停止：レーン${(j:・:)cut} を止める"
+  stop_lanes 60
+  for n in "${cut[@]}"; do
+    wait "${LANE_PID[$n]}" 2>/dev/null
+    unset "LANE_PID[$n]"
+    lane_dir="$DIR/lanes/$n"
+    rm -f "$lane_dir/pid"
+    ph=$(cat "$lane_dir/phase" 2>/dev/null)
+    case "$ph" in
+      merged|finished|reaped|held) reap_lane "$n"; continue ;;
+    esac
+    item=$(cat "$lane_dir/item" 2>/dev/null)
+    lane_wait_put "\"ev\":\"finish\",\"lane\":$n,\"item\":\"$(lane_wait_name "$item")\",\"result\":\"manual\""
+    case "$ph" in
+      merging|reviewing|review_fixing|review_stopped) ;;
+      *)   # 次の起動で新しい会話のログに替わるので、ここまでの使用量を残す
+        with_lock "$DIR/lock" append_usage_locked "$n" "$(cat "$lane_dir/start" 2>/dev/null)" "$item" \
+          "$(cat "$lane_dir/model" 2>/dev/null)" "$(cat "$lane_dir/log" 2>/dev/null)" "STOP(TERM)" "$lane_dir" ;;
+    esac
+    [ "$(cat "$lane_dir/dispatched_run_id" 2>/dev/null)" = "$RUN_ID" ] && [ "$DISPATCHED" -gt 0 ] && DISPATCHED=$((DISPATCHED - 1))
+    rm -f "$lane_dir/dispatched_run_id" "$lane_dir/fix_priority" "$lane_dir/waiting_merge" "$lane_dir/rc"
+    [ -s "$lane_dir/left_why" ] || echo "人がすぐ停止で止めた" > "$lane_dir/left_why"
+  done
+}
+
+in_backoff_now() {
+  local t=$(cat "$DIR/backoff" 2>/dev/null)
+  [[ "$t" == <-> ]] && [ "$(now_epoch)" -lt "$t" ]
+}
+
+# レーン n の子を起こす。mode は run_lane_worker と同じ
+launch_lane() {
+  local n=$1 lane_dir="$DIR/lanes/$1" w_pid
+  if [ "$(cat "$lane_dir/dispatched_run_id" 2>/dev/null)" != "$RUN_ID" ]; then
+    DISPATCHED=$((DISPATCHED + 1))
+    printf "%s\n" "$RUN_ID" > "$lane_dir/dispatched_run_id"
+  fi
+  unset "LANE_RETRY[$n]"
+  run_lane_worker "$n" "$2" &
+  w_pid=$!
+  LANE_PID[$n]=$w_pid
+  echo "$w_pid" > "$lane_dir/pid"
+}
+
+# 途中の項目を続けるときの mode
+resume_mode_of() {
+  case "$(cat "$DIR/lanes/$1/phase" 2>/dev/null)" in
+    reviewing|review_fixing|review_stopped|merging) echo merge_only ;;
+    *) echo resume ;;
+  esac
+}
+
+# 終わったら停止：この項目だけの失敗で切れた会話を、レーンを空けるために続きから起こし直す（ITEM_MAX_FAILS 回で「止めたもの」へ移る）。
+# 全体の待ち（backoff）や安全上の停止に入っていれば起こさず、次の起動へ回す
+retry_draining_lanes() {
+  local n
+  [ "$COND_MANUAL" -eq 1 ] && [ "$STOP_NOW" -eq 0 ] && [ -z "$COND_SAFETY" ] && ! in_backoff_now || return 0
+  for n in ${(k)LANE_RETRY}; do
+    [ -z "${LANE_PID[$n]:-}" ] && [ -s "$DIR/lanes/$n/item" ] || continue
+    if discard_removed_lane_item "$n"; then unset "LANE_RETRY[$n]"; continue; fi
+    launch_lane "$n" "$(resume_mode_of "$n")"
+  done
+}
+
+# 人の停止で終わるとき：レーンに残る項目に理由を付け、残りを LEFT_TEXT に入れる
+LEFT_TEXT=""
+note_left_lanes() {
+  local ld ph why
+  for ld in "$DIR"/lanes/<->(N/); do
+    ph=$(cat "$ld/phase" 2>/dev/null)
+    [ -s "$ld/item" ] && [ ! -s "$ld/left_why" ] && [ ! -f "$ld/HOLD" ] && [ "$ph" != reaped ] && [ "$ph" != held ] || continue
+    if [ -s "$ld/dispatched_run_id" ] && [ "$(cat "$ld/dispatched_run_id")" = "$RUN_ID" ]; then why="ほかの理由で全体が止まった"
+    elif in_backoff_now; then why="全体の待機中に停止を頼まれた"
+    elif [ -n "${LANE_RETRY[${ld:t}]:-}" ]; then why="会話が切れ、起こし直す前に全体が止まった"
+    else why="この起動ではまだ始めていなかった"
+    fi
+    echo "$why" > "$ld/left_why"
+  done
+  LEFT_TEXT=$(python3 "$STOPV" left "$DIR" 2>/dev/null)
+}
+
 trap 'cleanup_all; exit 130' INT TERM
+trap '[ -n "$POLL_SLEEP_PID" ] && kill "$POLL_SLEEP_PID" 2>/dev/null' USR1   # relay-service stop が、印を置いたあとに見回りの待ちを抜けさせる
 trap 'advice_stop; lane_wait_put "\"ev\":\"end\""; if [ -f "$DIR/running.pid" ] && [ "$(cat "$DIR/running.pid" 2>/dev/null)" = "$MAIN_PID" ]; then rm -f "$DIR/running.pid"; fi; [ -n "${RUN_LOCK_FD:-}" ] && zsystem flock -u "$RUN_LOCK_FD" 2>/dev/null; refresh_now' EXIT
 
 # 切り替え前に $DIR/state の2行目以降にあった申し送りを handover に移す
@@ -2785,8 +2994,8 @@ for n in $(seq 1 "$LANES"); do
       merging|reviewing|review_fixing|review_stopped)
         if discard_removed_lane_item "$n"; then
           :
-        elif [ -e "$STOPFLAG" ]; then
-          echo "[レーン$n] stop の印があるので、前の回の${ph}再開は見送る（$(cat "$lane_dir/item")）"
+        elif [ -e "$STOPFLAG" ]; then   # どちらの停止でも、まだ始めていないものは始めない
+          echo "[レーン$n] 停止が頼まれているので、前の回の${ph}再開は見送る（$(cat "$lane_dir/item")）"
         elif [ -s "$DIR/backoff" ] && [ "$(now_epoch)" -lt "$(cat "$DIR/backoff" 2>/dev/null || echo 0)" ]; then
           echo "[レーン$n] backoff 中のため、前の回の${ph}再開は backoff 明けに行う（$(cat "$lane_dir/item")）"
         else
@@ -2904,10 +3113,10 @@ while true; do
 
   # 2. 止める条件の判定（重なりを記録するためそれぞれ独立に確かめる。新しく配らない）
   if [ -e "$STOPFLAG" ]; then
-    COND_MANUAL=1
-    DRAINING=1
-    [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-    [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+    note_manual_stop
+  fi
+  if [ "$STOP_NOW" -eq 1 ] && [ "$(active_count)" -gt 0 ]; then
+    cut_active_lanes
   fi
   if FTS=$(until_from_file); then
     if [ "$(now_epoch)" -ge "$FTS" ]; then
@@ -2939,6 +3148,8 @@ while true; do
     fi
   fi
 
+  retry_draining_lanes
+
   # 3. 停止待ちで全レーンが空になったら終わる（優先順位：安全停止 > 手動停止 > 完了 > 期限 > 件数）
   if [ "$DRAINING" -eq 1 ] && [ "$(active_count)" -eq 0 ]; then
     if [ -z "$COND_SAFETY" ] && [ "$COND_MANUAL" -eq 0 ] && [ "$STOP_EXIT" -eq 0 ]; then
@@ -2954,15 +3165,24 @@ while true; do
     [ "$COND_COUNT" -eq 1 ] && fin_conds+=("count_limit")
     fin_conds_csv="${(j:,:)fin_conds}"
 
+    if [ "$COND_MANUAL" -eq 1 ]; then
+      rm -f "$STOPFLAG"
+      note_left_lanes
+    fi
     if [ -n "$COND_SAFETY" ] || [ "$STOP_EXIT" -eq 2 ] || [ "$STOP_EXIT" -eq 3 ]; then
       run_meta_finalize "${fin_conds_csv:-safety_stop}" "$STOP_REASON"
       update_summary_state "$STOP_REASON"
       exit "${STOP_EXIT:-2}"
     elif [ "$COND_MANUAL" -eq 1 ] || [ "$STOP_EXIT" -eq 4 ]; then
-      rm -f "$STOPFLAG"
-      run_meta_finalize "${fin_conds_csv:-manual_stop}" "手動停止"
+      stop_label="終わったら停止"
+      [ "$STOP_NOW" -eq 1 ] && stop_label="すぐ停止"
+      run_meta_finalize "${fin_conds_csv:-manual_stop}" "手動停止・${stop_label}（${LEFT_TEXT:+残り：}${LEFT_TEXT:-レーンは空}）"
       update_summary_state "CONTINUE"
-      notify "$NAME" "止めの印があったので止めた"
+      if [ -n "$LEFT_TEXT" ]; then
+        notify "$NAME" "${stop_label}で止まった。残り：${LEFT_TEXT}。次の start で続きから"
+      else
+        notify "$NAME" "${stop_label}で止まった。レーンは空"
+      fi
       exit 4
     elif [ "$COND_DONE" -eq 1 ]; then
       run_meta_finalize "${fin_conds_csv:-done}"
@@ -3003,10 +3223,7 @@ while true; do
     for n in $(seq 1 "$LANES"); do
       # 複数レーン配布の途中で stop 要求や時刻期限に達したら後続レーンへ配らない
       if [ -e "$STOPFLAG" ]; then
-        COND_MANUAL=1
-        DRAINING=1
-        [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-        [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+        note_manual_stop
         break
       fi
       if FTS=$(until_from_file); then
@@ -3058,27 +3275,11 @@ while true; do
           fi
         else
           LAST_BARRIER_KEY=""
-          resume_ph=$(cat "$lane_dir/phase" 2>/dev/null)
-          resume_mode=resume
-          if [ "$resume_ph" = "reviewing" ] || [ "$resume_ph" = "review_fixing" ] || [ "$resume_ph" = "review_stopped" ] || [ "$resume_ph" = "merging" ]; then
-            resume_mode=merge_only
-          fi
           if [ -e "$STOPFLAG" ]; then
-            COND_MANUAL=1
-            DRAINING=1
-            [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-            [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+            note_manual_stop
             break
           fi
-          prev_disp_run=$(cat "$lane_dir/dispatched_run_id" 2>/dev/null)
-          if [ "$prev_disp_run" != "$RUN_ID" ]; then
-            DISPATCHED=$((DISPATCHED + 1))
-            printf "%s\n" "$RUN_ID" > "$lane_dir/dispatched_run_id"
-          fi
-          run_lane_worker "$n" "$resume_mode" &
-          w_pid=$!
-          LANE_PID[$n]=$w_pid
-          echo "$w_pid" > "$lane_dir/pid"
+          launch_lane "$n" "$(resume_mode_of "$n")"
           continue
         fi
       fi
@@ -3109,27 +3310,16 @@ while true; do
 
       case "$sel_st" in
         stopped)
-          COND_MANUAL=1
-          DRAINING=1
-          [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-          [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+          note_manual_stop
           break ;;
         pick)
           if [ -e "$STOPFLAG" ]; then
             with_lock "$DIR/lock" clear_lane_files "$lane_dir"
-            COND_MANUAL=1
-            DRAINING=1
-            [ "$STOP_EXIT" -eq 0 ] && STOP_EXIT=4
-            [ -z "$STOP_REASON" ] && STOP_REASON="CONTINUE"
+            note_manual_stop
             break
           fi
           LAST_BARRIER_KEY=""
-          DISPATCHED=$((DISPATCHED + 1))
-          printf "%s\n" "$RUN_ID" > "$lane_dir/dispatched_run_id"
-          run_lane_worker "$n" fresh &
-          w_pid=$!
-          LANE_PID[$n]=$w_pid
-          echo "$w_pid" > "$lane_dir/pid" ;;
+          launch_lane "$n" fresh ;;
         done)
           LAST_BARRIER_KEY=""
           if [ "$(active_count)" -eq 0 ]; then
@@ -3221,6 +3411,7 @@ while true; do
   # 前面の sleep だと SIGTERM の trap が明けるまで動かないので、裏に置いて wait で待つ（wait は合図で抜ける）
   sleep "$POLL_INTERVAL" &
   POLL_SLEEP_PID=$!
-  wait "$POLL_SLEEP_PID"
+  # 待ちに入る直前に「すぐ停止」の印が置かれ、合図（USR1）が先に届いていても、ここで気づく
+  if stop_now_requested; then kill "$POLL_SLEEP_PID" 2>/dev/null; else wait "$POLL_SLEEP_PID"; fi
   POLL_SLEEP_PID=""
 done
