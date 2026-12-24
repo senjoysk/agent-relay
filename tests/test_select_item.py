@@ -334,9 +334,31 @@ class SelectItemExclusive(unittest.TestCase):
         self.assertTrue(r.get("is_barrier"), r)
         self.assertIn("[排他:All]", r.get("line", ""), r)
 
-    def test_common_md_uses_exclusive_all_for_answers_and_guidance(self):
+    def test_inbox_overlaps_work_but_blocks_new_dispatch(self):
+        def pick():
+            return json.loads(subprocess.check_output(
+                [sys.executable, str(RELAY_OPS), "select-item", str(self.d), "1"]))
+
+        self.write_case(["Q01 通常", "Q02 次"], running=[{"item": "Q01", "line": "- Q01 通常"}])
+        r = pick()
+        self.assertEqual(r["item"], "inbox")
+        self.assertIn("[排他:All]", r["line"])
+        self.assertIn("Q01", r["line"])
+        self.assertTrue(r["is_barrier"])
+        lane = self.d / "lanes" / "1"
+        (lane / "phase").write_text("held")
+        self.assertEqual(pick()["status"], "wait")
+        (lane / "phase").write_text("work")
+        (lane / "line").write_text("- Q01 [排他:All] 通常")
+        self.assertEqual(pick()["status"], "wait")
+        (lane / "item").write_text("inbox")
+        (lane / "line").write_text(r["line"])
+        self.assertEqual(pick()["status"], "wait")
+        self.assertEqual(select(self.d)["status"], "wait")
+
+    def test_common_md_scopes_answer_exclusivity(self):
         common = (RELAY_OPS.parent.parent / "common.md").read_text(encoding="utf-8")
-        self.assertIn("`先頭:` と `[排他:All]`", common)
+        self.assertIn("先頭: - Q40 #236", common)
         self.assertIn("先頭: - Q40 [排他:All]", common)
         self.assertIn("迷ったら `[排他:All]`", common)
         self.assertNotIn("[仕切り]", common)

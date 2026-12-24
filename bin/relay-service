@@ -1079,8 +1079,8 @@ def compute_status_report(norm_home, project):
         inbox_desc = f"取込処理中（レーン{inbox_processing_lane}・未処理 {inbox_count} 件）"
     elif inbox_count > 0:
         if status in ("RUNNING", "WAITING", "RECOVERING") and busy_lanes:
-            inbox_state = "waiting_all_lanes"
-            inbox_desc = f"受付待ち {inbox_count} 件（全レーン空き待ち）"
+            inbox_state = "waiting_dispatch"
+            inbox_desc = f"受付待ち {inbox_count} 件（レーンの空き・排他条件を確認中）"
         elif status in ("RUNNING", "WAITING", "RECOVERING"):
             inbox_state = "waiting_dispatch"
             inbox_desc = f"受付待ち {inbox_count} 件（まもなく取込）"

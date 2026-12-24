@@ -384,7 +384,7 @@ def barrier_notice_of(relay_dir, lanes):
 
 
 def inbox_summary_of(relay_dir, lanes, status):
-    """inbox/*.md の未処理件数（inbox/done/ は除く）と段階（全レーン待ち／取込処理中／Q番号発行済み）を返す。"""
+    """inbox/*.md の未処理件数（inbox/done/ は除く）と段階（受付待ち／取込処理中／Q番号発行済み）を返す。"""
     inbox_files = sorted(glob.glob(f'{relay_dir}/inbox/*.md'))
     inbox_count = len(inbox_files)
     inbox_last = read_json(f'{relay_dir}/inbox_last.json', None)
@@ -404,8 +404,8 @@ def inbox_summary_of(relay_dir, lanes, status):
         desc = f'取込処理中（レーン{processing_lane}・未移動 {inbox_count} 件）'
     elif inbox_count > 0:
         if status in ('RUNNING', 'WAITING', 'RECOVERING') and busy_lanes:
-            state = 'waiting_all_lanes'
-            desc = f'受付待ち {inbox_count} 件（全レーン空き待ち）'
+            state = 'waiting_dispatch'
+            desc = f'受付待ち {inbox_count} 件（レーンの空き・排他条件を確認中）'
         elif status in ('RUNNING', 'WAITING', 'RECOVERING'):
             state = 'waiting_dispatch'
             desc = f'受付待ち {inbox_count} 件（まもなく取込）'

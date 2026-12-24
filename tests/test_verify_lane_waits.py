@@ -95,7 +95,7 @@ class IdleReason(unittest.TestCase):
         self.assertEqual(self.reason([], [run("Q1")]), {"why": "none"})
         self.assertEqual(self.reason(["Q2 [最後] 片付け"], [run("Q1")])["why"], "last")
         self.assertEqual(self.reason(["Q2 [排他:ない名前]"], [run("Q1")])["why"], "issue")
-        r = self.reason(["Q7 甲"], [run("Q1")], has_inbox=True)
+        r = self.reason(["Q7 甲"], [run("Q1", tag="HOLD")], has_inbox=True)
         self.assertEqual((r["why"], r["barrier"], r["phase"], r["below"]), ("barrier", "inbox", "before", ["Q7"]))
         r = self.reason(["Q7 甲"], [run("inbox", "inbox [排他:All]")])
         self.assertEqual((r["why"], r["barrier"], r["phase"], r["below"]), ("barrier", "inbox", "running", ["Q7"]))

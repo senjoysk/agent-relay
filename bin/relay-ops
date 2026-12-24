@@ -302,10 +302,14 @@ def select_next(q_text, running, allowed_groups, has_inbox=False, unsafe=frozens
         return {"status": "wait", "reason": "barrier_running"}
 
     if has_inbox:
-        if not r_items:
-            return {"status": "pick", "item": "inbox", "line": "inbox [排他:All]", "is_barrier": True}
-        else:
+        # 受付だけは通常作業の完了を待たず、開始後は上の判定で二重受付と後続の配布を止める。
+        if any(tag == "HOLD" for _, _, _, tag in running):
             return {"status": "wait", "reason": "inbox_waiting"}
+        line = "inbox [排他:All]"
+        active = sorted(i for i in r_items if _QID_RE.fullmatch(i))
+        if active:
+            line += " 受付開始時に実行中：" + "・".join(active)
+        return {"status": "pick", "item": "inbox", "line": line, "is_barrier": True}
 
     _, _, todo = parse_todo_section(q_text)
 

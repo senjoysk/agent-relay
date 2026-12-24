@@ -990,6 +990,30 @@ console.log(nowTop.innerHTML);
                 unrelated.terminate()
                 unrelated.wait(timeout=CMD_TIMEOUT)
 
+    def test_answers_queued_while_other_lane_busy(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            home, proj, _ = self._make_project(base, items=["Q01 busy"], lanes=2)
+            busy, release, log = base / "busy", base / "release", base / "calls"
+            stub = self._make_configured_stub(base, {
+                "call_log": str(log), "per_item": {"Q01": {
+                    "touch_file": str(busy), "wait_for_file": str(release)}}})
+            env = self._base_env(home, stub)
+            subprocess.run([str(RELAY), "demo", "start"], env=env, check=True, capture_output=True)
+            try:
+                wait_until(busy.exists, msg="Q01 running")
+                (proj / "inbox").mkdir(exist_ok=True)
+                (proj / "inbox/answer.md").write_text("- 種類：答え\n- 中身：例\n")
+                wait_until((proj / "inbox_last.json").exists, msg="answer queued")
+                issued = json.loads((proj / "inbox_last.json").read_text())["issued_ids"][0]
+                wait_until(lambda: issued in log.read_text(), msg="independent answer started")
+                self.assertIn("- Q01 busy", (proj / "queue.md").read_text())
+            finally:
+                release.touch()
+                wait_run_settled(proj, "DONE", timeout=40, msg="answers done")
+            self.assertEqual([json.loads(l)["item"] for l in log.read_text().splitlines()],
+                             ["Q01", "inbox", issued])
+
     # --- T13: 1レーン稼働中に inbox に 3件追加 → 受付待ち3件表示 → 取込後に消えて Q番号発行・処理 ---
     def test_T13_inbox_pending_count_and_q_issuance(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1009,7 +1033,7 @@ console.log(nowTop.innerHTML);
                 (proj / "inbox" / f"20261221-09000{i}.md").write_text(f"- 種類：答え\n- 中身：req {i}\n", encoding="utf-8")
 
             st = subprocess.run([str(RELAY), "demo", "status"], env=env, capture_output=True, text=True, check=True)
-            self.assertIn("受付待ち 3 件（全レーン空き待ち）", st.stdout)
+            self.assertIn("受付待ち 3 件（レーンの空き・排他条件を確認中）", st.stdout)
             prev_ls = os.environ.get("AGENT_RELAY_LOGIN_SESSION")
             os.environ["AGENT_RELAY_LOGIN_SESSION"] = "test-session-1"
             try:
@@ -1020,7 +1044,7 @@ console.log(nowTop.innerHTML);
                 else:
                     os.environ["AGENT_RELAY_LOGIN_SESSION"] = prev_ls
             self.assertEqual(snap_wait["inbox_count"], 3)
-            self.assertEqual(snap_wait["inbox_state"], "waiting_all_lanes")
+            self.assertEqual(snap_wait["inbox_state"], "waiting_dispatch")
 
             q1_g.write_text("go\n", encoding="utf-8")
             wait_run_settled(proj, "DONE", timeout=30, msg="T13 DONE")
