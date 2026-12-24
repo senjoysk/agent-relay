@@ -70,7 +70,7 @@ def recent(relay_dir, limit=LIMIT):
             try:
                 os.stat(os.path.join(folder, 'last.json'))
             except FileNotFoundError:
-                return {'state': 'none', 'rows': [], 'note': '記録なし（この機能が入ってから、queue の変更も見回りもまだない）'}
+                return {'state': 'none', 'rows': [], 'note': '記録なし（この機能が入ってから、キューの変更も見回りもまだない）'}
             size, lines = 0, []
     except OSError:
         return {'state': 'error', 'rows': [], 'note': '変更の履歴を読めない（log/queue-events/ を確かめる）'}

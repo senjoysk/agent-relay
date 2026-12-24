@@ -57,7 +57,7 @@ class WithTZ(unittest.TestCase):
 class FormatConditionTests(WithTZ):
     def test_all_queue(self):
         c = relay_now.format_condition(None, 3, None)
-        self.assertIn("全 queue が終わるまで", c)
+        self.assertIn("キューがすべて終わるまで", c)
         self.assertIn("時刻上限なし", c)
         self.assertNotIn("併用", c)
 
@@ -191,6 +191,18 @@ class RenderTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_queue_overview_order(self):
+        self.assertIn('href="#queue-overview"', self.html)
+        history = self.html.split('<div class="queue-columns" id="queue-history">', 1)[1]
+        self.assertIn('<section><h2>キューの最近の変化', history)
+        self.assertIn('<section><h2>キューの調整', history)
+        self.assertIn('<h2>キュー：次にやる</h2>', history)
+        bottom = history.split('<div id="queue-events">', 1)[1]
+        for marker in ('<div id="queue-advice-panel">', '<section id="queue-overview">',
+                       '<h2>いま</h2>', '<ol id="queue-next">', '<ul id="queue-stopped">'):
+            self.assertIn(marker, bottom)
+            bottom = bottom.split(marker, 1)[1]
+
     def render(self, payload):
         runner = self.base / "r.js"
         runner.write_text(f"""
@@ -232,14 +244,14 @@ console.log(nowTop.innerHTML);
 
     def test_all_queue_and_no_skip(self):
         out = self.render(self.payload(condition="x", max_count=None, dispatched=0, skip_on_stop=False, mode="direct"))
-        self.assertIn("全 queue が終わるまで", out)
+        self.assertIn("キューがすべて終わるまで", out)
         self.assertIn("時刻上限：なし", out)
         self.assertIn("止まる（項目を飛ばさない）", out)
         self.assertIn("直接起動", out)
 
     def test_legacy_js_still_renders(self):
         out = self.render(self.payload(condition="件数上限なし・時刻上限なし", max_count=None, dispatched=0))
-        self.assertIn("全 queue が終わるまで", out)
+        self.assertIn("キューがすべて終わるまで", out)
         out2 = self.render(self.payload())  # condition なし（旧々形式）
         self.assertNotIn("実行条件", out2)
         self.assertIn("RUNNING（作業中）", out2)

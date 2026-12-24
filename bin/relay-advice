@@ -1191,7 +1191,7 @@ def _activity_line(d):
 def panel(d):
     """{"state": none|error|ok, "lines": 上に出す文, "rows": 新しい順の呼び出し}。数と費用は全部の記録から出す。"""
     if not folder_of(d).is_dir():
-        return {"state": "none", "lines": ["記録なし（config に QUEUE_ADVICE=1 と書いた案件だけ、必要なときに Claude が queue の直し方を提案する）"], "rows": []}
+        return {"state": "none", "lines": ["記録なし（config に QUEUE_ADVICE=1 と書いた案件だけ、必要なときに Claude がキューの直し方を提案する）"], "rows": []}
     state, lines, notes = "ok", [_activity_line(d)], []
     try:
         calls, bad = read_rows(folder_of(d) / "calls.jsonl", _valid_call)
@@ -1254,11 +1254,11 @@ def summary_lines(d):
         return []
     proposals, _, stuck, error = shown(d)
     n = sum(p.get("state") == STATUS["open"] for p in proposals)
-    out = [f"queue の直し方の提案：{n} 件（queue-advice で見る）"] if n else []
+    out = [f"キューの直し方の提案：{n} 件（queue-advice で見る）"] if n else []
     if stuck:
-        out.append(f"queue の直し方の提案は、続けて失敗したので止めている：{clean(stuck[0], 200)}")
+        out.append(f"キューの直し方の提案は、続けて失敗したので止めている：{clean(stuck[0], 200)}")
     if error:
-        out.append(f"queue の直し方の提案を動かせない（{clean(error, 80)}）")
+        out.append(f"キューの直し方の提案を動かせない（{clean(error, 80)}）")
     return out
 
 

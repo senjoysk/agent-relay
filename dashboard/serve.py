@@ -186,7 +186,7 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
         for it in (snap.get("queue_stopped") or [])
     ) or "<li>なし</li>"
     diag = "".join(f"<li>{e(x)}</li>" for x in snap.get("queue_diagnosis") or [])
-    diag_html = f'<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>{diag}</ul></div>' if diag else ""
+    diag_html = f'<div class="c"><span class="t ng">⛔ キューの整合性の異常</span><ul>{diag}</ul></div>' if diag else ""
     diag_html += "".join(f'<p><span class="t mid">💡 {e(x)}</span></p>' for x in snap.get("queue_advice") or [])
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
@@ -197,6 +197,8 @@ body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
 .t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+.queue-history{{overflow-wrap:anywhere}}
+@media (min-width:800px){{.queue-history{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}}}}
 small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
 </style></head><body>
 <p><a href="/">← 全案件一覧へ戻る</a></p>
@@ -207,8 +209,10 @@ small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:an
 {(' — ' + e(snap.get('stop_text')) + '（残っている項目：' + e(snap.get('stop_left')) + '）') if snap.get('stop_text') else ''}</p>
 <p><small>{"いまの" if st in ("RUNNING", "WAITING", "RECOVERING") else "前回の"}実行条件：{e(snap.get("condition") or "-")} ／ 受信箱：{e(snap.get("inbox_desc") or "-")}</small></p>
 {diag_html}<h2>レーン</h2>{lanes_html}
-<h2>queue の最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}
-<h2>キューの調整</h2>{queue_advice.html_of(snap["queue_advice_panel"]) if snap.get("queue_advice_panel") else ""}
+<div class="queue-history">
+<section><h2>キューの最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}</section>
+<section><h2>キューの調整</h2>{queue_advice.html_of(snap["queue_advice_panel"]) if snap.get("queue_advice_panel") else ""}</section>
+</div>
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
 </body></html>"""

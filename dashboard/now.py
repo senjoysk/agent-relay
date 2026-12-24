@@ -259,7 +259,7 @@ def until_file_limit(relay_dir):
 def format_condition(max_count, dispatched, until_hm, until_at=None, tz=None, until_source=None):
     parts = []
     if max_count is None:
-        parts.append('全 queue が終わるまで')
+        parts.append('キューがすべて終わるまで')
     else:
         try:
             remaining = max(0, int(max_count) - int(dispatched or 0))

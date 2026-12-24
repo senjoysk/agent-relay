@@ -90,7 +90,7 @@ def advice_cost(relay_dir):
 def advice_text(relay_dir):
     """合計の内訳に出す文。呼んだことがなければ空。"""
     calls, usd, unknown = advice_cost(relay_dir)
-    return f'うち queue の提案 ${usd:.2f}・{calls}回' + (f'（{unknown}回は費用不明）' if unknown else '') if calls else ''
+    return f'うちキューの提案 ${usd:.2f}・{calls}回' + (f'（{unknown}回は費用不明）' if unknown else '') if calls else ''
 
 
 def summary(relay_dir, today=None):

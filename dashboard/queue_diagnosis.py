@@ -16,4 +16,4 @@ def lines_of(relay_dir):
         ).stdout
         return [str(x) for x in json.loads(out)['lines']]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return ['queue の整合性を調べられない（queue-check で確かめる）']
+        return ['キューの整合性を調べられない（queue-check で確かめる）']

@@ -188,10 +188,26 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 details{{margin:6px 0}} #queue-advice-panel{{font-size:13px;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px;color:#59636e}} details[open]>summary{{margin-bottom:8px}}
 details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
+#queue-overview,#queue-history {{overflow-wrap:anywhere}}
+#queue-overview .now p {{margin:3px 0}}
+#queue-overview .cond ul {{display:flex;flex-wrap:wrap;gap:0 28px}}
+#queue-overview .lane .ln,#queue-overview .lane .said {{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}}
+#queue-overview .lane .ev {{max-height:10vh;overflow:auto}}
+#queue-overview .lane {{margin:4px 0;padding:8px 12px}}
+.queue-columns h2 {{margin-top:16px}}
+.queue-columns :is(ol,ul) {{padding-left:26px;margin:8px 0}}
+@media (min-width:800px) {{
+  #queue-overview .now,.queue-columns {{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:20px}}
+  #queue-overview .now > :not(.lane) {{grid-column:1/-1}}
+  #queue-overview .lane {{min-width:0}}
+  #queue-overview .cond {{display:flex;align-items:center;flex-wrap:wrap;gap:0 12px}}
+  #queue-overview .queue-columns :is(ol,ul) {{max-height:30vh;overflow:auto}}
+}}
 {hearings.CSS if cfg.get("hearings") else ""}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
-<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」と queue は30秒ごと）</small>
+<h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」とキューは30秒ごと）</small>
+<p><a href="#queue-overview">レーン・次にやる・止めたものをまとめて見る ↓</a></p>
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
@@ -219,7 +235,7 @@ function renderCondition(d,live){{
   if(!d.condition) return '';
   const rows=[];
   const mc=d.max_count;
-  if(mc==null) rows.push('範囲：全 queue が終わるまで');
+  if(mc==null) rows.push('範囲：キューがすべて終わるまで');
   else{{
     const rem=d.remaining!=null?d.remaining:Math.max(0,mc-(d.dispatched||0));
     rows.push('範囲：個数指定（最大 '+mc+' 区切り・残り '+rem+'・着手済み '+(d.dispatched||0)+'）');
@@ -319,7 +335,7 @@ function renderNow(){{
   if(d.inbox_desc) meta.push('受信箱：'+d.inbox_desc);
   if(meta.length) h+='<p><small>'+meta.map(esc).join(' ／ ')+'</small></p>';
   if(d.state&&d.state[0]&&d.state[0]!=='RUNNING'&&st!=='DONE') h+='<p><small>state：'+esc(d.state[0])+'</small></p>';
-  if(d.queue_diagnosis&&d.queue_diagnosis.length) h+='<div class="c"><span class="t ng">⛔ queue の整合性の異常</span><ul>'+d.queue_diagnosis.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></div>';
+  if(d.queue_diagnosis&&d.queue_diagnosis.length) h+='<div class="c"><span class="t ng">⛔ キューの整合性の異常</span><ul>'+d.queue_diagnosis.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></div>';
   if(d.queue_advice) for(const x of d.queue_advice) h+='<p><span class="t mid">💡 '+esc(x)+'</span></p>';
   if(d.failed_items) for(const x of d.failed_items) h+='<p><span class="t mid">⚠ 失敗が続いて止めた項目：'+esc(x)+(st==='RUNNING'?'（ほかの項目は続けている）':'')+'</span></p>';
   if(d.barrier_notice) h+='<p><span class="t mid">⚠ '+esc(d.barrier_notice)+'</span></p>';
@@ -445,8 +461,8 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <div class="c"><b>{cnt["partial"]}</b><span>一部できた</span></div>
 <div class="c"><b>{cnt["todo"]}</b><span>未着手</span></div>
 {req_card}
-<div class="c" id="kpi-queue-done"><b>{len(done)}</b><span>queue の済んだ区切り</span></div>
-<div class="c" id="kpi-queue-next"><b>{len(nxt_waiting)}</b><span>queue の残り</span></div>
+<div class="c" id="kpi-queue-done"><b>{len(done)}</b><span>キューの済んだ区切り</span></div>
+<div class="c" id="kpi-queue-next"><b>{len(nxt_waiting)}</b><span>キューの残り</span></div>
 <div class="c" id="kpi-inbox"><b>{len(inbox_pending)}</b><span>受信箱（未処理・集計時点 {now}）</span></div>
 <div class="c"><b>{commits}</b><span>{e(code_paths)} のコミット</span></div>
 </div>
@@ -472,11 +488,17 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <h3 style="font-size:14px">ループの区切りごと（最後に回した順）</h3><div class="fold" id="loop-usage-list" data-sig="{e(usage_sig(by_item))}">{bars(list(by_item.items()), item_details=item_details).replace('<!--fold-->', '')}</div>
 {verify_view.render(relay_dir)}
 {efficiency_view.render(relay_dir)}
+<div class="queue-columns" id="queue-history">
+<section><h2>キューの最近の変化（新しい順・{queue_events.LIMIT}件まで）</h2><div id="queue-events">{queue_events.html_of(queue_events.recent(relay_dir))}</div></section>
+<section><h2>キューの調整（Claude の提案・新しい順）</h2><div id="queue-advice-panel">{queue_advice.html_of(queue_advice.view_of(relay_dir)["panel"])}</div></section>
+</div>
+<section id="queue-overview">
 <h2>いま</h2><div class="now"></div>
-<h2>queue の最近の変化（新しい順・{queue_events.LIMIT}件まで）</h2><div id="queue-events">{queue_events.html_of(queue_events.recent(relay_dir))}</div>
-<h2>キューの調整（Claude の提案・新しい順）</h2><div id="queue-advice-panel">{queue_advice.html_of(queue_advice.view_of(relay_dir)["panel"])}</div>
-<h2>queue：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol>
-<h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul>
+<div class="queue-columns">
+<section><h2>キュー：次にやる</h2><ol id="queue-next">{items(nxt_waiting)}</ol></section>
+<section><h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul></section>
+</div>
+</section>
 </body></html>'''
     out = f'{relay_dir}/dashboard.html'
     # ループが区切りごとに作り直すので、開いているページが書きかけを読まないよう、別名に書いて置き換える

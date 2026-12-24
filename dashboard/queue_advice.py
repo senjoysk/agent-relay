@@ -12,7 +12,7 @@ def view_of(relay_dir):
     """{'lines': 未判断の件数など（いま・全案件一覧・status）, 'panel': 案件ページの「キューの調整」}。
     提案の記録がない（有効にしていない）案件では、何も起動しない。"""
     if not os.path.isdir(os.path.join(relay_dir, 'log', 'queue-advice')):
-        return {'lines': [], 'panel': {'state': 'none', 'lines': ['記録なし（config に QUEUE_ADVICE=1 と書いた案件だけ、必要なときに Claude が queue の直し方を提案する）'], 'rows': []}}
+        return {'lines': [], 'panel': {'state': 'none', 'lines': ['記録なし（config に QUEUE_ADVICE=1 と書いた案件だけ、必要なときに Claude がキューの直し方を提案する）'], 'rows': []}}
     try:
         out = json.loads(subprocess.run(
             [sys.executable, ADVICE, 'summary', relay_dir],
@@ -20,7 +20,7 @@ def view_of(relay_dir):
         ).stdout)
         return {'lines': [str(x) for x in out['lines']], 'panel': out['panel']}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        text = 'queue の直し方の提案を読めない（queue-advice で確かめる）'
+        text = 'キューの直し方の提案を読めない（queue-advice で確かめる）'
         return {'lines': [text], 'panel': {'state': 'error', 'lines': [text], 'rows': []}}
 
 

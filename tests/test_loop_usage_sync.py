@@ -96,7 +96,7 @@ class LoopUsageSyncTest(unittest.TestCase):
             after = loop_usage.summary(str(proj))
             self.assertAlmostEqual(after[1], before[1] + 3.25)
             self.assertEqual((after[0], after[2], after[3]), (before[0], before[2], before[3]))
-            text = "うち queue の提案 $3.25・3回（1回は費用不明）"
+            text = "うちキューの提案 $3.25・3回（1回は費用不明）"
             run_py(env, "build.py")
             html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
             self.assertIn(f'<b>${int(after[1] + 0.5)}</b><span>放置ループ（実額）<span id="kpi-advice-usd" style="display:block">{text}</span>', html_text)
@@ -120,7 +120,7 @@ class LoopUsageSyncTest(unittest.TestCase):
 
             self._finish_q40(proj, env)
             after = read_now(proj)
-            after["loop_usage"]["advice"] = "うち queue の提案 $0.77・1回"
+            after["loop_usage"]["advice"] = "うちキューの提案 $0.77・1回"
             self.assertEqual(after["lanes"][0]["item"], "")
             lu = after["loop_usage"]
             self.assertEqual(lu["runs"], N_DONE + 1)
@@ -194,7 +194,7 @@ console.log(JSON.stringify({{ setsBefore, first, second, legacySets: sets }}));
             self.assertIn(f'前の{N_DONE + 1 - 15}件も出す', f["inner"])
             # KPI
             self.assertEqual(f["runs"], str(N_DONE + 1))
-            self.assertEqual(f["adv"], "うち queue の提案 $0.77・1回")
+            self.assertEqual(f["adv"], "うちキューの提案 $0.77・1回")
             # 開始は1分刻みで各5分なので重なりは1回だけ数える：10:01〜10:41 の40分 + Q40 の7分 = 47分
             self.assertEqual(f["kMin"], "0時間47分")
             self.assertEqual(f["kUsd"], f"${0.5 * N_DONE + 1.25:.0f}")

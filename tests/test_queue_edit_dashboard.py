@@ -225,7 +225,7 @@ class QueueEditDashboardTest(unittest.TestCase):
             self.assertIn('data-item="Q12"', next_section)
             self.assertIn('data-item="Q13"', next_section)
             # KPI「queue の残り」も実行中を除いた件数（2）であること
-            self.assertIn("<b>2</b><span>queue の残り</span>", html_text)
+            self.assertIn("<b>2</b><span>キューの残り</span>", html_text)
             # 30秒更新（renderNow）でも実行中タスクを動的に隠すコードがあること
             self.assertIn("queue-next", html_text)
 
@@ -400,7 +400,7 @@ console.log(JSON.stringify({{
             html_text = (proj / "dashboard.html").read_text(encoding="utf-8")
             next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
             self.assertIn('<li class="empty-msg">なし</li>', next_section)
-            self.assertIn("<b>0</b><span>queue の残り</span>", html_text)
+            self.assertIn("<b>0</b><span>キューの残り</span>", html_text)
 
             # 2) dashboard.html を再生成せず、queue.md に Q1169(実行中) + Q1170〜Q1173 を積んで now.py のみ更新
             (proj / "queue.md").write_text(
@@ -667,7 +667,7 @@ print(json.dumps({
             html_text = html_path.read_text(encoding="utf-8")
             next_section = html_text.split('<ol id="queue-next">', 1)[1].split("</ol>", 1)[0]
             self.assertIn('data-item="Q01"', next_section)
-            self.assertIn("<b>1</b><span>queue の残り</span>", html_text)
+            self.assertIn("<b>1</b><span>キューの残り</span>", html_text)
             now_data = self._read_now_data(proj)
             self.assertEqual([x["id"] for x in now_data["queue_next"]], ["Q01"])
 
