@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+import done_status_view
+import hearings
 import loop_usage
 import queue_advice
 import queue_diagnosis
@@ -742,6 +744,7 @@ def snapshot(relay_dir, now=None):
         'queue_advice': advice['lines'],
         'queue_advice_panel': advice['panel'],
         'queue_events': queue_events.recent(relay_dir),
+        'done_status': done_status_view.build_view(relay_dir),
         'lanes': lanes,
         'next': nxt,
         'done': done_recent,
@@ -755,7 +758,12 @@ def snapshot(relay_dir, now=None):
     }
 
 
-def write(relay_dir):
+def write(relay_dir, repo=None):
+    if repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, repo)
+        except Exception:
+            pass
     data = snapshot(relay_dir)
     out = f'{relay_dir}/dashboard-now.js'
     tmp = f'{out}.{os.getpid()}.tmp'
@@ -766,6 +774,19 @@ def write(relay_dir):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    if not args:
         sys.exit(__doc__)
-    print(write(f'{HOME_DIR}/{sys.argv[1]}'))
+    proj = args[0]
+    repo_arg = None
+    i = 1
+    while i < len(args):
+        if args[i] == '--repo' and i + 1 < len(args):
+            repo_arg = args[i + 1]
+            i += 2
+        elif args[i].startswith('--repo='):
+            repo_arg = args[i].split('=', 1)[1]
+            i += 1
+        else:
+            sys.exit(__doc__)
+    print(write(f'{HOME_DIR}/{proj}', repo=repo_arg))

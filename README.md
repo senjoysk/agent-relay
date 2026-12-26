@@ -24,6 +24,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `bin/relay-full-test` | バッテリー駆動のときだけ、全件テストなどをレーン間で1つずつ実行するラッパー（macOS） | 入れる |
 | `bin/relay-review` | 独立 Codex レビューの実行・JSON 判定・別件バグ起票ヘルパー（`REVIEW_BACKEND=codex` 時） | 入れる |
 | `bin/relay-advice` | 必要なときだけ Claude を1回呼び、queue の直し方の提案を検査して残すヘルパー（`QUEUE_ADVICE=1` 時） | 入れる |
+| `bin/relay-done` | 完了ステータス台帳（`done-status.json`）の機械検出・ヒアリング突合・別対処 Q 紐づけ・修復 CLI | 入れる |
 | `bin/relay-queue-events` | キュー（`queue.md`）の変化を記録し、Mac の通知で知らせるヘルパー（下の「キューの変化の記録と通知」） | 入れる |
 | `bin/trim-memory-index` | 引き継ぎの索引（毎回読み込まれる memory の MEMORY.md など）から、引き継ぎの行を新しい数件だけ残して外す | 入れる |
 | `bin/memory-upkeep` | 区切りが終わるたびに本体が呼ぶ memory の手入れ（上の絞り込みと、決まった区切りの数ごとの棚卸しの項目） | 入れる |
@@ -58,6 +59,7 @@ Claude Code の会話を区切りごとに新しく起こし、queue の項目�
 | `agent-relay <案件> queue-check [--json]` | `queue.md` を最後まで配れるかを読むだけで調べる（下の「queue の整合性検査」） |
 | `agent-relay <案件> lane-waits [--run <実行ID>\|--all] [--json]` | レーンの空き時間を理由別に、`[排他:All]` の項目ごとの待ちと合わせて出す（読むだけ。下の「レーンの空きと待ちの記録」） |
 | `agent-relay <案件> queue-advice [--json]` / `show P1` / `accept\|reject P1 [メモ]` | Claude が出した queue の直し方の提案を見る・採否を記録する（`queue.md` は変えない。下の「queue の直し方の提案」） |
+| `agent-relay <案件> done-status [--all\|--json]` / `show Qnn` / `resolve` / `link` / `unlink` / `reopen` / `repair` | 仮完了・要確認と正式完了の台帳管理（仮決め・質問表の新規追加・`PUBLISH:` / `CHECK:` を機械検出し、別対処 Q の正式完了で元項目を連鎖解消） |
 | `agent-relay <案件> desk` | Teams の自分あてメモを窓口にする（知らせる・`r ` で始まる指示を受ける。再開指示は共通の `start` 経路を使い、件数省略時は後方互換のため既定 6 区切り） |
 
 受信箱（`inbox`）の受付は、回答・指示ともに、通常作業が続いていても空いたレーンで先に行う。実行中の全体排他や HOLD は待つ。受付には `[排他:All]` が付き、受付中は二重受付も後続の配布も行わない。受付では資料やコードを変更せず、進行中の作業への指示は別の項目にして残す。通常の `[排他:All]` は引き続き先行作業が終わってから開始する。回答の反映は別の項目としてキューの先頭に登録し、影響が限定できる場合は必要な相手だけと排他にする。広範囲・判断不能なら `[排他:All]` を使う。

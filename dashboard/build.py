@@ -22,6 +22,7 @@ import queue_view
 import verify_view
 import efficiency_view
 import favicon
+import done_status_view
 import hearings
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -138,6 +139,12 @@ def main(name):
     ]
     item_details = queue_view.item_lines_by_id(nxt, done, stopped, extra_lines=lane_lines)
     inbox_pending = sorted(glob.glob(f'{relay_dir}/inbox/*.md'))
+    if repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, repo, cfg.get('hearings'))
+        except Exception:
+            pass
+    done_view = done_status_view.build_view(relay_dir)
     n_runs, relay_usd, relay_min, by_item = relay_usage(relay_dir)
     talk = estimate(relay_dir, cfg.get('claude_projects', []))
     code_paths = cfg.get('code_paths', 'src tests')
@@ -203,6 +210,7 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
   #queue-overview .cond {{display:flex;align-items:center;flex-wrap:wrap;gap:0 12px}}
   #queue-overview .queue-columns :is(ol,ul) {{max-height:30vh;overflow:auto}}
 }}
+.ds-filters{{margin:6px 0}} .ds-filters select{{font:inherit;font-size:13px;border:1px solid #afb8c1;background:#fff;border-radius:6px;padding:4px 8px}}
 {hearings.CSS if cfg.get("hearings") else ""}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
@@ -384,9 +392,11 @@ function renderNow(){{
   }}
   if(Array.isArray(d.queue_stopped)) renderQueueList(document.getElementById('queue-stopped'),d.queue_stopped);
   if(typeof d.queue_done_count==='number') setKpi('kpi-queue-done',d.queue_done_count);
+  if(d.done_status&&d.done_status.counts&&typeof d.done_status.counts.provisional==='number') setKpi('kpi-queue-provisional',d.done_status.counts.provisional);
   if(typeof d.inbox_count==='number') setKpi('kpi-inbox',d.inbox_count);
   renderQueueEvents(d.queue_events);
   renderAdvicePanel(d.queue_advice_panel);
+  renderDoneStatusPanel(d.done_status);
   renderLoopUsage(d);
 }}
 // queue_events.html_of（Python）と同じ形。中身が同じなら描き直さず、変わったときも開いていた折りたたみを保つ
@@ -419,6 +429,76 @@ function renderAdvicePanel(q){{
     +r.sections.map(s=>'<b>'+esc(s.t)+'</b>'+ul(s.x)).join('')+'</details>').join('');
   el.querySelectorAll('details').forEach(x=>{{x.open=open.has(x.dataset.key)}});
 }}
+let _doneSig='';
+function applyDoneStatusFilter(el){{
+  const sel=el.querySelector('select[data-ds-filter]');
+  const val=sel?sel.value:'';
+  el.querySelectorAll('details[data-cats]').forEach(d=>{{
+    const cats=(d.dataset.cats||'').split(/\\s+/).filter(Boolean);
+    d.hidden=!!val&&!cats.includes(val);
+  }});
+}}
+function renderDoneStatusPanel(v){{
+  const el=document.getElementById('done-status-panel');
+  if(!el||!v) return;
+  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items}});
+  if(sig===_doneSig) return;
+  _doneSig=sig;
+  const open=new Set([...el.querySelectorAll('details')].filter(x=>x.open).map(x=>x.dataset.key));
+  const prevSel=el.querySelector('select[data-ds-filter]');
+  const prevVal=prevSel?prevSel.value:'';
+  if(v.state==='invalid'||v.state==='unsupported_schema'){{
+    el.innerHTML='<p><span class="t ng">⛔ '+esc(v.error||'台帳エラー')+'</span></p>';
+    return;
+  }}
+  const items=v.items||[], c=v.counts||{{}};
+  if(!items.length){{
+    const note=v.state==='missing'?'まだ記録なし':'仮完了・要確認なし（台帳上の正式完了 '+(c.done||0)+'件）';
+    el.innerHTML='<p><small>'+esc(note)+'</small></p>';
+    return;
+  }}
+  const bits=['仮完了 '+(c.provisional||0)+'件'];
+  if(c.answered_ready) bits.push('回答あり '+c.answered_ready+'件');
+  if(c.attention) bits.push('要対応 '+c.attention+'件');
+  if(c.hearing_waiting) bits.push('ヒアリング待ち '+c.hearing_waiting+'件');
+  if(c.linked_waiting) bits.push('別対処待ち '+c.linked_waiting+'件');
+  if(c.manual_waiting) bits.push('確認待ち '+c.manual_waiting+'件');
+  if(c.done) bits.push('正式完了 '+c.done+'件');
+  const rows=items.map(it=>{{
+    const openCh=(it.checks||[]).filter(x=>x.state!=='resolved');
+    const seen=new Set(), badges=[];
+    for(const x of openCh){{
+      const k=x.badge_cls+'|'+x.badge_label;
+      if(!seen.has(k)){{seen.add(k); badges.push('<span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>');}}
+    }}
+    const lis=(it.checks||[]).map(x=>{{
+      const ht=(x.hearings||[]).map(h=>{{
+        const cls=(h.status==='answered'||h.status==='unnecessary')?'ok':(h.status==='missing'?'ng':'mid');
+        return ' <span class="t '+cls+'">#'+h.number+' '+esc(h.raw_state)+'</span>';
+      }}).join('');
+      const nt=x.note?' — '+esc(x.note):'';
+      return '<li><code>'+esc(x.id)+'</code> <span class="t out">'+esc(x.kind_label)+'</span> <span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>'+ht+' '+esc(x.text)+nt+'</li>';
+    }}).join('');
+    const qlink='<a href="#" class="qid" data-full="'+esc(it.full_line||it.id)+'">'+esc(it.id)+'</a>';
+    return '<details data-key="'+esc(it.id)+'" data-cats="'+esc((it.categories||[]).join(' '))+'"><summary>'+qlink+' '+badges.join(' ')+' '+esc(it.summary||'')+'</summary><ul>'+lis+'</ul></details>';
+  }}).join('');
+  el.innerHTML='<p><small>'+esc(bits.join(' ／ '))+'</small></p>'
+    +'<div class="ds-filters"><select data-ds-filter aria-label="仮完了の絞り込み">'
+    +'<option value="">すべて表示</option>'
+    +'<option value="answered_ready">回答あり・対処待ち</option>'
+    +'<option value="attention">要対応（リンク異常・質問欠損）</option>'
+    +'<option value="hearing_waiting">ヒアリング待ち</option>'
+    +'<option value="linked_waiting">別対処待ち</option>'
+    +'<option value="manual_waiting">確認待ち</option>'
+    +'</select></div>'+rows;
+  el.querySelectorAll('details').forEach(x=>{{x.open=open.has(x.dataset.key)}});
+  const sel=el.querySelector('select[data-ds-filter]');
+  if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el); applyDoneStatusFilter(el);}}
+}}
+document.addEventListener('change',ev=>{{
+  const sel=ev.target.closest('#done-status-panel select[data-ds-filter]');
+  if(sel) applyDoneStatusFilter(document.getElementById('done-status-panel'));
+}});
 function loadNow(){{
   _lastLoadNowAt=Date.now();
   const s=document.createElement('script'); s.src='dashboard-now.js?t='+_lastLoadNowAt;
@@ -454,7 +534,8 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 }}
 </script>
 <dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
-{hearings.render(repo, cfg.get("hearings"))}
+<section id="done-status-section"><h2>仮完了・要確認</h2><div id="done-status-panel">{done_status_view.html_of(done_view)}</div></section>
+{hearings.render(repo, cfg.get("hearings"), related_by_hearing=done_view.get("related_by_hearing"))}
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>
@@ -462,6 +543,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <div class="c"><b>{cnt["todo"]}</b><span>未着手</span></div>
 {req_card}
 <div class="c" id="kpi-queue-done"><b>{len(done)}</b><span>キューの済んだ区切り</span></div>
+<div class="c" id="kpi-queue-provisional"><b>{done_view["counts"]["provisional"]}</b><span>仮完了・要確認</span></div>
 <div class="c" id="kpi-queue-next"><b>{len(nxt_waiting)}</b><span>キューの残り</span></div>
 <div class="c" id="kpi-inbox"><b>{len(inbox_pending)}</b><span>受信箱（未処理・集計時点 {now}）</span></div>
 <div class="c"><b>{commits}</b><span>{e(code_paths)} のコミット</span></div>
@@ -506,7 +588,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
     with open(tmp, 'w') as f:
         f.write(page)
     os.replace(tmp, out)
-    relay_now.write(relay_dir)
+    relay_now.write(relay_dir, repo=repo)
     print(out)
 
 

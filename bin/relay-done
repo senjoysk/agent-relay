@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""agent-relay 完了ステータス台帳（done-status.json）の機械検出・状態遷移・CLI。
+
+ロック所有権契約（重要）：
+- すべての更新系サブコマンド（record / resolve / link / unlink / reopen / repair）は、
+  呼び出し元（bin/agent-relay の with_lock "$DIR/lock"）が案件ロックを保持した状態で呼ぶ。
+  このスクリプト自身は DIR/lock を取得しない（自己デッドロック防止）。
+- 読取系（list / show）および refresh-cache はロック不要。
+
+Python 3.9 互換（標準ライブラリのみ）。
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DASHBOARD_DIR = SCRIPT_DIR.parent / 'dashboard'
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+
+import done_status_view as dsv  # noqa: E402
+import hearings  # noqa: E402
+import queue_view  # noqa: E402
+
+HEARING_REF_RE = re.compile(r'(?<![A-Za-z0-9_])#(\d+)\b')
+PROVISIONAL_MARK_RE = re.compile(r'【仮[^】]*】')
+RESERVED_PREFIXES = ('PUBLISH', 'CHECK')
+RESERVED_LINE_RE = re.compile(r'^(PUBLISH|CHECK)\s*[:：]\s*(.+)$')
+
+
+def _now_str():
+    clock_file = os.environ.get('AGENT_RELAY_CLOCK_FILE', '').strip()
+    if clock_file:
+        try:
+            raw = Path(clock_file).read_text(encoding='utf-8').strip()
+            if raw:
+                if raw.startswith('+') or raw.startswith('-'):
+                    ep = int(datetime.datetime.now().timestamp()) + int(raw)
+                else:
+                    ep = int(raw)
+                return datetime.datetime.fromtimestamp(ep).strftime('%Y-%m-%d %H:%M:%S')
+        except (OSError, ValueError):
+            pass
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _sha16(text):
+    return hashlib.sha256(str(text).encode('utf-8')).hexdigest()[:16]
+
+
+def _atomic_write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=1) + '\n')
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_for_write(relay_dir):
+    st, data, err = dsv.load_ledger(relay_dir)
+    if st in ('unsupported_schema', 'invalid'):
+        print(f'エラー：完了ステータス台帳が読めないため更新を中止した（{st}：{err}）', file=sys.stderr)
+        return None
+    return data
+
+
+def _save_ledger(relay_dir, data):
+    _atomic_write_json(Path(relay_dir) / dsv.LEDGER_FILENAME, data)
+
+
+def _extract_hearing_ids(text):
+    nums = []
+    seen = set()
+    for m in HEARING_REF_RE.finditer(text or ''):
+        n = int(m.group(1))
+        if n > 0 and n not in seen:
+            seen.add(n)
+            nums.append(n)
+    return sorted(nums)
+
+
+def _run_git(repo, *args):
+    return subprocess.run(
+        ['git', '-C', str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _detect_provisional_from_diff(repo, base_oid, head_oid, diff_paths, already_hearing_ids):
+    """opt-in 設定 DONE_PROVISIONAL_DIFF_PATHS が指定されたときだけ追加行の【仮...】を検出する。"""
+    paths = [p for p in (diff_paths or '').split() if p]
+    if not paths or not repo or not base_oid or not head_oid or base_oid == head_oid:
+        return []
+    res = _run_git(repo, 'diff', '-U0', f'{base_oid}..{head_oid}', '--', *paths)
+    if res.returncode != 0:
+        return []
+    found = []
+    seen_fp = set()
+    for line in res.stdout.splitlines():
+        if not line.startswith('+') or line.startswith('+++'):
+            continue
+        body = line[1:]
+        for m in PROVISIONAL_MARK_RE.finditer(body):
+            mark = dsv.clean_text(m.group(0), dsv.TEXT_MAX_LEN)
+            hids = _extract_hearing_ids(mark)
+            if hids and all(n in already_hearing_ids for n in hids):
+                continue
+            fp = f'diff_provisional:{",".join(str(n) for n in hids)}' if hids else f'diff_provisional_text:{_sha16(mark)}'
+            if fp in seen_fp:
+                continue
+            seen_fp.add(fp)
+            found.append({
+                'fingerprint': fp,
+                'kind': 'provisional_decision',
+                'source': 'git_diff:provisional',
+                'hearing_ids': hids,
+                'text': mark,
+            })
+    return found
+
+
+def _detect_hearing_additions(relay_dir, repo, base_oid, head_oid):
+    """共有パーサー（hearings.parse_all_rows_text）で質問表のコミット前後 ID 集合差を抽出する。
+    base 未存在は空集合、base/head の存在かつ解析不能は専用 manual_check を 1 件返す（R11）。"""
+    h_cfg = hearings.load_hearings_config(relay_dir)
+    if not h_cfg or not repo or not base_oid or not head_oid or base_oid == head_oid:
+        return []
+    rel_file = str(h_cfg['file'])
+    try:
+        root = Path(repo).resolve()
+        if not (root / rel_file).resolve().is_relative_to(root):
+            return []
+    except (OSError, ValueError):
+        return []
+
+    changed = _run_git(repo, 'diff', '--name-only', f'{base_oid}..{head_oid}', '--', rel_file)
+    if changed.returncode != 0 or not changed.stdout.strip():
+        return []
+
+    aliases = h_cfg.get('aliases') or []
+    # base 側：ファイル存在チェック → 未存在なら空集合、存在なら解析
+    base_exists = _run_git(repo, 'cat-file', '-e', f'{base_oid}:{rel_file}').returncode == 0
+    if not base_exists:
+        before_ids = set()
+    else:
+        base_show = _run_git(repo, 'show', f'{base_oid}:{rel_file}')
+        if base_show.returncode != 0:
+            return [{
+                'fingerprint': f'hearings_base_read_error:{base_oid[:12]}',
+                'kind': 'manual_check',
+                'source': 'hearings_parse_error',
+                'hearing_ids': [],
+                'text': dsv.clean_text(f'質問表（base）を読めないため新規ヒアリングを確認（{rel_file}）'),
+            }]
+        try:
+            before_ids = set(hearings.parse_all_rows_text(base_show.stdout, aliases=aliases).keys())
+        except ValueError:
+            return [{
+                'fingerprint': f'hearings_base_parse_error:{base_oid[:12]}',
+                'kind': 'manual_check',
+                'source': 'hearings_parse_error',
+                'hearing_ids': [],
+                'text': dsv.clean_text(f'質問表（base）の解析に失敗したため新規ヒアリングを確認（{rel_file}）'),
+            }]
+
+    # head 側：削除された場合は追加なし、存在すれば解析
+    head_exists = _run_git(repo, 'cat-file', '-e', f'{head_oid}:{rel_file}').returncode == 0
+    if not head_exists:
+        return []
+    head_show = _run_git(repo, 'show', f'{head_oid}:{rel_file}')
+    if head_show.returncode != 0:
+        return [{
+            'fingerprint': f'hearings_head_read_error:{head_oid[:12]}',
+            'kind': 'manual_check',
+            'source': 'hearings_parse_error',
+            'hearing_ids': [],
+            'text': dsv.clean_text(f'質問表（head）を読めないため新規ヒアリングを確認（{rel_file}）'),
+        }]
+    try:
+        after_rows = hearings.parse_all_rows_text(head_show.stdout, aliases=aliases)
+    except ValueError:
+        return [{
+            'fingerprint': f'hearings_head_parse_error:{head_oid[:12]}',
+            'kind': 'manual_check',
+            'source': 'hearings_parse_error',
+            'hearing_ids': [],
+            'text': dsv.clean_text(f'質問表（head）の解析に失敗したため新規ヒアリングを確認（{rel_file}）'),
+        }]
+
+    added_ids = sorted(set(after_rows.keys()) - before_ids)
+    out = []
+    for num in added_ids:
+        q_text = dsv.clean_text(after_rows[num].get('question') or '', 120)
+        label = f'質問表に #{num} を追加：{q_text}' if q_text else f'質問表に #{num} を追加'
+        out.append({
+            'fingerprint': f'hearing_added:{num}',
+            'kind': 'hearing_added',
+            'source': 'git_diff:hearings',
+            'hearing_ids': [num],
+            'text': dsv.clean_text(label),
+        })
+    return out
+
+
+def _detect_checks(relay_dir, repo, payload, provisional_diff_paths=''):
+    """payload（done_payload）と repo から 3 条件のチェック候補を機械検出する。"""
+    detected = []
+    decision_hids = set()
+
+    # 1. 仮決め（主ソース：decisions.md）
+    for raw in payload.get('decisions') or []:
+        line = dsv.clean_text(raw)
+        if not line:
+            continue
+        hids = _extract_hearing_ids(line)
+        decision_hids.update(hids)
+        detected.append({
+            'fingerprint': f'decision:{_sha16(line)}',
+            'kind': 'provisional_decision',
+            'source': 'decisions.md',
+            'hearing_ids': hids,
+            'text': line,
+        })
+
+    base_oid = payload.get('base_oid') or ''
+    head_oid = payload.get('head_oid') or ''
+
+    # 1b. 仮決め補助（opt-in）
+    if provisional_diff_paths:
+        detected.extend(_detect_provisional_from_diff(repo, base_oid, head_oid, provisional_diff_paths, decision_hids))
+
+    # 2. ヒアリング追加（共有表パーサーによる前後 ID 集合差）
+    detected.extend(_detect_hearing_additions(relay_dir, repo, base_oid, head_oid))
+
+    # 3. 監督依頼・未確認（state 2行目以降の予約 prefix PUBLISH: / CHECK: のみ）
+    for raw in payload.get('state_tail') or []:
+        s = str(raw or '').strip()
+        m = RESERVED_LINE_RE.match(s)
+        if not m:
+            continue
+        prefix = m.group(1)
+        body = dsv.clean_text(f'{prefix}: {m.group(2).strip()}')
+        detected.append({
+            'fingerprint': f'state_prefix:{prefix}:{_sha16(body)}',
+            'kind': 'manual_check',
+            'source': f'state:{prefix}',
+            'hearing_ids': _extract_hearing_ids(body),
+            'text': body,
+        })
+
+    return detected
+
+
+def _apply_transitions(data, before_statuses, now_str):
+    """全更新共通の状態遷移関数（前向き伝播＋逆伝播、visited で循環防止）。
+    返り値：(forward_resolved_pairs, reverted_pairs)"""
+    items = data['items']
+    forward_resolved = []
+    reverted = []
+
+    # 前向き伝播：更新前後で done に遷移した全 item から連鎖解消（新規即 done も含む）
+    fwd_queue = [
+        qid for qid, rec in items.items()
+        if before_statuses.get(qid) != 'done' and dsv.derive_status(rec) == 'done'
+    ]
+    fwd_visited = set()
+    while fwd_queue:
+        target = fwd_queue.pop(0)
+        if target in fwd_visited:
+            continue
+        fwd_visited.add(target)
+        for origin_id, origin_rec in items.items():
+            if origin_id == target:
+                continue
+            was_done = dsv.derive_status(origin_rec) == 'done'
+            changed = False
+            for c in origin_rec.get('checks') or []:
+                if c.get('state') == 'linked' and c.get('linked_item') == target:
+                    c['state'] = 'resolved'
+                    c['resolved_at'] = now_str
+                    c['resolved_by'] = target
+                    changed = True
+                    forward_resolved.append((origin_id, c['id'], target))
+            if changed and not was_done and dsv.derive_status(origin_rec) == 'done':
+                fwd_queue.append(origin_id)
+
+    # 逆伝播：更新前後で done -> provisional に戻った全 item から連鎖逆伝播
+    rev_queue = [
+        qid for qid, rec in items.items()
+        if before_statuses.get(qid) == 'done' and dsv.derive_status(rec) == 'provisional'
+    ]
+    rev_visited = set()
+    while rev_queue:
+        target = rev_queue.pop(0)
+        if target in rev_visited:
+            continue
+        rev_visited.add(target)
+        for origin_id, origin_rec in items.items():
+            if origin_id == target:
+                continue
+            was_done = dsv.derive_status(origin_rec) == 'done'
+            changed = False
+            for c in origin_rec.get('checks') or []:
+                if c.get('state') == 'resolved' and c.get('resolved_by') == target:
+                    c['state'] = 'linked'
+                    c['linked_item'] = target
+                    c['resolved_at'] = None
+                    c['resolved_by'] = None
+                    changed = True
+                    reverted.append((origin_id, c['id'], target))
+            if changed and was_done and dsv.derive_status(origin_rec) == 'provisional':
+                rev_queue.append(origin_id)
+
+    return forward_resolved, reverted
+
+
+def _snapshot_statuses(data):
+    return {qid: dsv.derive_status(rec) for qid, rec in (data.get('items') or {}).items()}
+
+
+def _has_cycle(items, origin_id, target_id):
+    """origin_id -> target_id を張ったときに既存の linked_item 辺で循環が生じるか。"""
+    stack = [target_id]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if cur == origin_id:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        rec = items.get(cur)
+        if not rec:
+            continue
+        for c in rec.get('checks') or []:
+            nxt = c.get('linked_item')
+            if c.get('state') == 'linked' and nxt:
+                stack.append(nxt)
+    return False
+
+
+def _select_target_check(rec, check_id, allowed_states, allow_all=False, all_flag=False):
+    """対象チェックを選ぶ。エラー時は (None, error_msg)。"""
+    checks = rec.get('checks') or []
+    candidates = [c for c in checks if c.get('state') in allowed_states]
+    if all_flag:
+        if not allow_all:
+            return None, '--all はこの操作では使えない'
+        if not candidates:
+            return None, '対象の未解決チェックがない'
+        return candidates, ''
+    if check_id:
+        for c in checks:
+            if c['id'] == check_id:
+                if c['state'] not in allowed_states:
+                    return None, f'{check_id} の状態は {c["state"]} のため操作できない'
+                return [c], ''
+        return None, f'{check_id} が見つからない（利用可能：{", ".join(c["id"] for c in checks) or "なし"}）'
+    if len(candidates) == 1:
+        return [candidates[0]], ''
+    if len(candidates) == 0:
+        return None, '対象のチェックがない'
+    cand_desc = ', '.join(f'{c["id"]}({c["text"][:30]})' for c in candidates)
+    hint = '（--all または C番号を指定）' if allow_all else '（C番号を指定）'
+    return None, f'対象チェックが複数ある{hint}：{cand_desc}'
+
+
+def _load_payload(payload_path):
+    raw = json.loads(Path(payload_path).read_text(encoding='utf-8'))
+    if not isinstance(raw, dict):
+        raise ValueError('payload is not an object')
+    if 'done_payload' in raw and isinstance(raw['done_payload'], dict):
+        return raw['done_payload']
+    return raw
+
+
+def cmd_record(args):
+    relay_dir = Path(args.dir)
+    payload = _load_payload(args.payload)
+    if not payload.get('recorded'):
+        return 0
+    qid = str(payload.get('item') or '').strip()
+    if not dsv.QID_RE.match(qid):
+        return 0
+    completion_id = str(payload.get('completion_id') or '').strip()
+    if not completion_id:
+        print('エラー：completion_id が空のため記録できない', file=sys.stderr)
+        return 1
+
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
+    diff_paths = args.provisional_diff_paths or os.environ.get('DONE_PROVISIONAL_DIFF_PATHS', '')
+    detected = _detect_checks(relay_dir, args.repo, payload, provisional_diff_paths=diff_paths)
+
+    items = data['items']
+    existing = items.get(qid)
+    summary = dsv.clean_text(payload.get('done_line') or '')
+    base_oid = payload.get('base_oid') or None
+    head_oid = payload.get('head_oid') or None
+    commits = [str(x) for x in (payload.get('commits') or []) if str(x)]
+
+    if existing is None:
+        checks = []
+        seq = 1
+        for d in detected:
+            checks.append({
+                'id': f'C{seq}',
+                'fingerprint': d['fingerprint'],
+                'completion_id': completion_id,
+                'kind': d['kind'],
+                'source': d['source'],
+                'hearing_ids': d['hearing_ids'],
+                'text': d['text'],
+                'state': 'open',
+                'linked_item': None,
+                'note': '',
+                'created_at': now_str,
+                'resolved_at': None,
+                'resolved_by': None,
+            })
+            seq += 1
+        items[qid] = {
+            'origin': 'finish',
+            'completion_id': completion_id,
+            'finished_at': now_str,
+            'base_oid': base_oid,
+            'head_oid': head_oid,
+            'commits': commits,
+            'summary': summary,
+            'next_check_seq': seq,
+            'checks': checks,
+        }
+    else:
+        same_event = existing.get('completion_id') == completion_id
+        checks = existing.setdefault('checks', [])
+        seq = int(existing.get('next_check_seq') or (len(checks) + 1))
+        if same_event:
+            # 同一 completion_id：既存 fingerprint の状態を完全保持し、未登録のみ追記（完全冪等）
+            known_fps = {
+                c.get('fingerprint')
+                for c in checks
+                if (c.get('completion_id') or existing.get('completion_id')) == completion_id
+            }
+            for d in detected:
+                if d['fingerprint'] in known_fps:
+                    continue
+                checks.append({
+                    'id': f'C{seq}',
+                    'fingerprint': d['fingerprint'],
+                    'completion_id': completion_id,
+                    'kind': d['kind'],
+                    'source': d['source'],
+                    'hearing_ids': d['hearing_ids'],
+                    'text': d['text'],
+                    'state': 'open',
+                    'linked_item': None,
+                    'note': '',
+                    'created_at': now_str,
+                    'resolved_at': None,
+                    'resolved_by': None,
+                })
+                seq += 1
+                known_fps.add(d['fingerprint'])
+        else:
+            # 異なる completion_id（再投入・再完了）：新しい完了イベントの確認事項として新規 check を open で追加
+            # （同一 completion_id 内重複は防ぎつつ、過去イベントで resolved だった同 fingerprint も見逃さない）
+            existing['origin'] = 'finish'
+            existing['completion_id'] = completion_id
+            existing['finished_at'] = now_str
+            existing['base_oid'] = base_oid
+            existing['head_oid'] = head_oid
+            existing['commits'] = commits
+            if summary:
+                existing['summary'] = summary
+            added_this_event = set()
+            for d in detected:
+                if d['fingerprint'] in added_this_event:
+                    continue
+                checks.append({
+                    'id': f'C{seq}',
+                    'fingerprint': d['fingerprint'],
+                    'completion_id': completion_id,
+                    'kind': d['kind'],
+                    'source': d['source'],
+                    'hearing_ids': d['hearing_ids'],
+                    'text': d['text'],
+                    'state': 'open',
+                    'linked_item': None,
+                    'note': '',
+                    'created_at': now_str,
+                    'resolved_at': None,
+                    'resolved_by': None,
+                })
+                seq += 1
+                added_this_event.add(d['fingerprint'])
+        existing['next_check_seq'] = seq
+
+    fwd, rev = _apply_transitions(data, before_statuses, now_str)
+    _save_ledger(relay_dir, data)
+    if args.repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, args.repo)
+        except Exception:
+            pass
+    st_after = dsv.derive_status(items[qid])
+    open_n = sum(1 for c in items[qid]['checks'] if c['state'] != 'resolved')
+    msg = f'{qid}: {st_after}'
+    if open_n:
+        msg += f'（要確認 {open_n}件）'
+    if fwd:
+        msg += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+    if rev:
+        msg += '／逆伝播：' + '・'.join(f'{o}:{cid}' for o, cid, _ in rev)
+    print(msg)
+    return 0
+
+
+def cmd_list(args):
+    relay_dir = Path(args.dir)
+    if args.repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, args.repo)
+        except Exception:
+            pass
+    view = dsv.build_view(relay_dir)
+    if view['state'] in ('invalid', 'unsupported_schema'):
+        print(view['error'], file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(view, ensure_ascii=False, indent=2))
+        return 0
+    rows = view['all_items'] if args.all else view['items']
+    if not rows:
+        label = '記録なし' if view['state'] == 'missing' else '仮完了・要確認なし'
+        print(label)
+        return 0
+    for it in rows:
+        st_label = '仮完了' if it['status'] == 'provisional' else '正式完了'
+        print(f"{it['id']} [{st_label}]（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
+        for c in it['checks']:
+            if not args.all and c['state'] == 'resolved':
+                continue
+            h_desc = ''
+            if c['hearings']:
+                h_desc = ' [' + ', '.join(f"#{h['number']}:{h['raw_state']}" for h in c['hearings']) + ']'
+            print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}{h_desc} {c['text']}")
+    return 0
+
+
+def cmd_show(args):
+    relay_dir = Path(args.dir)
+    if args.repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, args.repo)
+        except Exception:
+            pass
+    view = dsv.build_view(relay_dir)
+    if view['state'] in ('invalid', 'unsupported_schema'):
+        print(view['error'], file=sys.stderr)
+        return 1
+    target = next((it for it in view['all_items'] if it['id'] == args.item), None)
+    if not target:
+        print(f'{args.item} は完了ステータス台帳にない', file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(target, ensure_ascii=False, indent=2))
+        return 0
+    st_label = '仮完了（要確認）' if target['status'] == 'provisional' else '正式完了'
+    print(f"{target['id']}：{st_label}")
+    print(f"  完了時刻：{target['finished_at'] or '-'}（origin={target['origin']}）")
+    print(f"  要約：{target['summary']}")
+    if target['commits']:
+        print(f"  コミット：{' '.join(c[:8] for c in target['commits'])}")
+    if not target['checks']:
+        print('  チェック：なし')
+    for c in target['checks']:
+        print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}（source={c['source']}）")
+        print(f"    内容：{c['text']}")
+        if c['hearings']:
+            for h in c['hearings']:
+                q = f"（{h['question']}）" if h['question'] else ''
+                print(f"    ヒアリング：#{h['number']} {h['raw_state']}{q}")
+        if c['linked_item']:
+            print(f"    別対処：{c['linked_item']}（{dsv.LINK_TARGET_LABELS.get(c['linked_target_state'], c['linked_target_state'] or '-')}）")
+        if c['note']:
+            print(f"    メモ：{c['note']}")
+        if c['resolved_at']:
+            print(f"    解消：{c['resolved_at']}（by={c['resolved_by']}）")
+    return 0
+
+
+def cmd_resolve(args):
+    relay_dir = Path(args.dir)
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    rec = data['items'].get(args.item)
+    if not rec:
+        print(f'エラー：{args.item} は完了ステータス台帳にない', file=sys.stderr)
+        return 1
+
+    check_id = None
+    note_parts = []
+    if args.target and dsv.CID_RE.match(args.target):
+        check_id = args.target
+    elif args.target:
+        note_parts.append(args.target)
+    if args.note:
+        note_parts.extend(args.note)
+    note = dsv.clean_text(' '.join(note_parts))
+
+    selected, err = _select_target_check(rec, check_id, ('open', 'linked'), allow_all=True, all_flag=args.all)
+    if err:
+        print(f'エラー：{err}', file=sys.stderr)
+        return 1
+
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
+    for c in selected:
+        c['state'] = 'resolved'
+        c['resolved_at'] = now_str
+        c['resolved_by'] = 'manual'
+        if note:
+            c['note'] = note
+    fwd, _ = _apply_transitions(data, before_statuses, now_str)
+    _save_ledger(relay_dir, data)
+    st_after = dsv.derive_status(rec)
+    out = f"{args.item} の {', '.join(c['id'] for c in selected)} を解消した（現在：{st_after}）"
+    if fwd:
+        out += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+    print(out)
+    return 0
+
+
+def cmd_link(args):
+    relay_dir = Path(args.dir)
+    origin = args.origin
+    target = args.target_item
+    if not dsv.QID_RE.match(origin) or not dsv.QID_RE.match(target):
+        print('エラー：項目番号は Qnn の形式で指定してください', file=sys.stderr)
+        return 2
+    if origin == target:
+        print(f'エラー：自分自身（{origin}）にはリンクできない', file=sys.stderr)
+        return 1
+
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    rec = data['items'].get(origin)
+    if not rec:
+        print(f'エラー：{origin} は完了ステータス台帳にない', file=sys.stderr)
+        return 1
+
+    check_id = None
+    note_parts = []
+    if args.check_or_note and dsv.CID_RE.match(args.check_or_note):
+        check_id = args.check_or_note
+    elif args.check_or_note:
+        note_parts.append(args.check_or_note)
+    if args.note:
+        note_parts.extend(args.note)
+    note = dsv.clean_text(' '.join(note_parts))
+
+    selected, err = _select_target_check(rec, check_id, ('open', 'linked'), allow_all=False, all_flag=False)
+    if err:
+        print(f'エラー：{err}', file=sys.stderr)
+        return 1
+
+    if _has_cycle(data['items'], origin, target):
+        print(f'エラー：{origin} → {target} は循環リンクになるため拒否した', file=sys.stderr)
+        return 1
+
+    todo_lines, done_lines, stopped_lines = queue_view.parse_sections(relay_dir)
+    running_set = queue_view.running_items(relay_dir)
+    t_state = dsv.classify_target_item(target, data['items'], todo_lines, done_lines, stopped_lines, running_set)
+    if t_state not in ('todo', 'running', 'provisional'):
+        t_label = dsv.LINK_TARGET_LABELS.get(t_state, t_state)
+        hint = '既に完了しているため、確認のうえ直接 resolve してください' if t_state in ('done', 'legacy_done') else '「次にやる」にある実行対象を指定してください'
+        print(f'エラー：リンク先 {target} の状態が「{t_label}」のためリンクできない（{hint}）', file=sys.stderr)
+        return 1
+
+    c = selected[0]
+    c['state'] = 'linked'
+    c['linked_item'] = target
+    c['resolved_at'] = None
+    c['resolved_by'] = None
+    if note:
+        c['note'] = note
+    _save_ledger(relay_dir, data)
+    print(f"{origin} の {c['id']} を {target}（{dsv.LINK_TARGET_LABELS[t_state]}）に紐づけた")
+    return 0
+
+
+def cmd_unlink(args):
+    relay_dir = Path(args.dir)
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    rec = data['items'].get(args.origin)
+    if not rec:
+        print(f'エラー：{args.origin} は完了ステータス台帳にない', file=sys.stderr)
+        return 1
+
+    check_id = None
+    note_parts = []
+    if args.check_or_note and dsv.CID_RE.match(args.check_or_note):
+        check_id = args.check_or_note
+    elif args.check_or_note:
+        note_parts.append(args.check_or_note)
+    if args.note:
+        note_parts.extend(args.note)
+    note = dsv.clean_text(' '.join(note_parts))
+
+    selected, err = _select_target_check(rec, check_id, ('linked',), allow_all=False, all_flag=False)
+    if err:
+        print(f'エラー：{err}', file=sys.stderr)
+        return 1
+
+    c = selected[0]
+    old = c.get('linked_item')
+    c['state'] = 'open'
+    c['linked_item'] = None
+    if note:
+        c['note'] = note
+    _save_ledger(relay_dir, data)
+    print(f"{args.origin} の {c['id']} から {old} の紐づけを外した（open へ戻した）")
+    return 0
+
+
+def cmd_reopen(args):
+    relay_dir = Path(args.dir)
+    qid = args.item
+    if not dsv.QID_RE.match(qid):
+        print('エラー：項目番号は Qnn の形式で指定してください', file=sys.stderr)
+        return 2
+    reason = dsv.clean_text(' '.join(args.reason))
+    if not reason:
+        print('エラー：reopen の理由を指定してください', file=sys.stderr)
+        return 2
+
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
+    items = data['items']
+    rec = items.get(qid)
+
+    if rec is None:
+        # 導入前の「済んだもの」にある項目なら legacy_reopen レコードとして台帳へ追加できる（R13）
+        _, done_lines, _ = queue_view.parse_sections(relay_dir)
+        done_line = next((l for l in done_lines if queue_view.item_id_of(l) == qid), None)
+        if done_line is None:
+            print(f'エラー：{qid} は台帳にも queue.md の「済んだもの」にも見つからない', file=sys.stderr)
+            return 1
+        rec = {
+            'origin': 'legacy_reopen',
+            'completion_id': f'legacy:{qid}',
+            'finished_at': '',
+            'base_oid': None,
+            'head_oid': None,
+            'commits': [],
+            'summary': dsv.clean_text(done_line),
+            'next_check_seq': 1,
+            'checks': [],
+        }
+        items[qid] = rec
+
+    seq = int(rec.get('next_check_seq') or (len(rec.get('checks') or []) + 1))
+    cid = f'C{seq}'
+    rec.setdefault('checks', []).append({
+        'id': cid,
+        'fingerprint': f'manual_reopen:{seq}:{_sha16(reason)}',
+        'completion_id': rec.get('completion_id') or f'legacy:{qid}',
+        'kind': 'manual_check',
+        'source': 'manual_reopen',
+        'hearing_ids': _extract_hearing_ids(reason),
+        'text': reason,
+        'state': 'open',
+        'linked_item': None,
+        'note': '',
+        'created_at': now_str,
+        'resolved_at': None,
+        'resolved_by': None,
+    })
+    rec['next_check_seq'] = seq + 1
+
+    _, rev = _apply_transitions(data, before_statuses, now_str)
+    _save_ledger(relay_dir, data)
+    out = f'{qid} を仮完了（要確認）に戻した（{cid}：{reason}）'
+    if rev:
+        out += '／逆伝播で linked に戻した：' + '・'.join(f'{o}:{c}' for o, c, _ in rev)
+    print(out)
+    return 0
+
+
+def cmd_repair(args):
+    """finish-state.json が残ったレーンの done-status 記録を手動修復する。"""
+    relay_dir = Path(args.dir)
+    lanes_dir = relay_dir / 'lanes'
+    if not lanes_dir.is_dir():
+        print('修復対象のレーンはない')
+        return 0
+    targets = []
+    if args.lane:
+        ld = lanes_dir / str(args.lane)
+        if (ld / 'finish-state.json').is_file():
+            targets.append(ld)
+    else:
+        for ld in sorted(lanes_dir.iterdir()):
+            if ld.is_dir() and (ld / 'finish-state.json').is_file():
+                targets.append(ld)
+
+    repaired = 0
+    for ld in targets:
+        fpath = ld / 'finish-state.json'
+        try:
+            fstate = json.loads(fpath.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            print(f'エラー：{fpath} を読めない（{exc}）', file=sys.stderr)
+            return 1
+        if fstate.get('done_recorded'):
+            continue
+        rec_args = argparse.Namespace(
+            dir=str(relay_dir),
+            repo=args.repo,
+            payload=str(fpath),
+            provisional_diff_paths=args.provisional_diff_paths or '',
+        )
+        rc = cmd_record(rec_args)
+        if rc != 0:
+            return rc
+        fstate['done_recorded'] = True
+        _atomic_write_json(fpath, fstate)
+        (ld / 'done_record_fails').unlink(missing_ok=True)
+        (ld / 'done_record_err').unlink(missing_ok=True)
+        # 後始末待ちで止まっていたレーンを reaped に進め、次の起動で安全に片付くようにする
+        if (ld / 'phase').is_file() and (ld / 'phase').read_text(encoding='utf-8').strip() == 'finishing':
+            (ld / 'phase').write_text('reaped\n', encoding='utf-8')
+        repaired += 1
+    if repaired == 0:
+        print('未記録の finish-state.json はなかった')
+    return 0
+
+
+def cmd_refresh_cache(args):
+    res = hearings.refresh_hearings_cache(args.dir, args.repo)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description='agent-relay 完了ステータス台帳 CLI')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    pr = sub.add_parser('record')
+    pr.add_argument('dir')
+    pr.add_argument('repo')
+    pr.add_argument('payload')
+    pr.add_argument('--provisional-diff-paths', default='')
+    pr.set_defaults(func=cmd_record)
+
+    pl = sub.add_parser('list')
+    pl.add_argument('dir')
+    pl.add_argument('--all', action='store_true')
+    pl.add_argument('--json', action='store_true')
+    pl.add_argument('--repo', default='')
+    pl.set_defaults(func=cmd_list)
+
+    ps = sub.add_parser('show')
+    ps.add_argument('dir')
+    ps.add_argument('item')
+    ps.add_argument('--json', action='store_true')
+    ps.add_argument('--repo', default='')
+    ps.set_defaults(func=cmd_show)
+
+    prs = sub.add_parser('resolve')
+    prs.add_argument('dir')
+    prs.add_argument('item')
+    prs.add_argument('target', nargs='?', default='')
+    prs.add_argument('note', nargs='*')
+    prs.add_argument('--all', action='store_true')
+    prs.set_defaults(func=cmd_resolve)
+
+    plk = sub.add_parser('link')
+    plk.add_argument('dir')
+    plk.add_argument('origin')
+    plk.add_argument('target_item')
+    plk.add_argument('check_or_note', nargs='?', default='')
+    plk.add_argument('note', nargs='*')
+    plk.set_defaults(func=cmd_link)
+
+    pul = sub.add_parser('unlink')
+    pul.add_argument('dir')
+    pul.add_argument('origin')
+    pul.add_argument('check_or_note', nargs='?', default='')
+    pul.add_argument('note', nargs='*')
+    pul.set_defaults(func=cmd_unlink)
+
+    pro = sub.add_parser('reopen')
+    pro.add_argument('dir')
+    pro.add_argument('item')
+    pro.add_argument('reason', nargs='+')
+    pro.set_defaults(func=cmd_reopen)
+
+    prp = sub.add_parser('repair')
+    prp.add_argument('dir')
+    prp.add_argument('repo')
+    prp.add_argument('lane', nargs='?', default='')
+    prp.add_argument('--provisional-diff-paths', default='')
+    prp.set_defaults(func=cmd_repair)
+
+    prc = sub.add_parser('refresh-cache')
+    prc.add_argument('dir')
+    prc.add_argument('repo')
+    prc.add_argument('--json', action='store_true')
+    prc.set_defaults(func=cmd_refresh_cache)
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

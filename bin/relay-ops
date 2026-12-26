@@ -2149,6 +2149,120 @@ def _queue_note(change, told):
     return "。".join(parts) + ("\n" if parts else "")
 
 
+def _read_merge_receipt(lane_dir):
+    p = pathlib.Path(lane_dir) / "merge-receipt.json"
+    if not p.is_file():
+        return {}
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_merge_receipt(argv):
+    """ff-only merge 前後の durable receipt（merge-receipt.json）を管理する。
+    使い方：
+      relay-ops merge-receipt prepare <LANE_DIR> <REPO> <BASE_OID> <HEAD_OID>
+      relay-ops merge-receipt commit  <LANE_DIR>
+      relay-ops merge-receipt check   <LANE_DIR> <CUR_MAIN_OID>
+    """
+    if len(argv) < 2:
+        return 2
+    action = argv[0]
+    lane_dir = pathlib.Path(argv[1])
+    receipt_path = lane_dir / "merge-receipt.json"
+
+    def _write_compat(rec):
+        short_str = " ".join(rec.get("short_commits") or [])
+        atomic_write(lane_dir / "merged", (short_str + "\n") if short_str else "")
+        atomic_write(lane_dir / "commits", f"{len(rec.get('commits') or [])}\n")
+
+    if action == "prepare":
+        if len(argv) < 5:
+            return 2
+        repo, base_oid, head_oid = argv[2], argv[3].strip(), argv[4].strip()
+        commits = []
+        short_commits = []
+        if base_oid and head_oid and base_oid != head_oid:
+            r_full = subprocess.run(
+                ["git", "-C", repo, "log", "--reverse", "--format=%H", f"{base_oid}..{head_oid}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            if r_full.returncode == 0:
+                commits = [l.strip() for l in r_full.stdout.splitlines() if l.strip()]
+            r_short = subprocess.run(
+                ["git", "-C", repo, "log", "--format=%h", f"{base_oid}..{head_oid}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            if r_short.returncode == 0:
+                short_commits = [l.strip() for l in r_short.stdout.splitlines() if l.strip()]
+        rec = {
+            "schema_version": 1,
+            "state": "prepared",
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "commits": commits,
+            "short_commits": short_commits,
+        }
+        atomic_write(receipt_path, json.dumps(rec, ensure_ascii=False) + "\n")
+        return 0
+
+    if action == "commit":
+        rec = _read_merge_receipt(lane_dir)
+        if not rec:
+            return 1
+        rec["state"] = "committed"
+        atomic_write(receipt_path, json.dumps(rec, ensure_ascii=False) + "\n")
+        _write_compat(rec)
+        return 0
+
+    if action == "check":
+        if len(argv) < 3:
+            return 2
+        cur_main = argv[2].strip()
+        rec = _read_merge_receipt(lane_dir)
+        if not rec:
+            print("NEED_MERGE")
+            return 0
+        if rec.get("state") == "committed":
+            _write_compat(rec)
+            print("ALREADY_MERGED")
+            return 0
+        if rec.get("state") == "prepared" and cur_main and rec.get("head_oid") == cur_main:
+            rec["state"] = "committed"
+            atomic_write(receipt_path, json.dumps(rec, ensure_ascii=False) + "\n")
+            _write_compat(rec)
+            print("ALREADY_MERGED")
+            return 0
+        print("NEED_MERGE")
+        return 0
+
+    return 2
+
+
+def cmd_mark_done_recorded(argv):
+    if len(argv) < 1:
+        return 2
+    lane_dir = pathlib.Path(argv[0])
+    fpath = lane_dir / "finish-state.json"
+    if not fpath.is_file():
+        return 0
+    try:
+        fstate = json.loads(fpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1
+    if not isinstance(fstate, dict):
+        return 1
+    fstate["done_recorded"] = True
+    atomic_write(fpath, json.dumps(fstate, ensure_ascii=False, indent=1) + "\n")
+    return 0
+
+
+def _save_finish_state(fpath, fstate):
+    atomic_write(fpath, json.dumps(fstate, ensure_ascii=False, indent=1) + "\n")
+
+
 def cmd_finish_lane(argv):
     if len(argv) < 3:
         sys.exit(2)
@@ -2161,131 +2275,273 @@ def cmd_finish_lane(argv):
     if read_text(lane_dir / "phase").strip() in ("reaped", "held"):
         return 0
 
-    item = read_text(lane_dir / "item").strip()
-    state_text = read_text(lane_dir / "state")
-    append_handover(d, state_text)
-
+    fpath = lane_dir / "finish-state.json"
     q_path = d / "queue.md"
-    q_text = before_text = read_text(q_path)
-    warnings = []
-    change, told = {}, set()      # told＝警告の文に番号が出る「止めたもの」
+    cur_item = read_text(lane_dir / "item").strip()
+    fstate = None
+    if fpath.is_file():
+        try:
+            loaded = json.loads(fpath.read_text(encoding="utf-8"))
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("schema_version") == 1
+                and loaded.get("item") == cur_item
+                and loaded.get("kind") == kind
+            ):
+                fstate = loaded
+        except (OSError, ValueError):
+            fstate = None
 
-    if kind in ("continue", "done", "approve_halt", "approve_skip"):
+    if fstate is None:
+        item = read_text(lane_dir / "item").strip()
+        state_text = read_text(lane_dir / "state")
         raw_done = read_text(lane_dir / "done.md")
         raw_new = read_text(lane_dir / "new.md")
         raw_notes = read_text(lane_dir / "notes.md")
         raw_dec = read_text(lane_dir / "decisions.md")
         raw_handoff = read_text(lane_dir / "handoff")
         merged_hashes = read_text(lane_dir / "merged").strip()
+        receipt = _read_merge_receipt(lane_dir)
+        base_oid = receipt.get("base_oid") or None
+        head_oid = receipt.get("head_oid") or None
+        commits = receipt.get("commits") if isinstance(receipt.get("commits"), list) else []
 
-        q_text, [raw_done, raw_new, raw_notes, raw_dec] = resolve_q_placeholders(
-            q_text, [raw_done, raw_new, raw_notes, raw_dec]
-        )
+        # Q? プレースホルダの解決結果も初回に確定してジャーナルへ固定し、再実行時の別番号再採番を防ぐ
+        q_init = read_text(q_path)
+        bump_to = None
+        if kind in ("continue", "done", "approve_halt", "approve_skip"):
+            q_resolved, [raw_done, raw_new, raw_notes, raw_dec] = resolve_q_placeholders(
+                q_init, [raw_done, raw_new, raw_notes, raw_dec]
+            )
+            n_after, m_after = next_q_number(q_resolved)
+            if m_after is not None:
+                bump_to = n_after
 
-        done_lines = [l.strip() for l in raw_done.splitlines() if l.strip()]
-        if done_lines:
-            if item and item != "inbox":
-                q_text, _ = remove_item_from_todo(q_text, item)
+        fstate = {
+            "schema_version": 1,
+            "item": item,
+            "kind": kind,
+            "state_text": state_text,
+            "raw_done": raw_done,
+            "raw_new": raw_new,
+            "raw_notes": raw_notes,
+            "raw_dec": raw_dec,
+            "raw_handoff": raw_handoff,
+            "merged_hashes": merged_hashes,
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "commits": commits,
+            "bump_next_q_to": bump_to,
+            "steps": {
+                "handover": False,
+                "queue": False,
+                "inbox_last": False,
+                "decisions": False,
+                "handoff": False,
+            },
+            "issued_new_ids": [],
+            "done_recorded": False,
+            "done_payload": {"recorded": False},
+        }
+        _save_finish_state(fpath, fstate)
+
+    item = fstate["item"]
+    kind = fstate["kind"]
+    state_text = fstate["state_text"]
+    steps = fstate["steps"]
+
+    if not steps.get("handover"):
+        append_handover(d, state_text)
+        steps["handover"] = True
+        _save_finish_state(fpath, fstate)
+
+    warnings = []
+    change, told = {}, set()      # told＝警告の文に番号が出る「止めたもの」
+
+    if kind in ("continue", "done", "approve_halt", "approve_skip"):
+        raw_done = fstate["raw_done"]
+        raw_new = fstate["raw_new"]
+        raw_notes = fstate["raw_notes"]
+        raw_dec = fstate["raw_dec"]
+        raw_handoff = fstate["raw_handoff"]
+        merged_hashes = fstate["merged_hashes"]
+
+        if not steps.get("queue"):
+            q_text = before_text = read_text(q_path)
+            if fstate.get("bump_next_q_to") is not None:
+                cur_n, m_next = next_q_number(q_text)
+                if m_next is not None and fstate["bump_next_q_to"] > cur_n:
+                    q_text = bump_next_q(q_text, fstate["bump_next_q_to"], m_next)
+
+            done_lines = [l.strip() for l in raw_done.splitlines() if l.strip()]
             formatted_done = []
-            for idx, dl in enumerate(done_lines):
-                line = dl if dl.startswith("- ") else f"- {dl}"
-                if idx == 0 and merged_hashes and merged_hashes not in line:
-                    line = f"{line}（{merged_hashes}）"
-                formatted_done.append(line)
-            q_text = insert_done_lines(q_text, formatted_done)
+            if done_lines:
+                if item and item != "inbox":
+                    q_text, _ = remove_item_from_todo(q_text, item)
+                for idx, dl in enumerate(done_lines):
+                    line = dl if dl.startswith("- ") else f"- {dl}"
+                    if idx == 0 and merged_hashes and merged_hashes not in line:
+                        line = f"{line}（{merged_hashes}）"
+                    formatted_done.append(line)
+                q_text = insert_done_lines(q_text, formatted_done)
 
-        running = [r for r in active_lanes(d) if r[0] != lane_dir.name]
-        allowed_groups = set(load_exclusive_groups(d))
-        # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
-        def skip_self(text):
-            if kind == "approve_skip" and not done_lines and item and item != "inbox":
-                st_first = (state_text.splitlines() or [""])[0].strip()
-                why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
-                return skip_item_in_queue(text, item, why)
-            return text
+            running = [r for r in active_lanes(d) if r[0] != lane_dir.name]
+            allowed_groups = set(load_exclusive_groups(d))
 
-        base = q_text
-        proposal, info = _apply_additions(base, raw_new, raw_notes, kind, item)
-        issued_new_ids = info["new_ids"]
-        note_issues = info["note_issues"]
-        try:
-            q_text, errors, moved_notes = _place_new_prerequisites(
-                skip_self(base), skip_self(proposal), set(issued_new_ids), running, allowed_groups
+            # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
+            def skip_self(text):
+                if kind == "approve_skip" and not done_lines and item and item != "inbox":
+                    st_first = (state_text.splitlines() or [""])[0].strip()
+                    why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+                    return skip_item_in_queue(text, item, why)
+                return text
+
+            base = q_text
+            proposal, info = _apply_additions(base, raw_new, raw_notes, kind, item)
+            issued_new_ids = info["new_ids"]
+            note_issues = info["note_issues"]
+            try:
+                q_text, errors, moved_notes = _place_new_prerequisites(
+                    skip_self(base), skip_self(proposal), set(issued_new_ids), running, allowed_groups
+                )
+            except Exception as e:  # 検査の失敗で完了の記録や追加依頼を失わない
+                errors = [{"items": [], "cause": f"整合性を検査できない（{type(e).__name__}）"}]
+            if errors:
+                causes = " / ".join(e["cause"] for e in errors)
+                ref = save_rejected(d, f"lane{lane_dir.name}-{item or 'item'}",
+                                    [("原因", causes), ("new.md", raw_new), ("notes.md", raw_notes)])
+                q_text, note_issues, stopped = _hold_additions(
+                    base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
+                )
+                q_text = skip_self(q_text)
+                told.update(stopped)
+                tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
+                msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
+                warnings.append(msg)
+                append_handover_lines(d, [msg])
+            else:
+                warnings.extend(moved_notes)
+                if info["held"]:
+                    joined_ids = "・".join(info["held"])
+                    prefix = f"要承認 {item} が足した" if item else "要承認が足した"
+                    warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
+                    told.update(info["held"])
+            for rej in info["rejected"]:
+                append_handover_lines(d, [f"NEW（形式外）：{rej}"])
+                warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
+            for bid in info["legacy"]:
+                warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
+            for label, unm in note_issues:
+                append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
+                warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
+
+            if q_path.exists() or q_text:
+                atomic_write(q_path, q_text)
+                change = queue_changed(d, before_text, q_text, "finish", item)
+
+            # 完了ステータス台帳（done-status.json）へ記録すべき完了イベントかを厳密判定（B1）
+            _, _, todo_after = parse_todo_section(q_text)
+            todo_after_ids = {i for i, _ in todo_after}
+            stopped_after_ids = stopped_ids(q_text)
+            done_after_ids = done_ids(q_text)
+            is_completed_q = (
+                bool(_QID_RE.fullmatch(item))
+                and bool(done_lines)
+                and item in done_after_ids
+                and item not in todo_after_ids
+                and item not in stopped_after_ids
             )
-        except Exception as e:  # 検査の失敗で完了の記録や追加依頼を失わない
-            errors = [{"items": [], "cause": f"整合性を検査できない（{type(e).__name__}）"}]
-        if errors:
-            causes = " / ".join(e["cause"] for e in errors)
-            ref = save_rejected(d, f"lane{lane_dir.name}-{item or 'item'}",
-                                [("原因", causes), ("new.md", raw_new), ("notes.md", raw_notes)])
-            q_text, note_issues, stopped = _hold_additions(
-                base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
-            )
-            q_text = skip_self(q_text)
-            told.update(stopped)
-            tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
-            msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
-            warnings.append(msg)
-            append_handover_lines(d, [msg])
-        else:
-            warnings.extend(moved_notes)
-            if info["held"]:
-                joined_ids = "・".join(info["held"])
-                prefix = f"要承認 {item} が足した" if item else "要承認が足した"
-                warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
-                told.update(info["held"])
-        for rej in info["rejected"]:
-            append_handover_lines(d, [f"NEW（形式外）：{rej}"])
-            warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
-        for bid in info["legacy"]:
-            warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
-        for label, unm in note_issues:
-            append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
-            warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
+            if is_completed_q:
+                norm_done_line = done_lines[0]
+                if norm_done_line.startswith("- "):
+                    norm_done_line = norm_done_line[2:].strip()
+                dec_lines = [l.strip() for l in raw_dec.splitlines() if l.strip()]
+                st_tail = [l.rstrip() for l in state_text.splitlines()[1:] if l.strip()]
+                commits = fstate.get("commits") or []
+                comp_src = json.dumps([commits, norm_done_line], ensure_ascii=False)
+                comp_id = f"{item}:{sha256_text(comp_src)[:16]}"
+                fstate["done_payload"] = {
+                    "recorded": True,
+                    "item": item,
+                    "completion_id": comp_id,
+                    "done_line": norm_done_line,
+                    "decisions": dec_lines,
+                    "state_tail": st_tail,
+                    "base_oid": fstate.get("base_oid"),
+                    "head_oid": fstate.get("head_oid"),
+                    "commits": commits,
+                }
+            else:
+                fstate["done_payload"] = {"recorded": False}
+                fstate["done_recorded"] = True
 
-        if item == "inbox":
+            fstate["issued_new_ids"] = issued_new_ids
+            steps["queue"] = True
+            _save_finish_state(fpath, fstate)
+
+            first = (state_text.splitlines() or [""])[0]
+            if first.startswith("STOP"):
+                told.update(re.findall(r"Q\d+", first))
+            atomic_write(lane_dir / "queue_note", _queue_note(change, told))
+            if warnings:
+                existing_w = read_text(lane_dir / "warnings")
+                sep = "" if not existing_w or existing_w.endswith("\n") else "\n"
+                atomic_write(lane_dir / "warnings", existing_w + sep + "\n".join(warnings) + "\n")
+                for w in warnings:
+                    print(w, file=sys.stderr)
+
+        if item == "inbox" and not steps.get("inbox_last"):
             now_ep = _now_epoch()
             inbox_info = {
                 "at": datetime.datetime.fromtimestamp(now_ep).strftime("%Y-%m-%d %H:%M:%S"),
                 "at_epoch": now_ep,
-                "issued_ids": issued_new_ids,
+                "issued_ids": fstate.get("issued_new_ids") or [],
             }
             atomic_write(d / "inbox_last.json", json.dumps(inbox_info, ensure_ascii=False) + "\n")
+            steps["inbox_last"] = True
+            _save_finish_state(fpath, fstate)
 
-        if q_path.exists() or q_text:
-            atomic_write(q_path, q_text)
-            change = queue_changed(d, before_text, q_text, "finish", item)
+        if not steps.get("decisions"):
+            append_decisions(d, raw_dec)
+            steps["decisions"] = True
+            _save_finish_state(fpath, fstate)
 
-        append_decisions(d, raw_dec)
-        append_handoff(memory_index, raw_handoff)
+        if not steps.get("handoff"):
+            append_handoff(memory_index, raw_handoff)
+            steps["handoff"] = True
+            _save_finish_state(fpath, fstate)
 
     elif kind == "stop_skip":
-        st_first = (state_text.splitlines() or [""])[0].strip()
-        why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
-        stopped_ref = read_text(lane_dir / "stopped_ref").strip()
-        stopped_kind = read_text(lane_dir / "stopped_kind").strip()
-        if stopped_ref and stopped_ref not in why:
-            klabel = {"stash_commits": "stash あり", "stash": "stash あり", "commits": "コミットだけ"}.get(stopped_kind, "")
-            info = f"退避：{stopped_ref}（{klabel}）" if klabel else f"退避：{stopped_ref}"
-            why = f"{why}（{info}）" if why else info
-        if item and item != "inbox":
-            new_q = skip_item_in_queue(q_text, item, why)
-            if new_q != q_text:
-                atomic_write(q_path, new_q)
-                change = queue_changed(d, before_text, new_q, "finish", item)
-
-    # 取りまとめが「終わった」「止まった」の通知に添える（別の通知にはしない。同じ番号を2度言わない）
-    first = (state_text.splitlines() or [""])[0]
-    if first.startswith("STOP"):      # 通知の文に入るのは止まったときの理由だけ
-        told.update(re.findall(r"Q\d+", first))
-    atomic_write(lane_dir / "queue_note", _queue_note(change, told))
-
-    if warnings:
-        existing_w = read_text(lane_dir / "warnings")
-        sep = "" if not existing_w or existing_w.endswith("\n") else "\n"
-        atomic_write(lane_dir / "warnings", existing_w + sep + "\n".join(warnings) + "\n")
-        for w in warnings:
-            print(w, file=sys.stderr)
+        if not steps.get("queue"):
+            q_text = before_text = read_text(q_path)
+            st_first = (state_text.splitlines() or [""])[0].strip()
+            why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+            stopped_ref = read_text(lane_dir / "stopped_ref").strip()
+            stopped_kind = read_text(lane_dir / "stopped_kind").strip()
+            if stopped_ref and stopped_ref not in why:
+                klabel = {"stash_commits": "stash あり", "stash": "stash あり", "commits": "コミットだけ"}.get(stopped_kind, "")
+                info = f"退避：{stopped_ref}（{klabel}）" if klabel else f"退避：{stopped_ref}"
+                why = f"{why}（{info}）" if why else info
+            if item and item != "inbox":
+                new_q = skip_item_in_queue(q_text, item, why)
+                if new_q != q_text:
+                    atomic_write(q_path, new_q)
+                    change = queue_changed(d, before_text, new_q, "finish", item)
+            fstate["done_payload"] = {"recorded": False}
+            fstate["done_recorded"] = True
+            steps["queue"] = True
+            _save_finish_state(fpath, fstate)
+            first = (state_text.splitlines() or [""])[0]
+            if first.startswith("STOP"):
+                told.update(re.findall(r"Q\d+", first))
+            atomic_write(lane_dir / "queue_note", _queue_note(change, told))
+    else:
+        if not steps.get("queue"):
+            fstate["done_payload"] = {"recorded": False}
+            fstate["done_recorded"] = True
+            steps["queue"] = True
+            _save_finish_state(fpath, fstate)
+            atomic_write(lane_dir / "queue_note", "")
 
     return 0
 
@@ -2888,6 +3144,8 @@ def main(argv):
         "allocate-nums": cmd_allocate_nums,
         "take-num": cmd_take_num,
         "finish-lane": cmd_finish_lane,
+        "merge-receipt": cmd_merge_receipt,
+        "mark-done-recorded": cmd_mark_done_recorded,
         "item-in-todo": cmd_item_in_todo,
         "classify-failure": cmd_classify_failure,
         "write-state": cmd_write_state,

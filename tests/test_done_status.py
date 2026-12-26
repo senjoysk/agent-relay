@@ -1,0 +1,462 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN_DIR = ROOT / 'bin'
+DASH_DIR = ROOT / 'dashboard'
+sys.path.insert(0, str(DASH_DIR))
+
+import build as dash_build
+import done_status_view as dsv
+import hearings
+import now as dash_now
+import serve as dash_serve
+
+HEADER = """| # | 質問 | 相手 | 優先 | 状態 | 回答・メモ |
+|---|---|---|---|---|---|
+"""
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _git(repo, *args):
+    res = subprocess.run(
+        ['git', '-C', str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'},
+    )
+    if res.returncode != 0:
+        raise AssertionError(f'git {args} failed: {res.stderr}')
+    return res.stdout.strip()
+
+
+def _init_repo(repo_dir):
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, 'init', '-b', 'main')
+    _git(repo_dir, 'config', 'user.name', 'Test User')
+    _git(repo_dir, 'config', 'user.email', 'test@example.com')
+    (repo_dir / 'README.md').write_text('# demo\n', encoding='utf-8')
+    _git(repo_dir, 'add', '-A')
+    _git(repo_dir, 'commit', '-m', 'init')
+    return _git(repo_dir, 'rev-parse', 'HEAD')
+
+
+def _run_cmd(cmd, env=None):
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env or {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'},
+    )
+
+
+class DoneStatusTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / 'home'
+        self.proj = self.home / 'demo'
+        self.proj.mkdir(parents=True)
+        self.repo = self.tmp / 'repo'
+        self.base_oid = _init_repo(self.repo)
+        (self.proj / 'config').write_text(f'REPO="{self.repo}"\n', encoding='utf-8')
+        (self.proj / 'dashboard.json').write_text(
+            json.dumps({
+                'title': 'demo dashboard',
+                'goal': 'demo goal',
+                'hearings': {'file': 'docs/questions.md', 'aliases': ['担当者']},
+                'scope': [],
+            }, ensure_ascii=False),
+            encoding='utf-8',
+        )
+        (self.proj / 'queue.md').write_text(
+            '次の番号：Q20\n\n## 次にやる\n- Q10 タスクA\n- Q11 タスクB\n- Q12 タスクC\n\n## 止めたもの（人が見る）\n\n## 済んだもの\n- Q01 導入前の完了項目\n',
+            encoding='utf-8',
+        )
+
+    def _make_lane(self, n, item, state_text, done_text='', dec_text='', new_text='', notes_text=''):
+        ld = self.proj / 'lanes' / str(n)
+        ld.mkdir(parents=True, exist_ok=True)
+        (ld / 'item').write_text(item + '\n', encoding='utf-8')
+        (ld / 'state').write_text(state_text, encoding='utf-8')
+        (ld / 'done.md').write_text(done_text, encoding='utf-8')
+        (ld / 'decisions.md').write_text(dec_text, encoding='utf-8')
+        (ld / 'new.md').write_text(new_text, encoding='utf-8')
+        (ld / 'notes.md').write_text(notes_text, encoding='utf-8')
+        return ld
+
+    def test_detection_three_conditions_and_hearing_diff_edges(self):
+        # base に質問表を作成（#1 既存、#2 既存）
+        qfile = self.repo / 'docs' / 'questions.md'
+        qfile.parent.mkdir(parents=True, exist_ok=True)
+        qfile.write_text(
+            HEADER
+            + '| 1 | 既存質問1 | 担当者 | A | 未回答 | |\n'
+            + '| #2 | 既存質問2 | 他 | B | 未回答 | 参照 #99 |\n',
+            encoding='utf-8',
+        )
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-m', 'add questions')
+        base = _git(self.repo, 'rev-parse', 'HEAD')
+
+        # head で #2 を編集、裸の 4 と #5 を新規追加（本文中に #88 参照あり）、src に【仮 #6】追加
+        qfile.write_text(
+            HEADER
+            + '| 1 | 既存質問1 | 担当者 | A | 未回答 | |\n'
+            + '| #2 | 既存質問2（更新） | 他 | B | 回答済 | 参照 #99 |\n'
+            + '| 4 | 新規質問4 | 担当者 | A | 未 | 参照 #88 |\n'
+            + '| #5 | 新規質問5 | 他 | B | 未回答 | |\n',
+            encoding='utf-8',
+        )
+        src = self.repo / 'src' / 'app.py'
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text('# 【仮 #6 暫定仕様】\n# 【仮 #100 すでにdecisionsにある】\n', encoding='utf-8')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-m', 'q10 work')
+        head = _git(self.repo, 'rev-parse', 'HEAD')
+
+        ld = self._make_lane(
+            1, 'Q10',
+            'CONTINUE\nPUBLISH: viewer\nCHECK: 画面表示を確認\n一般申し送り：対象外\n',
+            done_text='- Q10 実装完了。監督に頼むこと：画面確認\n',
+            dec_text='- Q10 #100：判定方法 ／ 暫定案：a\n',
+        )
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'prepare', str(ld), str(self.repo), base, head]).returncode, 0)
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'commit', str(ld)]).returncode, 0)
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue']).returncode, 0)
+
+        # opt-in diff paths ありで record
+        rec = _run_cmd([
+            str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo),
+            str(ld / 'finish-state.json'), '--provisional-diff-paths', 'src',
+        ])
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+
+        st, data, err = dsv.load_ledger(self.proj)
+        self.assertEqual(st, 'ok', err)
+        item = data['items']['Q10']
+        self.assertEqual(dsv.derive_status(item), 'provisional')
+        checks = item['checks']
+        # 1) decisions.md (#100), 2) diff provisional (#6 のみ。#100 は重複除外),
+        # 3) hearing_added (4 と 5 のみ。2 は更新なので除外、#88/#99 参照も除外),
+        # 4) state prefix (PUBLISH と CHECK のみ。一般申し送り・done.md自由文は除外)
+        kinds_sources = [(c['kind'], c['source'], c['hearing_ids']) for c in checks]
+        self.assertIn(('provisional_decision', 'decisions.md', [100]), kinds_sources)
+        self.assertIn(('provisional_decision', 'git_diff:provisional', [6]), kinds_sources)
+        self.assertIn(('hearing_added', 'git_diff:hearings', [4]), kinds_sources)
+        self.assertIn(('hearing_added', 'git_diff:hearings', [5]), kinds_sources)
+        self.assertEqual(len([c for c in checks if c['kind'] == 'hearing_added']), 2)
+        self.assertEqual(len([c for c in checks if c['kind'] == 'manual_check']), 2)
+        self.assertTrue(all(c['source'] in ('state:PUBLISH', 'state:CHECK') for c in checks if c['kind'] == 'manual_check'))
+        self.assertEqual(len(checks), 6)
+
+    def test_hearing_base_broken_creates_manual_check_without_fake_ids(self):
+        qfile = self.repo / 'docs' / 'questions.md'
+        qfile.parent.mkdir(parents=True, exist_ok=True)
+        qfile.write_text('壊れた表（ヘッダなし）\n', encoding='utf-8')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-m', 'broken base')
+        base = _git(self.repo, 'rev-parse', 'HEAD')
+
+        qfile.write_text(HEADER + '| 1 | 正常化 | 担当者 | A | 未回答 | |\n', encoding='utf-8')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-m', 'fixed head')
+        head = _git(self.repo, 'rev-parse', 'HEAD')
+
+        ld = self._make_lane(1, 'Q10', 'CONTINUE\n', done_text='- Q10 修正\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'prepare', str(ld), str(self.repo), base, head])
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'commit', str(ld)])
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'])
+        rec = _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')])
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+
+        _, data, _ = dsv.load_ledger(self.proj)
+        checks = data['items']['Q10']['checks']
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0]['kind'], 'manual_check')
+        self.assertEqual(checks[0]['source'], 'hearings_parse_error')
+
+    def test_non_completion_events_are_not_recorded(self):
+        # 1) done.md 空（継続）
+        ld1 = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 途中\n', done_text='')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld1), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld1 / 'finish-state.json')])
+        # 2) STOP
+        ld2 = self._make_lane(2, 'Q11', 'STOP: Q11 確認が必要\nCHECK: 何か\n', done_text='- Q11 途中\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld2), 'stop_skip'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld2 / 'finish-state.json')])
+        # 3) inbox
+        ld3 = self._make_lane(3, 'inbox', 'CONTINUE\n', done_text='- inbox 受付\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld3), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld3 / 'finish-state.json')])
+
+        st, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(st, 'missing')
+        self.assertEqual(data['items'], {})
+
+    def test_finish_lane_idempotent_crash_recovery_and_merge_receipt(self):
+        # merge-receipt prepare -> merge -> (commit前に落ちた模擬) -> check
+        _git(self.repo, 'checkout', '-b', 'relay/lane1')
+        (self.repo / 'a.txt').write_text('hello\n', encoding='utf-8')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-m', 'lane1 commit')
+        head = _git(self.repo, 'rev-parse', 'HEAD')
+        _git(self.repo, 'checkout', 'main')
+        base = _git(self.repo, 'rev-parse', 'main')
+
+        ld = self._make_lane(
+            1, 'Q10', 'CONTINUE\nCHECK: テスト確認\n',
+            done_text='- Q10 完了\n',
+            dec_text='- Q10 #200：仮決め\n',
+            new_text='- Q?1 後続タスク\n',
+        )
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'prepare', str(ld), str(self.repo), base, head]).returncode, 0)
+        _git(self.repo, 'merge', '--ff-only', 'relay/lane1')
+        cur_main = _git(self.repo, 'rev-parse', 'main')
+        chk = _run_cmd([str(BIN_DIR / 'relay-ops'), 'merge-receipt', 'check', str(ld), cur_main])
+        self.assertEqual(chk.returncode, 0)
+        self.assertEqual(chk.stdout.strip(), 'ALREADY_MERGED')
+        receipt = json.loads((ld / 'merge-receipt.json').read_text(encoding='utf-8'))
+        self.assertEqual(receipt['state'], 'committed')
+        self.assertEqual(receipt['commits'], [head])
+
+        # finish-lane を 2 回呼んでも queue.md・decisions.md・Q?1 採番が二重適用されない
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue']).returncode, 0)
+        q_once = (self.proj / 'queue.md').read_text(encoding='utf-8')
+        d_once = (self.proj / 'decisions.md').read_text(encoding='utf-8')
+        self.assertIn('- Q20 後続タスク', q_once)
+        self.assertEqual(q_once.count('- Q10 完了'), 1)
+        self.assertEqual(d_once.count('#200'), 1)
+
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue']).returncode, 0)
+        self.assertEqual((self.proj / 'queue.md').read_text(encoding='utf-8'), q_once)
+        self.assertEqual((self.proj / 'decisions.md').read_text(encoding='utf-8'), d_once)
+
+        # record 実行 → resolve → 同じ completion_id で再 record しても resolved が保持される
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')]).returncode, 0)
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'resolve', str(self.proj), 'Q10', 'C1', 'OK']).returncode, 0)
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')]).returncode, 0)
+        _, data, _ = dsv.load_ledger(self.proj)
+        c1 = next(c for c in data['items']['Q10']['checks'] if c['id'] == 'C1')
+        self.assertEqual(c1['state'], 'resolved')
+        self.assertEqual(len(data['items']['Q10']['checks']), 2)
+
+        # 異なる completion_id（再投入・再完了）で同じ fingerprint が再発すると新しい open check が足される（R14）
+        fstate = json.loads((ld / 'finish-state.json').read_text(encoding='utf-8'))
+        fstate['done_payload']['completion_id'] = 'Q10:new_event_123456'
+        (ld / 'finish-state.json').write_text(json.dumps(fstate, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')]).returncode, 0)
+        _, data2, _ = dsv.load_ledger(self.proj)
+        open_c = [c for c in data2['items']['Q10']['checks'] if c['state'] == 'open']
+        self.assertEqual(len(open_c), 3)  # 旧 C2 + 新イベントの 2 件
+
+    def test_link_validation_forward_propagation_and_reopen_reverse_propagation(self):
+        # Q10（要確認 1 件）と Q11（要確認 1 件）を作成
+        ld10 = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 確認10\n', done_text='- Q10 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+
+        # 自己リンク・不在・legacy_done 拒否
+        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q10']).returncode, 0)
+        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q999']).returncode, 0)
+        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q01']).returncode, 0)
+
+        # Q10 -> Q11（次にやる）へリンク
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q11', '修正待ち']).returncode, 0)
+
+        # Q11 を仮完了（CHECK 1 件）で完了 → Q10 はまだ linked のまま
+        ld11 = self._make_lane(2, 'Q11', 'CONTINUE\nCHECK: 確認11\n', done_text='- Q11 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld11), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld11 / 'finish-state.json')])
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'provisional')
+        self.assertEqual(data['items']['Q10']['checks'][0]['state'], 'linked')
+
+        # 循環リンク Q11 -> Q10 は拒否
+        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q11', 'Q10']).returncode, 0)
+
+        # Q11 -> Q12 へリンクし、Q12 をチェック 0 件で即 done（R12）→ Q11・Q10 が 2 段連鎖で自動 done！
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q11', 'Q12']).returncode, 0)
+        ld12 = self._make_lane(3, 'Q12', 'CONTINUE\n', done_text='- Q12 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld12), 'continue'])
+        rec12 = _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld12 / 'finish-state.json')])
+        self.assertEqual(rec12.returncode, 0, rec12.stderr)
+
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q12']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q11']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'done')
+        self.assertEqual(data['items']['Q11']['checks'][0]['resolved_by'], 'Q12')
+        self.assertEqual(data['items']['Q10']['checks'][0]['resolved_by'], 'Q11')
+
+        # Q12 を reopen → Q11・Q10 へ連鎖逆伝播（R5）
+        reop = _run_cmd([str(BIN_DIR / 'relay-done'), 'reopen', str(self.proj), 'Q12', '追加の不具合が見つかった'])
+        self.assertEqual(reop.returncode, 0, reop.stderr)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q12']), 'provisional')
+        self.assertEqual(dsv.derive_status(data['items']['Q11']), 'provisional')
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'provisional')
+        self.assertEqual(data['items']['Q11']['checks'][0]['state'], 'linked')
+        self.assertEqual(data['items']['Q10']['checks'][0]['state'], 'linked')
+
+        # unlink で Q10 を open に戻す
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'unlink', str(self.proj), 'Q10']).returncode, 0)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(data['items']['Q10']['checks'][0]['state'], 'open')
+        self.assertIsNone(data['items']['Q10']['checks'][0]['linked_item'])
+
+        # legacy_done（Q01）の reopen（R13）
+        leg = _run_cmd([str(BIN_DIR / 'relay-done'), 'reopen', str(self.proj), 'Q01', '過去項目の再確認'])
+        self.assertEqual(leg.returncode, 0, leg.stderr)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(data['items']['Q01']['origin'], 'legacy_reopen')
+        self.assertEqual(data['items']['Q01']['completion_id'], 'legacy:Q01')
+        self.assertEqual(dsv.derive_status(data['items']['Q01']), 'provisional')
+
+    def test_linked_target_canceled_or_stopped_shows_attention(self):
+        ld10 = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 確認\n', done_text='- Q10 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q11']).returncode, 0)
+
+        # Q11 が notes.md で取り消された場合：自動解消せず attention 表示
+        ld12 = self._make_lane(2, 'Q12', 'CONTINUE\n', done_text='- Q12 完了\n', notes_text='Q11 取り消し：不要になった\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld12), 'continue'])
+        view = dsv.build_view(self.proj)
+        q10 = next(x for x in view['items'] if x['id'] == 'Q10')
+        self.assertEqual(q10['checks'][0]['state'], 'linked')
+        self.assertEqual(q10['checks'][0]['linked_target_state'], 'canceled')
+        self.assertEqual(q10['checks'][0]['category'], 'attention')
+
+    def test_hearing_five_states_dashboard_and_readonly_serve(self):
+        qfile = self.repo / 'docs' / 'questions.md'
+        qfile.parent.mkdir(parents=True, exist_ok=True)
+        qfile.write_text(
+            HEADER
+            + '| 10 | 質問10 | 担当者 | A | 未回答 | 暫定案：a |\n'
+            + '| 11 | 質問11 | 担当者 | A | 回答済 | a で確定 |\n',
+            encoding='utf-8',
+        )
+        ld10 = self._make_lane(
+            1, 'Q10', 'CONTINUE\n', done_text='- Q10 完了\n',
+            dec_text='- Q10 #10：未決の問い\n- Q10 #11：回答済の問い\n- Q10 #99：消えた問い\n',
+        )
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+
+        # キャッシュあり → 5 状態突合
+        hearings.refresh_hearings_cache(self.proj, self.repo)
+        view = dsv.build_view(self.proj)
+        by_cid = {c['id']: c for c in view['items'][0]['checks']}
+        self.assertEqual(by_cid['C1']['category'], 'hearing_waiting')
+        self.assertEqual(by_cid['C2']['category'], 'answered_ready')  # 自動クローズしない！
+        self.assertEqual(by_cid['C3']['category'], 'attention')       # missing は異常扱い！
+        self.assertEqual(by_cid['C3']['hearings'][0]['status'], 'missing')
+        self.assertEqual(view['related_by_hearing']['10'], ['Q10'])
+
+        # build.py で相互表示と KPI・パネルが出る
+        old_home = dash_build.HOME_DIR
+        old_now_home = dash_now.HOME_DIR
+        try:
+            dash_build.HOME_DIR = str(self.home)
+            dash_now.HOME_DIR = str(self.home)
+            dash_build.main('demo')
+        finally:
+            dash_build.HOME_DIR = old_home
+            dash_now.HOME_DIR = old_now_home
+        html_out = (self.proj / 'dashboard.html').read_text(encoding='utf-8')
+        self.assertIn('id="done-status-panel"', html_out)
+        self.assertIn('id="kpi-queue-provisional"', html_out)
+        self.assertIn('回答あり・対処待ち', html_out)
+        self.assertIn('関連：Q10', html_out)
+
+        # done_status_view.build_view 自体は config を一切 source せず・ファイルも作らない（B6）
+        marker = self.tmp / 'config_sourced'
+        (self.proj / 'config').write_text(f'REPO="{self.repo}"\ntouch "{marker}"\n', encoding='utf-8')
+        before_files = sorted(p.name for p in self.proj.iterdir())
+        view_pure = dsv.build_view(self.proj)
+        self.assertEqual(view_pure['state'], 'ok')
+        self.assertFalse(marker.exists())
+        self.assertEqual(sorted(p.name for p in self.proj.iterdir()), before_files)
+
+        # serve.py の GET は案件フォルダへ一切ファイルを書かない（読み取り専用契約）
+        (self.proj / 'config').write_text(f'REPO="{self.repo}"\n', encoding='utf-8')
+        for path in ('/', '/api/projects', '/project/demo/dashboard-now.js', '/project/demo/dashboard.html'):
+            code, _, body, _ = dash_serve.dispatch_request(str(self.home), 'GET', path)
+            self.assertEqual(code, 200, path)
+            self.assertTrue(body)
+        self.assertEqual(sorted(p.name for p in self.proj.iterdir()), before_files)
+
+        # 破損した done-status.json でも serve.py は落ちずにエラー表示（R7）
+        (self.proj / 'done-status.json').write_text('{broken json', encoding='utf-8')
+        code, _, body, _ = dash_serve.dispatch_request(str(self.home), 'GET', '/')
+        self.assertEqual(code, 200)
+        self.assertIn('読めない', body.decode('utf-8'))
+
+    def test_repair_and_service_preflight_finishing_phase(self):
+        ld = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 修復テスト\n', done_text='- Q10 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'])
+        (ld / 'phase').write_text('finishing\n', encoding='utf-8')
+        (ld / 'done_record_fails').write_text('2\n', encoding='utf-8')
+
+        svc = _load_module('relay_service_mod', BIN_DIR / 'relay-service')
+        cfg = {'repo': str(self.repo), 'lanes': 1, 'lane_root': str(self.tmp / 'lanes')}
+        ok, why, _ = svc.recovery_preflight_check(str(self.proj), 'demo', cfg)
+        self.assertTrue(ok, why)
+
+        (ld / 'done_record_fails').write_text('3\n', encoding='utf-8')
+        ok2, why2, code2 = svc.recovery_preflight_check(str(self.proj), 'demo', cfg)
+        self.assertFalse(ok2)
+        self.assertEqual(code2, 'recovery_unsafe')
+        self.assertIn('done-status repair', why2)
+
+        # repair コマンドで修復され phase が reaped に進む
+        rep = _run_cmd([str(BIN_DIR / 'relay-done'), 'repair', str(self.proj), str(self.repo)])
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        self.assertEqual((ld / 'phase').read_text(encoding='utf-8').strip(), 'reaped')
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'provisional')
+
+    def test_agent_relay_cli_done_status_end_to_end(self):
+        env = {
+            **os.environ,
+            'AGENT_RELAY_HOME': str(self.home),
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': '/dev/null',
+        }
+        ld = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: E2E確認\n', done_text='- Q10 完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'], env=env)
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')], env=env)
+
+        r_list = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status'], env=env)
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        self.assertIn('Q10 [仮完了]', r_list.stdout)
+
+        r_show = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'show', 'Q10'], env=env)
+        self.assertEqual(r_show.returncode, 0, r_show.stderr)
+        self.assertIn('E2E確認', r_show.stdout)
+
+        r_res = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'resolve', 'Q10', 'C1', '確認済'], env=env)
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertIn('done', r_res.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

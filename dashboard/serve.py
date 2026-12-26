@@ -27,6 +27,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import now as relay_now  # noqa: E402
+import done_status_view  # noqa: E402
 import favicon  # noqa: E402
 import queue_advice  # noqa: E402
 import queue_events  # noqa: E402
@@ -121,6 +122,12 @@ def render_index_html(home_dir):
         reason = s.get("stop_reason") or (s.get("wait_reason") or "")
         q_rem = len(s.get("queue_next") or [])
         q_stop = int(s.get("queue_stopped_count", 0) or 0)
+        ds = s.get("done_status") or {}
+        ds_sub = ""
+        if ds.get("state") in ("invalid", "unsupported_schema"):
+            ds_sub = f'<div class="sub">⛔ {e(ds.get("error") or "完了台帳エラー")}</div>'
+        elif ds.get("summary_line"):
+            ds_sub = f'<div class="sub">{e(ds["summary_line"])}</div>'
         inbox_desc = s.get("inbox_desc") or "未処理 0 件"
         upd = s.get("updated_at") or s.get("at") or "-"
         rows.append(
@@ -135,7 +142,7 @@ def render_index_html(home_dir):
             + f"</td>"
             f"<td>{e(lanes_text)}</td>"
             f"<td>{e(cond)}</td>"
-            f"<td>残り {q_rem} ／ 保留 {q_stop}</td>"
+            f"<td>残り {q_rem} ／ 保留 {q_stop}{ds_sub}</td>"
             f"<td>{e(inbox_desc)}</td>"
             f"<td><small>{e(upd)}</small></td>"
             f"</tr>"
@@ -196,7 +203,7 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:960px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
-.t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}} .dep{{background:#fff1e5;color:#bc4c00}}
 .queue-history{{overflow-wrap:anywhere}}
 @media (min-width:800px){{.queue-history{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}}}}
 small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
@@ -213,6 +220,7 @@ small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:an
 <section><h2>キューの最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}</section>
 <section><h2>キューの調整</h2>{queue_advice.html_of(snap["queue_advice_panel"]) if snap.get("queue_advice_panel") else ""}</section>
 </div>
+<section><h2>仮完了・要確認</h2>{done_status_view.html_of(snap["done_status"]) if snap.get("done_status") else ""}</section>
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
 </body></html>"""

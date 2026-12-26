@@ -93,6 +93,7 @@ VALID_LANE_PHASES = {
     "review_fixing",
     "review_stopped",
     "finished",
+    "finishing",
     "reaped",
 }
 
@@ -704,9 +705,13 @@ def trigger_refresh_now(norm_home, project):
     if not os.path.isfile(os.path.join(proj_dir, "dashboard.json")):
         return
     env = dict(os.environ, AGENT_RELAY_HOME=norm_home)
+    cmd = [sys.executable, str(DASHBOARD_NOW_PY), project]
+    cfg = load_project_config(proj_dir)
+    if cfg and cfg.get("repo"):
+        cmd.extend(["--repo", cfg["repo"]])
     try:
         subprocess.run(
-            [sys.executable, str(DASHBOARD_NOW_PY), project],
+            cmd,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1246,6 +1251,14 @@ def recovery_preflight_check(proj_dir, project, cfg):
                 return False, f"LANES={lanes_cfg} の範囲外のレーン{n}に残り項目がある（{item}）", "recovery_unsafe"
             if item and phase not in VALID_LANE_PHASES:
                 return False, f"レーン{n}の処理段階（phase={phase!r}）が不正で安全確認できない", "recovery_unsafe"
+            if item and phase == "finishing":
+                fails_s = read_text(ld / "done_record_fails").strip()
+                if fails_s.isdigit() and int(fails_s) >= 3:
+                    return (
+                        False,
+                        f"レーン{n}の完了ステータス記録が繰り返し失敗している（agent-relay {project} done-status repair で修復）",
+                        "recovery_unsafe",
+                    )
             if item and phase != "reaped":
                 wt = pathlib.Path(lane_root) / str(n)
                 if wt.exists():

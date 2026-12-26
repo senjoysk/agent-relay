@@ -17,6 +17,7 @@
 #   agent-relay <案件> queue-optimize [--dry-run|--apply] … 全部同じ時間と仮定して配分の段数が減る並べ替えを探す（既定は見るだけ。--apply で反映）
 #   agent-relay <案件> lane-waits [--run <実行ID>|--all] [--json] … レーンの空き時間を理由別に、[排他:All] の項目ごとの待ちと合わせて出す（読むだけ）
 #   agent-relay <案件> queue-advice [--json] | show P1 | accept|reject P1 [メモ] … Claude が出した queue の直し方の提案を見る・採否を記録する（QUEUE_ADVICE=1 の案件。queue.md は変えない）
+#   agent-relay <案件> done-status [--all|--json] | show Qnn | resolve Qnn [C番号|--all] [メモ] | link 元Q 別対処Q [C番号] [メモ] | unlink 元Q [C番号] [メモ] | reopen Qnn <理由> | repair [レーン] … 仮完了・要確認と正式完了の台帳を管理する
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -70,6 +71,7 @@ SVC="$SCRIPT_DIR/relay-service"
 NOTIFY="$SCRIPT_DIR/relay-notify"
 ADV="$SCRIPT_DIR/relay-advice"
 QEV="$SCRIPT_DIR/relay-queue-events"
+DONE="$SCRIPT_DIR/relay-done"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -290,6 +292,7 @@ RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run n
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
 QUEUE_NOTIFY=1
 QUEUE_ADVICE=0; QUEUE_ADVICE_IDLE_MIN=10; QUEUE_ADVICE_ADD_COUNT=5; QUEUE_ADVICE_TIMEOUT=900; QUEUE_ADVICE_MODEL=opus
+DONE_PROVISIONAL_DIFF_PATHS="${DONE_PROVISIONAL_DIFF_PATHS:-}"
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
 if [ -n "$RELAY_CHECK_LINT_REUSE" ]; then export RELAY_CHECK_LINT_REUSE; fi
@@ -499,6 +502,40 @@ case "${1:-}" in
   usage)
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"
     python3 "$SCRIPT_DIR/../dashboard/loop_usage.py" "$DIR"; exit 0 ;;
+  done-status)
+    shift
+    ds_sub="${1:-list}"
+    case "$ds_sub" in
+      list|--all|--json)
+        [ "$ds_sub" = "list" ] && shift
+        "$DONE" list "$DIR" --repo "$REPO" "$@"
+        exit $? ;;
+      show)
+        shift
+        "$DONE" show "$DIR" "$@" --repo "$REPO"
+        exit $? ;;
+      resolve|link|unlink|reopen)
+        shift
+        with_lock "$DIR/lock" "$DONE" "$ds_sub" "$DIR" "$@"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          refresh_dashboard
+          refresh_now
+        fi
+        exit "$rc" ;;
+      repair)
+        shift
+        with_lock "$DIR/lock" "$DONE" repair "$DIR" "$REPO" "$@" --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          refresh_dashboard
+          refresh_now
+        fi
+        exit "$rc" ;;
+      *)
+        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | resolve <Qnn> [C番号|--all] [メモ] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
+        exit 2 ;;
+    esac ;;
   queue-edit)
     shift
     if [ "${1:-}" = "insert" ]; then
@@ -1094,7 +1131,8 @@ clear_lane_files() {
            review_checkpoint.json review_last_json review_last_head review_rebuttal.md \
            review_separate_bugs.json review_separate_bugs_applied stop_paused \
            dispatched_run_id log logs start model rc commits idle_kill idle_kills \
-           item_fails item_fail_why item_failed left_why; do
+           item_fails item_fail_why item_failed left_why \
+           merge-receipt.json finish-state.json done_record_fails done_record_err done_status_msg; do
     rm -f "$lane_dir/$f"
   done
 }
@@ -1285,6 +1323,14 @@ merge_lane_once() {
     cur_br=$(git -C "$REPO" symbolic-ref -q HEAD 2>/dev/null)
     if [ "$cur_br" = "refs/heads/main" ]; then
       M=$(git -C "$REPO" rev-parse main)
+      local receipt_chk
+      receipt_chk=$("$OPS" merge-receipt check "$lane_dir" "$M" 2>/dev/null)
+      if [ "$receipt_chk" = "ALREADY_MERGED" ]; then
+        rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority" "$lane_dir/need_verify"
+        echo merged > "$lane_dir/phase"
+        zsystem flock -u "$fd" 2>/dev/null
+        return 0
+      fi
       local need_verify=0
       if ! git -C "$wt" merge-base --is-ancestor "$M" HEAD; then
         echo 1 > "$lane_dir/need_verify"   # rebase の直後に落ちても、次の起動で検証を抜かさない
@@ -1356,9 +1402,15 @@ merge_lane_once() {
         zsystem flock -u "$fd" 2>/dev/null
         return 11
       fi
+      if ! "$OPS" merge-receipt prepare "$lane_dir" "$REPO" "$M" "$head"; then
+        zsystem flock -u "$fd" 2>/dev/null
+        return 1
+      fi
       if git -C "$REPO" merge --ff-only "$br" >/dev/null 2>&1; then
-        git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
-        wc -w < "$lane_dir/merged" | tr -d ' ' > "$lane_dir/commits"
+        if ! "$OPS" merge-receipt commit "$lane_dir"; then
+          git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
+          wc -w < "$lane_dir/merged" | tr -d ' ' > "$lane_dir/commits"
+        fi
         rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority" "$lane_dir/need_verify"
         echo merged > "$lane_dir/phase"
         zsystem flock -u "$fd" 2>/dev/null
@@ -2267,7 +2319,7 @@ append_usage_locked() {
 # ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるときに呼ぶ。軽い（会話の記録は読まない）
 refresh_now() {
   [ -f "$DIR/dashboard.json" ] || return 0
-  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" --repo "$REPO" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
   return 0
 }
 
@@ -2278,7 +2330,34 @@ finish_and_upkeep_locked() {
   local cur_ph=$(cat "$lane_dir/phase" 2>/dev/null)
   [ "$cur_ph" = "reaped" ] || [ "$cur_ph" = "held" ] && return 0
 
-  "$OPS" finish-lane "$DIR" "$lane_dir" "$kind" "${MEMORY_INDEX:-}"
+  echo finishing > "$lane_dir/phase"
+  if ! "$OPS" finish-lane "$DIR" "$lane_dir" "$kind" "${MEMORY_INDEX:-}"; then
+    local fcnt=$(cat "$lane_dir/done_record_fails" 2>/dev/null)
+    [[ "$fcnt" == <-> ]] || fcnt=0
+    echo $((fcnt + 1)) > "$lane_dir/done_record_fails"
+    echo "finish-lane に失敗した" > "$lane_dir/done_record_err"
+    return 1
+  fi
+
+  if [ -f "$lane_dir/finish-state.json" ]; then
+    local already_rec
+    already_rec=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("1" if d.get("done_recorded") else "0")' "$lane_dir/finish-state.json" 2>/dev/null)
+    if [ "$already_rec" != "1" ]; then
+      local done_out
+      if done_out=$("$DONE" record "$DIR" "$REPO" "$lane_dir/finish-state.json" --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}" 2>"$lane_dir/done_record_err.tmp"); then
+        "$OPS" mark-done-recorded "$lane_dir" >/dev/null 2>&1 || return 1
+        [ -n "$done_out" ] && printf "%s" "$done_out" > "$lane_dir/done_status_msg"
+        rm -f "$lane_dir/done_record_fails" "$lane_dir/done_record_err" "$lane_dir/done_record_err.tmp"
+      else
+        mv -f "$lane_dir/done_record_err.tmp" "$lane_dir/done_record_err" 2>/dev/null
+        local fcnt=$(cat "$lane_dir/done_record_fails" 2>/dev/null)
+        [[ "$fcnt" == <-> ]] || fcnt=0
+        echo $((fcnt + 1)) > "$lane_dir/done_record_fails"
+        return 1
+      fi
+    fi
+  fi
+
   append_usage_locked "$n" "$start" "$item" "$model" "$log" "$st" "$lane_dir"
   if [ -n "$MEMORY_INDEX" ]; then
     local mu
@@ -2290,6 +2369,22 @@ finish_and_upkeep_locked() {
   else
     echo reaped > "$lane_dir/phase"
   fi
+  return 0
+}
+
+handle_finish_failure() {
+  local n=$1 item=$2 lane_dir="$DIR/lanes/$1"
+  local fcnt=$(cat "$lane_dir/done_record_fails" 2>/dev/null)
+  [[ "$fcnt" == <-> ]] || fcnt=1
+  local ferr=$(head -1 "$lane_dir/done_record_err" 2>/dev/null)
+  local msg="STOP: レーン$n（${item:-不明}）の後始末・完了ステータス記録に失敗した（${fcnt}回目：${ferr:-詳細不明}。finish-state.json は保持している。修復は agent-relay $NAME done-status repair）"
+  STOP_REASON="$msg"
+  COND_SAFETY="$msg"
+  COND_SAFETY_CODE="safety_stop"
+  STOP_EXIT=2
+  DRAINING=1
+  notify "$NAME" "$msg"
+  rm -f "$lane_dir/pid"
 }
 
 # --- 区切りを終えられなかったときの扱い ---
@@ -2444,12 +2539,16 @@ reap_lane() {
       : > "$DIR/item_fails"   # 1つでも終われば、全体の不調ではない
       local fkind=continue
       [[ "$st" = DONE* ]] && fkind=done
-      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
-      with_lock "$DIR/lock" finish_and_upkeep_locked "$n" "$fkind" "$start" "$item" "$model" "$log" "$st"
+      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings" "$lane_dir/done_status_msg"
+      if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" "$fkind" "$start" "$item" "$model" "$log" "$st"; then
+        handle_finish_failure "$n" "$item"
+        return 0
+      fi
       if [ -s "$lane_dir/warnings" ]; then
         extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
       fi
       [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
+      [ -s "$lane_dir/done_status_msg" ] && extra="${extra}。完了状態：$(cat "$lane_dir/done_status_msg")"
       if [ -s "$lane_dir/upkeep_msg" ]; then
         extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
       fi
@@ -2469,11 +2568,15 @@ reap_lane() {
         clear_lane "$n"
       fi ;;
     "STOP: 要承認"*|"STOP:要承認"*)
-      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
+      rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings" "$lane_dir/done_status_msg"
       if [ -f "$lane_dir/HOLD" ]; then
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
         [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
+        [ -s "$lane_dir/done_status_msg" ] && extra="${extra}。完了状態：$(cat "$lane_dir/done_status_msg")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
@@ -2485,17 +2588,25 @@ reap_lane() {
         rm -f "$lane_dir/pid"
       elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_skip "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_skip "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
         [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
+        [ -s "$lane_dir/done_status_msg" ] && extra="${extra}。完了状態：$(cat "$lane_dir/done_status_msg")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まったので次へ：${st#STOP: }$usum$extra"
         clear_lane "$n"
       else
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" approve_halt "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/warnings" ] && extra="${extra}。$(tr '\n' ' ' < "$lane_dir/warnings")"
         [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
+        [ -s "$lane_dir/done_status_msg" ] && extra="${extra}。完了状態：$(cat "$lane_dir/done_status_msg")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         [ -n "$pub" ] && extra="${extra}。申し送り：$(print -r -- "$pub" | tr '\n' ' ')"
         notify "$NAME" "[レーン$n] 要承認で止まった：${st#STOP: }$usum$extra"
@@ -2514,7 +2625,10 @@ reap_lane() {
       rm -f "$lane_dir/upkeep_msg" "$lane_dir/warnings"
       if [ -f "$lane_dir/HOLD" ] || [ -f "$lane_dir/save_failed" ]; then
         # 異常（HOLD）：作業ツリーを絶対に消さず、HOLD のまま止める
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まった（HOLD：$lane_dir/HOLD を確認）：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
@@ -2525,7 +2639,10 @@ reap_lane() {
         rm -f "$lane_dir/pid"
       elif [ -s "$lane_dir/item_failed" ]; then
         # この項目だけの失敗が上限に達した：人の判断待ちの STOP ではないので、SKIP_ON_STOP・STOPS に関わらず次へ進む
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         if with_lock "$DIR/lock" "$OPS" item-in-todo "$DIR" "$item"; then
@@ -2543,13 +2660,19 @@ reap_lane() {
         clear_lane "$n"
       elif [ "${SKIP_ON_STOP:-0}" = 1 ] && [ "$STOPS" -lt 2 ]; then
         STOPS=$((STOPS + 1))
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_skip "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/queue_note" ] && extra="${extra}。$(cat "$lane_dir/queue_note")"
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まったので飛ばして次へ：${st#STOP: }$usum$extra"
         clear_lane "$n"
       else
-        with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"
+        if ! with_lock "$DIR/lock" finish_and_upkeep_locked "$n" stop_halt "$start" "$item" "$model" "$log" "$st"; then
+          handle_finish_failure "$n" "$item"
+          return 0
+        fi
         [ -s "$lane_dir/upkeep_msg" ] && extra="${extra}。$(cat "$lane_dir/upkeep_msg")"
         notify "$NAME" "[レーン$n] 止まった：${st#STOP: }$usum$extra"
         STOP_REASON="$st"
@@ -2854,7 +2977,7 @@ cut_active_lanes() {
     rm -f "$lane_dir/pid"
     ph=$(cat "$lane_dir/phase" 2>/dev/null)
     case "$ph" in
-      merged|finished|reaped|held) reap_lane "$n"; continue ;;
+      merged|finished|finishing|reaped|held) reap_lane "$n"; continue ;;
     esac
     item=$(cat "$lane_dir/item" 2>/dev/null)
     lane_wait_put "\"ev\":\"finish\",\"lane\":$n,\"item\":\"$(lane_wait_name "$item")\",\"result\":\"manual\""
@@ -2988,7 +3111,7 @@ for n in $(seq 1 "$LANES"); do
       reaped)
         echo "[レーン$n] 前の回の後始末済み項目を片付ける（$(cat "$lane_dir/item")）"
         clear_lane "$n" ;;
-      merged|finished)
+      merged|finished|finishing)
         echo "[レーン$n] 前の回の終わった項目を後始末する（$(cat "$lane_dir/item")）"
         reap_lane "$n" ;;
       merging|reviewing|review_fixing|review_stopped)

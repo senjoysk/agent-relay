@@ -1,14 +1,51 @@
-"""質問表から未決の項目だけを集計する。"""
+"""質問表の解析・キャッシュ生成・未決項目の集計と HTML 描画。Python 3.9 互換。"""
 from collections import Counter
+import datetime
+import hashlib
 from html import escape
+import json
+import os
 from pathlib import Path
 import re
+import tempfile
+
+CACHE_SCHEMA_VERSION = 1
+CACHE_FILENAME = 'hearings-cache.json'
+TEXT_MAX_LEN = 160
+_CONTROL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
 
 
-def read_rows(path, aliases):
+def _clean_text(text, max_len=TEXT_MAX_LEN):
+    s = _CONTROL_RE.sub(' ', str(text or ''))
+    s = ' '.join(s.split())
+    if len(s) > max_len:
+        s = s[:max_len - 1] + '…'
+    return s
+
+
+def _atomic_write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=1) + '\n')
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def parse_all_rows_text(text, aliases=()):
+    """質問表 Markdown 本文から全行（回答済・不要を含む）を {int_number: row_dict} で返す。
+    ヘッダー欠如・列数不一致・番号重複・有効行 0 件は ValueError を送出する。"""
     columns = None
     rows = {}
-    for line in path.read_text(encoding='utf-8').splitlines():
+    alias_list = [name for name in (aliases or ()) if name]
+    for line in (text or '').splitlines():
         line = line.strip()
         if not line.startswith('|'):
             columns = None
@@ -16,27 +53,266 @@ def read_rows(path, aliases):
         cells = [v.strip().replace(r'\|', '|') for v in re.split(r'(?<!\\)\|', line[1:].removesuffix('|'))]
         if cells[0] == '#' and '質問' in cells:
             if not {'相手', '優先', '状態', '回答・メモ'}.issubset(cells):
-                raise ValueError
+                raise ValueError('required columns missing')
             columns = cells
         elif columns and re.fullmatch(r'#?\d+', cells[0]):
             if len(cells) != len(columns):
-                raise ValueError
+                raise ValueError('column count mismatch')
             item = dict(zip(columns, cells))
             number = int(cells[0].lstrip('#'))
             if number in rows:
-                raise ValueError
+                raise ValueError(f'duplicate hearing number: {number}')
             note = item['回答・メモ']
             rows[number] = dict(
-                number=number, question=item['質問'], person=item['相手'],
-                priority=item['優先'], state='未回答' if item['状態'] == '未' else item['状態'] or '不明',
-                note=note, provisional='暫定案' in note or '【仮' in note,
-                mine=any(name in item['相手'] for name in aliases if name))
+                number=number,
+                question=item['質問'],
+                person=item['相手'],
+                priority=item['優先'],
+                state='未回答' if item['状態'] == '未' else item['状態'] or '不明',
+                note=note,
+                provisional='暫定案' in note or '【仮' in note,
+                mine=any(name in item['相手'] for name in alias_list),
+            )
     if not rows:
-        raise ValueError
+        raise ValueError('no hearing rows found')
+    return rows
+
+
+def read_all_rows(path, aliases=()):
+    """質問表ファイルから全行（回答済・不要を含む）を {int_number: row_dict} で返す。"""
+    return parse_all_rows_text(Path(path).read_text(encoding='utf-8'), aliases=aliases)
+
+
+def read_rows(path, aliases):
+    """質問表ファイルから未決（回答済・不要以外）の行だけをリストで返す。"""
+    rows = read_all_rows(path, aliases=aliases)
     return [r for r in rows.values() if r['state'] not in ('回答済', '不要')]
 
 
-def render(repo, config):
+def load_hearings_config(relay_dir):
+    """<DIR>/dashboard.json から hearings 設定辞書を読む。未設定・読取不能時は None。"""
+    cfg_path = Path(relay_dir) / 'dashboard.json'
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    h = data.get('hearings')
+    return h if isinstance(h, dict) and h.get('file') else None
+
+
+def read_hearings_cache(relay_dir):
+    """<DIR>/hearings-cache.json を純粋に読み取る（副作用・shell 実行なし）。
+    status は missing / disabled / ok / missing_file / error / unsupported_schema / invalid。"""
+    cache_path = Path(relay_dir) / CACHE_FILENAME
+    if not cache_path.exists():
+        return {'status': 'missing', 'rows': {}, 'source_file': '', 'generated_at': '', 'error': ''}
+    try:
+        raw = json.loads(cache_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'status': 'invalid', 'rows': {}, 'source_file': '', 'generated_at': '', 'error': 'invalid_json'}
+    if not isinstance(raw, dict):
+        return {'status': 'invalid', 'rows': {}, 'source_file': '', 'generated_at': '', 'error': 'not_object'}
+    ver = raw.get('schema_version')
+    if ver != CACHE_SCHEMA_VERSION:
+        return {'status': 'unsupported_schema', 'rows': {}, 'source_file': '', 'generated_at': '', 'error': f'schema_version={ver}'}
+    st = raw.get('state')
+    if st not in ('ok', 'disabled', 'missing_file', 'error'):
+        return {'status': 'invalid', 'rows': {}, 'source_file': '', 'generated_at': '', 'error': 'invalid_state'}
+    rows_raw = raw.get('rows')
+    rows = {}
+    if isinstance(rows_raw, dict):
+        for k, v in rows_raw.items():
+            if not re.fullmatch(r'\d+', str(k)) or not isinstance(v, dict):
+                continue
+            rows[int(k)] = {
+                'number': int(k),
+                'state': str(v.get('state') or '不明'),
+                'priority': str(v.get('priority') or ''),
+                'person': str(v.get('person') or ''),
+                'question': str(v.get('question') or ''),
+                'provisional': bool(v.get('provisional', False)),
+                'mine': bool(v.get('mine', False)),
+            }
+    return {
+        'status': st,
+        'rows': rows,
+        'source_file': str(raw.get('source_file') or ''),
+        'source_mtime_ns': raw.get('source_mtime_ns'),
+        'source_size': raw.get('source_size'),
+        'source_sha256': str(raw.get('source_sha256') or ''),
+        'generated_at': str(raw.get('generated_at') or ''),
+        'error': str(raw.get('error') or ''),
+    }
+
+
+def refresh_hearings_cache(relay_dir, repo, cfg=None):
+    """質問表キャッシュ（<DIR>/hearings-cache.json）を生成・更新する単一の副作用関数。
+    鮮度判定は source_file + mtime_ns + size で行い、一致していれば再パースせず返す。"""
+    relay_path = Path(relay_dir)
+    cache_path = relay_path / CACHE_FILENAME
+    now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    h_cfg = cfg if cfg is not None else load_hearings_config(relay_path)
+
+    if not h_cfg or not isinstance(h_cfg, dict) or not h_cfg.get('file'):
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'disabled',
+            'source_file': '',
+            'source_mtime_ns': None,
+            'source_size': None,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': '',
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+
+    rel_file = str(h_cfg['file'])
+    aliases = h_cfg.get('aliases') or []
+    if not repo:
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'error',
+            'source_file': rel_file,
+            'source_mtime_ns': None,
+            'source_size': None,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': 'repo_unset',
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+
+    try:
+        root = Path(repo).resolve()
+        target = (root / rel_file).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError('path_outside_repo')
+    except (OSError, ValueError):
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'error',
+            'source_file': rel_file,
+            'source_mtime_ns': None,
+            'source_size': None,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': 'path_outside_repo',
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+
+    try:
+        st = target.stat()
+    except FileNotFoundError:
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'missing_file',
+            'source_file': rel_file,
+            'source_mtime_ns': None,
+            'source_size': None,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': 'file_not_found',
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+    except OSError:
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'error',
+            'source_file': rel_file,
+            'source_mtime_ns': None,
+            'source_size': None,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': 'stat_failed',
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+
+    existing = read_hearings_cache(relay_path)
+    if (
+        existing['status'] == 'ok'
+        and existing.get('source_file') == rel_file
+        and existing.get('source_mtime_ns') == st.st_mtime_ns
+        and existing.get('source_size') == st.st_size
+    ):
+        return existing
+
+    # 並行実行でより新しいファイルから作られたキャッシュを古い stat で後勝ち上書きしない
+    if (
+        existing['status'] == 'ok'
+        and existing.get('source_file') == rel_file
+        and isinstance(existing.get('source_mtime_ns'), int)
+        and existing['source_mtime_ns'] > st.st_mtime_ns
+    ):
+        return existing
+
+    try:
+        raw_bytes = target.read_bytes()
+        sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        text = raw_bytes.decode('utf-8')
+        parsed = parse_all_rows_text(text, aliases=aliases)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        payload = {
+            'schema_version': CACHE_SCHEMA_VERSION,
+            'state': 'error',
+            'source_file': rel_file,
+            'source_mtime_ns': st.st_mtime_ns,
+            'source_size': st.st_size,
+            'source_sha256': '',
+            'generated_at': now_str,
+            'error': _clean_text(f'{type(exc).__name__}: {exc}', 120),
+            'rows': {},
+        }
+        _atomic_write_json(cache_path, payload)
+        return read_hearings_cache(relay_path)
+
+    compact_rows = {}
+    for num, row in parsed.items():
+        compact_rows[str(num)] = {
+            'state': _clean_text(row['state'], 40),
+            'priority': _clean_text(row['priority'], 20),
+            'person': _clean_text(row['person'], 60),
+            'question': _clean_text(row['question'], TEXT_MAX_LEN),
+            'provisional': bool(row['provisional']),
+            'mine': bool(row['mine']),
+        }
+    payload = {
+        'schema_version': CACHE_SCHEMA_VERSION,
+        'state': 'ok',
+        'source_file': rel_file,
+        'source_mtime_ns': st.st_mtime_ns,
+        'source_size': st.st_size,
+        'source_sha256': sha,
+        'generated_at': now_str,
+        'error': '',
+        'rows': compact_rows,
+    }
+    # 書込直前にもう一度鮮度を確認（並行更新での古い後勝ちを防ぐ）
+    latest = read_hearings_cache(relay_path)
+    if (
+        latest['status'] == 'ok'
+        and latest.get('source_file') == rel_file
+        and isinstance(latest.get('source_mtime_ns'), int)
+        and latest['source_mtime_ns'] > st.st_mtime_ns
+    ):
+        return latest
+    _atomic_write_json(cache_path, payload)
+    return read_hearings_cache(relay_path)
+
+
+def render(repo, config, related_by_hearing=None):
     if not config:
         return ''
     title = '<h2 id="hearings">ヒアリングと仮決め</h2>'
@@ -71,14 +347,20 @@ def render(repo, config):
     filters += select('priority', '優先度', [(k, f'優先度{k}（{n}件）') for k, n in sorted(priorities.items())])
     filters += select('state', '状態', [(k, k) for k in states])
     filters += select('plan', '仮決め', [('yes', '仮決めあり'), ('no', '仮決め記載なし')])
+    rel_map = related_by_hearing or {}
     items = []
     for r in rows:
         priority = escape(r['priority'] or '不明')
         state = escape(r['state'])
         plan = '<span class="t mid">仮決めあり</span>' if r['provisional'] else ''
+        rel_ids = rel_map.get(r['number']) or rel_map.get(str(r['number'])) or []
+        rel_html = (
+            ' <span class="t dep">関連：' + escape('・'.join(rel_ids)) + '</span>'
+            if rel_ids else ''
+        )
         items.append(f'''<details data-who="{'mine' if r['mine'] else 'others'}" data-priority="{priority}"
  data-state="{state}" data-plan="{'yes' if plan else 'no'}">
-<summary><strong>#{r['number']}</strong> <span class="t excl">優先度{priority}</span> {state} {plan} · {escape(r['person'])}
+<summary><strong>#{r['number']}</strong> <span class="t excl">優先度{priority}</span> {state} {plan}{rel_html} · {escape(r['person'])}
 <span class="question">{escape(r['question'])}</span></summary>
 <div><b>回答・メモ</b><br>{escape(r['note']) or '記載なし'}</div></details>''')
     return title + f'''<section id="questions"><div class="k">{stats}</div>
