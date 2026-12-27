@@ -65,6 +65,16 @@ ALLOWED_PASSTHROUGH_ENV = (
     "REVIEW_BACKEND",
     "CODEX_MODEL",
     "CODEX_EFFORT",
+    "INTENT_REVIEW",
+    "INTENT_REVIEW_FALLBACK_QUEUE",
+    "INTENT_REVIEW_BACKEND",
+    "INTENT_REVIEW_MODEL",
+    "INTENT_REVIEW_EFFORT",
+    "INTENT_REVIEW_IDLE_TIMEOUT",
+    "INTENT_REVIEW_MAX_WALL_SEC",
+    "DONE_CHECK_SUMMARY_REGEX",
+    "DONE_CHECK_IGNORE_REGEX",
+    "AGENT_RELAY_SANDBOX_EXEC",
     "AGENT_RELAY_CLOCK_FILE",
     "AGENT_RELAY_LOGIN_SESSION",
     "AGENT_RELAY_DISABLE_CAFFEINATE",
@@ -83,12 +93,15 @@ ALLOWED_PASSTHROUGH_ENV = (
     "TEST_SYNC_DIR",
 )
 
+ALLOW_EMPTY_PASSTHROUGH_ENV = frozenset({"INTENT_REVIEW_MODEL"})
+
 VALID_LANE_PHASES = {
     "",
     "work",
     "fixing",
     "merging",
     "merged",
+    "intent_review",
     "reviewing",
     "review_fixing",
     "review_stopped",
@@ -798,9 +811,10 @@ def build_service_env(norm_home, safe_path):
         "AGENT_RELAY_HOME": norm_home,
     }
     for k in ALLOWED_PASSTHROUGH_ENV:
-        v = os.environ.get(k)
-        if v is not None and v != "":
-            env[k] = v
+        if k in os.environ:
+            v = os.environ[k]
+            if v != "" or k in ALLOW_EMPTY_PASSTHROUGH_ENV:
+                env[k] = v
     return env
 
 
@@ -1198,7 +1212,7 @@ def terminate_lane_workers(proj_dir, project, live, limit=60.0):
         time.sleep(0.1)
     for n, _ in live:
         ld = pathlib.Path(proj_dir) / "lanes" / str(n)
-        if read_text(ld / "phase").strip() not in ("merged", "finished", "reaped", "held") and not read_text(ld / "left_why").strip():
+        if read_text(ld / "phase").strip() not in ("merged", "intent_review", "finished", "finishing", "reaped", "held") and not read_text(ld / "left_why").strip():
             atomic_write_text(ld / "left_why", "人がすぐ停止で止めた\n")
             atomic_write_text(ld / "rc", "")   # 次の起動で、別の失敗をこの停止のせいと取り違えない
     return True
@@ -1793,6 +1807,10 @@ def cmd_status(args):
             tag = "取り込み中（rebase・検証）"
         elif ph == "merged":
             tag = "取り込み済み・後始末"
+        elif ph == "intent_review":
+            tag = "意図レビュー中"
+        elif ph == "finishing":
+            tag = "後始末中"
         if l["item_fails"]:   # その項目だけの失敗のあとの続き
             why = f"：{l['item_fail_why']}" if l["item_fail_why"] else ""
             tag = "・".join(x for x in (tag, f"起こし直し{l['item_fails']}回{why}") if x)

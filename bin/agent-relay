@@ -17,7 +17,7 @@
 #   agent-relay <案件> queue-optimize [--dry-run|--apply] … 全部同じ時間と仮定して配分の段数が減る並べ替えを探す（既定は見るだけ。--apply で反映）
 #   agent-relay <案件> lane-waits [--run <実行ID>|--all] [--json] … レーンの空き時間を理由別に、[排他:All] の項目ごとの待ちと合わせて出す（読むだけ）
 #   agent-relay <案件> queue-advice [--json] | show P1 | accept|reject P1 [メモ] … Claude が出した queue の直し方の提案を見る・採否を記録する（QUEUE_ADVICE=1 の案件。queue.md は変えない）
-#   agent-relay <案件> done-status [--all|--json] | show Qnn | resolve Qnn [C番号|--all] [メモ] | link 元Q 別対処Q [C番号] [メモ] | unlink 元Q [C番号] [メモ] | reopen Qnn <理由> | repair [レーン] … 仮完了・要確認と正式完了の台帳を管理する
+#   agent-relay <案件> done-status [--all|--json] | show Qnn | resolve Qnn [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [メモ] | link 元Q 別対処Q [C番号] [メモ] | unlink 元Q [C番号] [メモ] | reopen Qnn <理由> | repair [レーン] … 仮完了・要確認と正式完了の台帳・運用タスクを管理する
 #   agent-relay <案件> take-num <名前> [個数] … COUNTERS の番号をロック付きで追加払い出し（既定 1 個。RELAY_LANE があれば lanes/N/newnums にも足す）
 #   agent-relay <案件> lock -- <コマンド>   … queue.md・MEMORY.md 等のロックを取ってコマンドを実行
 #   agent-relay <案件> desk             … 窓口を常駐させる（Teams の自分あてメモで知らせる・「r 」で始まる指示を受ける。Ctrl-C で抜ける）
@@ -72,6 +72,8 @@ NOTIFY="$SCRIPT_DIR/relay-notify"
 ADV="$SCRIPT_DIR/relay-advice"
 QEV="$SCRIPT_DIR/relay-queue-events"
 DONE="$SCRIPT_DIR/relay-done"
+INTENT_REVIEW_BIN="$SCRIPT_DIR/relay-intent-review"
+INTENT_TEMPLATE="$SCRIPT_DIR/../templates/intent.md"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -280,11 +282,24 @@ DIR=$HOME_DIR/$NAME
 ENV_REVIEW_BACKEND="${REVIEW_BACKEND:-}"
 ENV_CODEX_MODEL="${CODEX_MODEL:-}"
 ENV_CODEX_EFFORT="${CODEX_EFFORT:-}"
+HAS_ENV_INTENT_REVIEW="${INTENT_REVIEW+1}"; ENV_INTENT_REVIEW="${INTENT_REVIEW:-}"
+HAS_ENV_INTENT_REVIEW_FALLBACK_QUEUE="${INTENT_REVIEW_FALLBACK_QUEUE+1}"; ENV_INTENT_REVIEW_FALLBACK_QUEUE="${INTENT_REVIEW_FALLBACK_QUEUE:-}"
+HAS_ENV_INTENT_REVIEW_BACKEND="${INTENT_REVIEW_BACKEND+1}"; ENV_INTENT_REVIEW_BACKEND="${INTENT_REVIEW_BACKEND:-}"
+HAS_ENV_INTENT_REVIEW_MODEL="${INTENT_REVIEW_MODEL+1}"; ENV_INTENT_REVIEW_MODEL="${INTENT_REVIEW_MODEL:-}"
+HAS_ENV_INTENT_REVIEW_EFFORT="${INTENT_REVIEW_EFFORT+1}"; ENV_INTENT_REVIEW_EFFORT="${INTENT_REVIEW_EFFORT:-}"
+HAS_ENV_INTENT_REVIEW_IDLE_TIMEOUT="${INTENT_REVIEW_IDLE_TIMEOUT+1}"; ENV_INTENT_REVIEW_IDLE_TIMEOUT="${INTENT_REVIEW_IDLE_TIMEOUT:-}"
+HAS_ENV_INTENT_REVIEW_MAX_WALL_SEC="${INTENT_REVIEW_MAX_WALL_SEC+1}"; ENV_INTENT_REVIEW_MAX_WALL_SEC="${INTENT_REVIEW_MAX_WALL_SEC:-}"
+HAS_ENV_DONE_CHECK_SUMMARY_REGEX="${DONE_CHECK_SUMMARY_REGEX+1}"; ENV_DONE_CHECK_SUMMARY_REGEX="${DONE_CHECK_SUMMARY_REGEX:-}"
+HAS_ENV_DONE_CHECK_IGNORE_REGEX="${DONE_CHECK_IGNORE_REGEX+1}"; ENV_DONE_CHECK_IGNORE_REGEX="${DONE_CHECK_IGNORE_REGEX:-}"
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 REVIEW_BACKEND="claude"; CODEX_MODEL="gpt-6.2-sol"; CODEX_EFFORT="medium"; REVIEW_MAX_FIX_CYCLES=2
 REVIEW_FIX_MODEL=""; REVIEW_SEPARATE_BUGS="handover"; REVIEW_SEPARATE_BUGS_MAX=2
 REVIEW_PROMPT_FILE=""; REVIEW_TIMEOUT=600
+INTENT_REVIEW=1; INTENT_REVIEW_FALLBACK_QUEUE=0; INTENT_REVIEW_BACKEND="codex"
+INTENT_REVIEW_MODEL=""; INTENT_REVIEW_EFFORT="medium"
+INTENT_REVIEW_IDLE_TIMEOUT=180; INTENT_REVIEW_MAX_WALL_SEC=600
+DONE_CHECK_SUMMARY_REGEX=""; DONE_CHECK_IGNORE_REGEX=""
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy; VERIFY_ALWAYS=""
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
@@ -317,6 +332,40 @@ check_verify_always() {
 [ -n "$ENV_REVIEW_BACKEND" ] && REVIEW_BACKEND="$ENV_REVIEW_BACKEND"
 [ -n "$ENV_CODEX_MODEL" ] && CODEX_MODEL="$ENV_CODEX_MODEL"
 [ -n "$ENV_CODEX_EFFORT" ] && CODEX_EFFORT="$ENV_CODEX_EFFORT"
+[ -n "$HAS_ENV_INTENT_REVIEW" ] && INTENT_REVIEW="$ENV_INTENT_REVIEW"
+[ -n "$HAS_ENV_INTENT_REVIEW_FALLBACK_QUEUE" ] && INTENT_REVIEW_FALLBACK_QUEUE="$ENV_INTENT_REVIEW_FALLBACK_QUEUE"
+[ -n "$HAS_ENV_INTENT_REVIEW_BACKEND" ] && INTENT_REVIEW_BACKEND="$ENV_INTENT_REVIEW_BACKEND"
+[ -n "$HAS_ENV_INTENT_REVIEW_MODEL" ] && INTENT_REVIEW_MODEL="$ENV_INTENT_REVIEW_MODEL"
+[ -n "$HAS_ENV_INTENT_REVIEW_EFFORT" ] && INTENT_REVIEW_EFFORT="$ENV_INTENT_REVIEW_EFFORT"
+[ -n "$HAS_ENV_INTENT_REVIEW_IDLE_TIMEOUT" ] && INTENT_REVIEW_IDLE_TIMEOUT="$ENV_INTENT_REVIEW_IDLE_TIMEOUT"
+[ -n "$HAS_ENV_INTENT_REVIEW_MAX_WALL_SEC" ] && INTENT_REVIEW_MAX_WALL_SEC="$ENV_INTENT_REVIEW_MAX_WALL_SEC"
+[ -n "$HAS_ENV_DONE_CHECK_SUMMARY_REGEX" ] && DONE_CHECK_SUMMARY_REGEX="$ENV_DONE_CHECK_SUMMARY_REGEX"
+[ -n "$HAS_ENV_DONE_CHECK_IGNORE_REGEX" ] && DONE_CHECK_IGNORE_REGEX="$ENV_DONE_CHECK_IGNORE_REGEX"
+case "$INTENT_REVIEW" in
+  0|1) ;;
+  *) echo "INTENT_REVIEW は 0 か 1 を指定して：$INTENT_REVIEW" >&2; exit 2 ;;
+esac
+case "$INTENT_REVIEW_FALLBACK_QUEUE" in
+  0|1) ;;
+  *) echo "INTENT_REVIEW_FALLBACK_QUEUE は 0 か 1 を指定して：$INTENT_REVIEW_FALLBACK_QUEUE" >&2; exit 2 ;;
+esac
+case "$INTENT_REVIEW_BACKEND" in
+  codex|claude) ;;
+  *) echo "INTENT_REVIEW_BACKEND は codex か claude を指定して：$INTENT_REVIEW_BACKEND" >&2; exit 2 ;;
+esac
+case "$INTENT_REVIEW_MODEL" in
+  *[[:space:]]*) echo "INTENT_REVIEW_MODEL に空白は使えない：$INTENT_REVIEW_MODEL" >&2; exit 2 ;;
+esac
+case "$INTENT_REVIEW_EFFORT" in
+  medium|high) ;;
+  *) echo "INTENT_REVIEW_EFFORT は medium か high を指定して：$INTENT_REVIEW_EFFORT" >&2; exit 2 ;;
+esac
+if [[ "$INTENT_REVIEW_IDLE_TIMEOUT" != <-> ]] || [ "$INTENT_REVIEW_IDLE_TIMEOUT" -le 0 ]; then
+  echo "INTENT_REVIEW_IDLE_TIMEOUT は正の整数を指定して：$INTENT_REVIEW_IDLE_TIMEOUT" >&2; exit 2
+fi
+if [[ "$INTENT_REVIEW_MAX_WALL_SEC" != <-> ]] || [ "$INTENT_REVIEW_MAX_WALL_SEC" -lt "$INTENT_REVIEW_IDLE_TIMEOUT" ]; then
+  echo "INTENT_REVIEW_MAX_WALL_SEC は INTENT_REVIEW_IDLE_TIMEOUT（$INTENT_REVIEW_IDLE_TIMEOUT）以上の整数を指定して：$INTENT_REVIEW_MAX_WALL_SEC" >&2; exit 2
+fi
 case "$REVIEW_BACKEND" in
   claude|codex) ;;
   *) echo "REVIEW_BACKEND は claude か codex を指定して：$REVIEW_BACKEND" >&2; exit 1 ;;
@@ -502,6 +551,26 @@ case "${1:-}" in
   usage)
     [ -f "$DIR/usage.tsv" ] && column -t -s $'\t' "$DIR/usage.tsv" || echo "まだない"
     python3 "$SCRIPT_DIR/../dashboard/loop_usage.py" "$DIR"; exit 0 ;;
+  intent)
+    shift
+    in_sub="${1:-}"
+    case "$in_sub" in
+      template)
+        [ -f "$INTENT_TEMPLATE" ] || { echo "意図メモテンプレートが見つからない：$INTENT_TEMPLATE" >&2; exit 1; }
+        cat "$INTENT_TEMPLATE"
+        exit 0 ;;
+      show)
+        shift
+        "$OPS" intent "$DIR" show "$@"
+        exit $? ;;
+      set|remove)
+        shift
+        with_lock "$DIR/lock" "$OPS" intent "$DIR" "$in_sub" "$@"
+        exit $? ;;
+      *)
+        echo "使い方：agent-relay $NAME intent template | set <Qnn> [--file <path>] | show <Qnn> | remove <Qnn>" >&2
+        exit 2 ;;
+    esac ;;
   done-status)
     shift
     ds_sub="${1:-list}"
@@ -514,7 +583,7 @@ case "${1:-}" in
         shift
         "$DONE" show "$DIR" "$@" --repo "$REPO"
         exit $? ;;
-      resolve|link|unlink|reopen)
+      resolve|resolve-tasks|resolve-publish|link|unlink|reopen)
         shift
         with_lock "$DIR/lock" "$DONE" "$ds_sub" "$DIR" "$@"
         rc=$?
@@ -523,9 +592,147 @@ case "${1:-}" in
           refresh_now
         fi
         exit "$rc" ;;
+      review)
+        shift
+        rv_qid="" rv_backend="$INTENT_REVIEW_BACKEND" rv_fallback="$INTENT_REVIEW_FALLBACK_QUEUE" rv_force=0
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --backend)
+              [ $# -ge 2 ] || { echo "--backend には codex か claude を指定して" >&2; exit 2; }
+              rv_backend=$2; shift 2 ;;
+            --backend=*)
+              rv_backend=${1#--backend=}; shift ;;
+            --fallback-queue)
+              rv_fallback=1; shift ;;
+            --force)
+              rv_force=1; shift ;;
+            -*)
+              echo "不明なオプション：$1" >&2; exit 2 ;;
+            *)
+              if [ -z "$rv_qid" ]; then rv_qid=$1; shift
+              else echo "不要な引数：$1" >&2; exit 2; fi ;;
+          esac
+        done
+        if [[ ! "$rv_qid" =~ ^Q[0-9]+$ ]]; then
+          echo "使い方：agent-relay $NAME done-status review <Qnn> [--backend codex|claude] [--fallback-queue] [--force]" >&2
+          exit 2
+        fi
+        case "$rv_backend" in
+          codex|claude) ;;
+          *) echo "--backend は codex か claude を指定して：$rv_backend" >&2; exit 2 ;;
+        esac
+        rv_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/relay-manual-review.XXXXXX") || exit 1
+        rv_info=$(python3 - "$DIR" "$rv_qid" "$rv_fallback" "$rv_tmp_dir/intent_snap.md" <<'PY'
+import hashlib, json, pathlib, sys
+d, qid, fb, snap_p = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", pathlib.Path(sys.argv[4])
+lp = d / "done-status.json"
+if not lp.is_file():
+    print("ERR\t完了ステータス台帳がまだない", file=sys.stderr); sys.exit(1)
+try:
+    data = json.loads(lp.read_text(encoding="utf-8"))
+except Exception as e:
+    print(f"ERR\t台帳読取失敗：{e}", file=sys.stderr); sys.exit(1)
+rec = (data.get("items") or {}).get(qid)
+if not isinstance(rec, dict):
+    print(f"ERR\t{qid} は完了ステータス台帳にない", file=sys.stderr); sys.exit(1)
+cid = str(rec.get("completion_id") or "")
+base = str(rec.get("base_oid") or "")
+head = str(rec.get("head_oid") or "")
+summary = str(rec.get("summary") or "")
+ir = rec.get("intent_review") if isinstance(rec.get("intent_review"), dict) else {}
+cur_gen = int(ir.get("review_generation") or 0)
+cur_st = str(ir.get("status") or "")
+cur_ih = str(ir.get("intent_hash") or "")
+cur_base = str(ir.get("base_oid") or "")
+cur_head = str(ir.get("head_oid") or "")
+ip = d / "intents" / f"{qid}.md"
+if ip.is_file() and not ip.is_symlink():
+    raw = ip.read_bytes()
+    if len(raw) > 65536 or not raw.decode("utf-8", errors="replace").strip():
+        print(f"ERR\t{qid} の意図メモが空または上限超過", file=sys.stderr); sys.exit(1)
+    snap_p.write_bytes(raw)
+    src = "intent_file"
+    ih = hashlib.sha256(raw).hexdigest()[:16]
+elif fb:
+    if not summary.strip():
+        print(f"ERR\t{qid} に意図メモも要約本文もないため実行できない", file=sys.stderr); sys.exit(1)
+    src = "queue_line"
+    ih = hashlib.sha256(summary.strip().encode("utf-8")).hexdigest()[:16]
+else:
+    print(f"ERR\t{qid} の意図メモがない（agent-relay ... intent set {qid} または --fallback-queue を指定）", file=sys.stderr); sys.exit(1)
+print(json.dumps({
+    "cid": cid, "base": base, "head": head, "summary": summary,
+    "cur_gen": cur_gen, "cur_st": cur_st, "cur_ih": cur_ih,
+    "cur_base": cur_base, "cur_head": cur_head, "src": src, "ih": ih,
+}, ensure_ascii=False))
+PY
+)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+          /usr/bin/trash "$rv_tmp_dir" 2>/dev/null || rm -rf "$rv_tmp_dir"
+          exit "$rc"
+        fi
+        rv_cid=$(print -r -- "$rv_info" | jq -r '.cid')
+        rv_base=$(print -r -- "$rv_info" | jq -r '.base')
+        rv_head=$(print -r -- "$rv_info" | jq -r '.head')
+        rv_sum=$(print -r -- "$rv_info" | jq -r '.summary')
+        rv_gen=$(print -r -- "$rv_info" | jq -r '.cur_gen')
+        rv_cur_st=$(print -r -- "$rv_info" | jq -r '.cur_st')
+        rv_cur_ih=$(print -r -- "$rv_info" | jq -r '.cur_ih')
+        rv_cur_base=$(print -r -- "$rv_info" | jq -r '.cur_base')
+        rv_cur_head=$(print -r -- "$rv_info" | jq -r '.cur_head')
+        rv_src=$(print -r -- "$rv_info" | jq -r '.src')
+        rv_ih=$(print -r -- "$rv_info" | jq -r '.ih')
+        if [[ ! "$rv_base" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || [[ ! "$rv_head" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+           || [ "$(git -C "$REPO" cat-file -t "$rv_base" 2>/dev/null)" != "commit" ] \
+           || [ "$(git -C "$REPO" cat-file -t "$rv_head" 2>/dev/null)" != "commit" ]; then
+          echo "エラー：$rv_qid の有効なコミット範囲（base_oid / head_oid）が台帳にないため意図レビューを実行できない" >&2
+          /usr/bin/trash "$rv_tmp_dir" 2>/dev/null || rm -rf "$rv_tmp_dir"
+          exit 1
+        fi
+        if [ "$rv_force" -eq 0 ] && [ "$rv_cur_st" = "ok" ] && [ "$rv_cur_ih" = "$rv_ih" ] \
+           && [ "$rv_cur_base" = "$rv_base" ] && [ "$rv_cur_head" = "$rv_head" ]; then
+          echo "$rv_qid は同一意図・同一差分で既に意図レビュー OK（再実行するには --force）"
+          /usr/bin/trash "$rv_tmp_dir" 2>/dev/null || rm -rf "$rv_tmp_dir"
+          exit 0
+        fi
+        rv_eff_model="$INTENT_REVIEW_MODEL"
+        [ -z "$rv_eff_model" ] && [ "$rv_backend" = "codex" ] && rv_eff_model="${CODEX_MODEL:-}"
+        rv_args=(
+          run --dir "$DIR" --repo "$REPO" --item "$rv_qid"
+          --base-oid "$rv_base" --head-oid "$rv_head"
+          --done-line "$rv_sum" --source "$rv_src"
+          --out "$rv_tmp_dir/result.json" --log "$rv_tmp_dir/run.log"
+          --backend "$rv_backend" --model "$rv_eff_model"
+          --effort "$INTENT_REVIEW_EFFORT"
+          --idle-timeout "$INTENT_REVIEW_IDLE_TIMEOUT"
+          --max-wall-sec "$INTENT_REVIEW_MAX_WALL_SEC"
+        )
+        if [ "$rv_src" = "intent_file" ]; then
+          rv_args+=(--intent-file "$rv_tmp_dir/intent_snap.md")
+        else
+          rv_args+=(--queue-line "$rv_sum")
+        fi
+        "$INTENT_REVIEW_BIN" "${rv_args[@]}"
+        with_lock "$DIR/lock" "$DONE" apply-review "$DIR" "$rv_qid" "$rv_tmp_dir/result.json" \
+          --expected-completion-id "$rv_cid" \
+          --expected-generation "$rv_gen" \
+          --expected-intent-hash "$rv_ih" \
+          --expected-base-oid "$rv_base" \
+          --expected-head-oid "$rv_head"
+        rc=$?
+        /usr/bin/trash "$rv_tmp_dir" 2>/dev/null || rm -rf "$rv_tmp_dir"
+        if [ "$rc" -eq 0 ]; then
+          refresh_dashboard
+          refresh_now
+        fi
+        exit "$rc" ;;
       repair)
         shift
-        with_lock "$DIR/lock" "$DONE" repair "$DIR" "$REPO" "$@" --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}"
+        with_lock "$DIR/lock" "$DONE" repair "$DIR" "$REPO" "$@" \
+          --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}" \
+          --check-summary-regex "${DONE_CHECK_SUMMARY_REGEX:-}" \
+          --check-ignore-regex "${DONE_CHECK_IGNORE_REGEX:-}"
         rc=$?
         if [ "$rc" -eq 0 ]; then
           refresh_dashboard
@@ -533,7 +740,7 @@ case "${1:-}" in
         fi
         exit "$rc" ;;
       *)
-        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | resolve <Qnn> [C番号|--all] [メモ] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
+        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
         exit 2 ;;
     esac ;;
   queue-edit)
@@ -1122,6 +1329,8 @@ allocate_for_lane() {
 
 clear_lane_files() {
   local lane_dir=$1 f
+  # 新規の意図レビュー関連 4 ファイルは rm せず prev_intent/ へ世代退避（所有箇所はここ1か所：B-08 / S3-02）
+  "$OPS" archive-lane-intent "$lane_dir" >/dev/null 2>&1 || true
   for f in item line session state done.md new.md handoff phase pid fixes newnums \
            decisions.md notes.md merged stopped_ref stopped_kind leftover_ref leftover_kind \
            save_failed HOLD waiting_merge fix_priority need_verify temp_stash orig_approval \
@@ -1973,6 +2182,92 @@ stash_uncommitted() {
   return 0
 }
 
+# 取り込み確定後（および0コミット完了後）の意図レビューフェーズ（B-07 / C-01：CPID + watch_start_stop_only 接続）
+run_intent_review_phase() {
+  local n=$1 item=$2 lane_dir="$DIR/lanes/$1"
+  if [ -f "$lane_dir/HOLD" ]; then
+    echo finished > "$lane_dir/phase"
+    return 0
+  fi
+  local need_rev="0" skip_status="skipped_no_intent"
+  if [ -s "$lane_dir/done.md" ] && [[ "$item" =~ ^Q[0-9]+$ ]] && [ -f "$lane_dir/intent_meta.json" ]; then
+    local meta_out
+    meta_out=$(python3 - "$lane_dir/intent_meta.json" <<'PY'
+import json, sys
+try:
+    d = json.loads(open(sys.argv[1], encoding="utf-8").read())
+    req = "1" if d.get("review_required") else "0"
+    en = "1" if d.get("intent_review_enabled", True) else "0"
+    print(f"{req}\t{en}")
+except Exception:
+    print("0\t1")
+PY
+)
+    need_rev=${meta_out%%$'\t'*}
+    local en_flag=${meta_out#*$'\t'}
+    [ "$en_flag" = "0" ] && skip_status="skipped_disabled"
+  fi
+  if [ "$need_rev" != "1" ]; then
+    python3 - "$lane_dir/intent_review_result.json" "$item" "$skip_status" <<'PY'
+import datetime, json, os, pathlib, sys, tempfile
+p, item, st = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+obj = {
+    "schema_version": 1, "review_id": "", "item": item, "status": st,
+    "source": "none", "intent_hash": "",
+    "reviewed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "backend": "", "model": "", "base_oid": "", "head_oid": "",
+    "summary": "", "findings_count": 0, "findings": [], "error": "", "error_code": "", "diff_truncated": False,
+}
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+os.replace(tmp, p)
+PY
+    echo finished > "$lane_dir/phase"
+    return 0
+  fi
+
+  echo intent_review > "$lane_dir/phase"
+  local eff_model="$INTENT_REVIEW_MODEL"
+  [ -z "$eff_model" ] && [ "$INTENT_REVIEW_BACKEND" = "codex" ] && eff_model="${CODEX_MODEL:-}"
+  watch_new_id
+  lane_cut_check
+  "$INTENT_REVIEW_BIN" run \
+    --dir "$DIR" --repo "$REPO" --lane-dir "$lane_dir" --item "$item" \
+    --out "$lane_dir/intent_review_result.json" \
+    --log "$lane_dir/intent_review.log" \
+    --backend "$INTENT_REVIEW_BACKEND" \
+    --model "$eff_model" \
+    --effort "$INTENT_REVIEW_EFFORT" \
+    --idle-timeout "$INTENT_REVIEW_IDLE_TIMEOUT" \
+    --max-wall-sec "$INTENT_REVIEW_MAX_WALL_SEC" &
+  CPID=$!
+  watch_start_stop_only "$CPID"
+  lane_wait_child
+
+  if [ ! -s "$lane_dir/intent_review_result.json" ]; then
+    python3 - "$lane_dir/intent_review_result.json" "$item" "$INTENT_REVIEW_BACKEND" <<'PY'
+import datetime, json, os, pathlib, secrets, sys, tempfile
+p, item, bk = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+rid = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
+obj = {
+    "schema_version": 1, "review_id": rid, "item": item, "status": "error",
+    "source": "intent_file", "intent_hash": "",
+    "reviewed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "backend": bk, "model": "", "base_oid": "", "head_oid": "",
+    "summary": "", "findings_count": 0, "findings": [],
+    "error": "意図レビューヘルパーが結果を出力せず終了した", "error_code": "helper_no_output", "diff_truncated": False,
+}
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+os.replace(tmp, p)
+PY
+  fi
+  echo finished > "$lane_dir/phase"
+  return 0
+}
+
 # コミットがあるときの取り込み＋後処理（leftover は取り込み成功後にのみ作る）
 commit_and_merge_phase() {
   local n=$1 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" item=$2
@@ -2040,6 +2335,7 @@ commit_and_merge_phase() {
         write_leftover_hold "$n" "$item" "$TEMP_STASH"
       fi
     fi
+    run_intent_review_phase "$n" "$item"
     return 0
   elif [ "$mrc" -eq 3 ]; then
     # 停止が頼まれていて取り込めない：temp_stash はファイルに保持したまま phase=merging で抜ける
@@ -2265,7 +2561,16 @@ $(cat "$lane_dir/merge_fail_tail")"
             write_hold "$n" "$item" "退避ブランチを作れなかった（作業ツリーはそのまま残した）"
           fi
         fi
-        echo finished > "$lane_dir/phase"
+        if [ ! -f "$lane_dir/HOLD" ] && [ -s "$lane_dir/done.md" ] && [[ "$item" =~ ^Q[0-9]+$ ]]; then
+          if "$OPS" merge-receipt noop "$lane_dir" "$REPO"; then
+            echo merged > "$lane_dir/phase"
+            run_intent_review_phase "$n" "$item"
+          else
+            echo finished > "$lane_dir/phase"
+          fi
+        else
+          echo finished > "$lane_dir/phase"
+        fi
       fi ;;
     STOP*)
       abort_rebase_if_any "$wt"
@@ -2331,7 +2636,9 @@ finish_and_upkeep_locked() {
   [ "$cur_ph" = "reaped" ] || [ "$cur_ph" = "held" ] && return 0
 
   echo finishing > "$lane_dir/phase"
-  if ! "$OPS" finish-lane "$DIR" "$lane_dir" "$kind" "${MEMORY_INDEX:-}"; then
+  if ! "$OPS" finish-lane "$DIR" "$lane_dir" "$kind" "${MEMORY_INDEX:-}" \
+      --intent-review "${INTENT_REVIEW:-1}" \
+      --intent-fallback-queue "${INTENT_REVIEW_FALLBACK_QUEUE:-0}"; then
     local fcnt=$(cat "$lane_dir/done_record_fails" 2>/dev/null)
     [[ "$fcnt" == <-> ]] || fcnt=0
     echo $((fcnt + 1)) > "$lane_dir/done_record_fails"
@@ -2344,7 +2651,10 @@ finish_and_upkeep_locked() {
     already_rec=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("1" if d.get("done_recorded") else "0")' "$lane_dir/finish-state.json" 2>/dev/null)
     if [ "$already_rec" != "1" ]; then
       local done_out
-      if done_out=$("$DONE" record "$DIR" "$REPO" "$lane_dir/finish-state.json" --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}" 2>"$lane_dir/done_record_err.tmp"); then
+      if done_out=$("$DONE" record "$DIR" "$REPO" "$lane_dir/finish-state.json" \
+          --provisional-diff-paths "${DONE_PROVISIONAL_DIFF_PATHS:-}" \
+          --check-summary-regex "${DONE_CHECK_SUMMARY_REGEX:-}" \
+          --check-ignore-regex "${DONE_CHECK_IGNORE_REGEX:-}" 2>"$lane_dir/done_record_err.tmp"); then
         "$OPS" mark-done-recorded "$lane_dir" >/dev/null 2>&1 || return 1
         [ -n "$done_out" ] && printf "%s" "$done_out" > "$lane_dir/done_status_msg"
         rm -f "$lane_dir/done_record_fails" "$lane_dir/done_record_err" "$lane_dir/done_record_err.tmp"
@@ -2458,6 +2768,17 @@ reap_lane() {
   fi
 
   local item=$(cat "$lane_dir/item" 2>/dev/null)
+  # R-01 保護：merged / intent_review / finished 回収時に temp_stash が残っていれば leftover 退避（失敗時は HOLD）を完遂
+  if { [ "$ph" = "merged" ] || [ "$ph" = "intent_review" ] || [ "$ph" = "finished" ]; } && [ -s "$lane_dir/temp_stash" ]; then
+    local ts_sha=$(cat "$lane_dir/temp_stash" 2>/dev/null)
+    if [ -n "$ts_sha" ] && [ ! -f "$lane_dir/HOLD" ]; then
+      if save_sha_as_leftover "$LANE_ROOT/$n" "$item" "$ts_sha" "$lane_dir/leftover_ref" "$lane_dir/leftover_kind"; then
+        "$OPS" archive-lane-intent "$lane_dir" temp_stash >/dev/null 2>&1 || rm -f "$lane_dir/temp_stash"
+      else
+        write_leftover_hold "$n" "$item" "$ts_sha"
+      fi
+    fi
+  fi
   restore_saved_pub "$lane_dir"
   local st=$(head -1 "$lane_dir/state" 2>/dev/null)
   # reviewing / review_fixing のまま抜けた（一時失敗・途中落ち）ときは前の CONTINUE を誤って完了扱いしない
@@ -2977,7 +3298,7 @@ cut_active_lanes() {
     rm -f "$lane_dir/pid"
     ph=$(cat "$lane_dir/phase" 2>/dev/null)
     case "$ph" in
-      merged|finished|finishing|reaped|held) reap_lane "$n"; continue ;;
+      merged|intent_review|finished|finishing|reaped|held) reap_lane "$n"; continue ;;
     esac
     item=$(cat "$lane_dir/item" 2>/dev/null)
     lane_wait_put "\"ev\":\"finish\",\"lane\":$n,\"item\":\"$(lane_wait_name "$item")\",\"result\":\"manual\""
@@ -3038,7 +3359,8 @@ note_left_lanes() {
   local ld ph why
   for ld in "$DIR"/lanes/<->(N/); do
     ph=$(cat "$ld/phase" 2>/dev/null)
-    [ -s "$ld/item" ] && [ ! -s "$ld/left_why" ] && [ ! -f "$ld/HOLD" ] && [ "$ph" != reaped ] && [ "$ph" != held ] || continue
+    [ -s "$ld/item" ] && [ ! -s "$ld/left_why" ] && [ ! -f "$ld/HOLD" ] \
+      && [ "$ph" != reaped ] && [ "$ph" != held ] && [ "$ph" != merged ] && [ "$ph" != intent_review ] && [ "$ph" != finished ] && [ "$ph" != finishing ] || continue
     if [ -s "$ld/dispatched_run_id" ] && [ "$(cat "$ld/dispatched_run_id")" = "$RUN_ID" ]; then why="ほかの理由で全体が止まった"
     elif in_backoff_now; then why="全体の待機中に停止を頼まれた"
     elif [ -n "${LANE_RETRY[${ld:t}]:-}" ]; then why="会話が切れ、起こし直す前に全体が止まった"
@@ -3111,7 +3433,7 @@ for n in $(seq 1 "$LANES"); do
       reaped)
         echo "[レーン$n] 前の回の後始末済み項目を片付ける（$(cat "$lane_dir/item")）"
         clear_lane "$n" ;;
-      merged|finished|finishing)
+      merged|intent_review|finished|finishing)
         echo "[レーン$n] 前の回の終わった項目を後始末する（$(cat "$lane_dir/item")）"
         reap_lane "$n" ;;
       merging|reviewing|review_fixing|review_stopped)
@@ -3129,8 +3451,13 @@ for n in $(seq 1 "$LANES"); do
           echo "$w_pid" > "$lane_dir/pid"
         fi ;;
       *)
+        # B-02 保護：0コミット no-op receipt 確定直後・phase=merged 前のクラッシュは会話再実行せず即回収
+        if "$OPS" merge-receipt is-noop-committed "$lane_dir" >/dev/null 2>&1; then
+          echo merged > "$lane_dir/phase"
+          echo "[レーン$n] 前の回の0コミット完了項目を後始末する（$(cat "$lane_dir/item")）"
+          reap_lane "$n"
         # work / fixing / 空 → ここでは即起こさず、ループ内で stop 印・backoff・MAX を見てから resume する
-        if discard_removed_lane_item "$n"; then
+        elif discard_removed_lane_item "$n"; then
           :
         else
           echo "[レーン$n] 前の回の途中項目を引き継ぐ（$(cat "$lane_dir/item")）"
@@ -3214,10 +3541,15 @@ dispatch_lane_locked() {
     return 0
   fi
   clear_lane_files "$lane_dir"
-  printf "%s\n" "$item" > "$lane_dir/item"
+  # B-01 耐久順序：item 可視化の前に intent.md と intent_meta.json を fsync 済みで完成させる
+  if ! "$OPS" snapshot-lane-intent "$DIR" "$lane_dir" "$item" "${INTENT_REVIEW:-1}" "${INTENT_REVIEW_FALLBACK_QUEUE:-0}"; then
+    print -r -- '{"status":"error"}'
+    return 0
+  fi
   printf "%s\n" "$line" > "$lane_dir/line"
   printf "%s\n" "$newnums_val" > "$lane_dir/newnums"
   echo work > "$lane_dir/phase"
+  printf "%s\n" "$item" > "$lane_dir/item.tmp.$$" && mv -f "$lane_dir/item.tmp.$$" "$lane_dir/item"
   print -r -- "$sel"
 }
 

@@ -203,10 +203,20 @@ def render_fallback_project_html(name, snap, has_dashboard_json=False):
 body{{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:24px auto;max-width:960px;color:#1f2328;background:#fff;padding:0 16px}}
 h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid #d0d7de;padding-bottom:4px}}
 .c{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:8px 0}}
-.t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}} .dep{{background:#fff1e5;color:#bc4c00}}
+.t{{padding:2px 8px;border-radius:10px;font-size:12px}} .ok{{background:#dafbe1}} .mid{{background:#fff8c5}} .ng{{background:#ffebe9}} .out{{background:#eaeef2}} .excl{{background:#ddf4ff;color:#0969da}} .dep{{background:#fff1e5;color:#bc4c00}}
+.ds-tasks{{border:1px solid #9cd0ff;background:#f0f7ff;border-radius:8px;padding:10px 14px;margin:10px 0 14px}}
+.ds-tasks-head{{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;font-size:13px;margin-bottom:4px}}
+.ds-tasks ul{{margin:4px 0 0;padding-left:18px}} .ds-tasks li{{margin:4px 0;line-height:1.55}}
+.ds-more-ids{{display:inline;margin:0}} .ds-more-ids>summary{{display:inline;cursor:pointer;color:#0969da;font-size:12px}}
+.ds-list{{display:flex;flex-direction:column;gap:8px;margin-top:8px}}
+.ds-card{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;background:#fff;overflow-wrap:anywhere}}
+.ds-card-head{{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin-bottom:6px;font-size:13px}}
+.ds-summary{{color:#59636e;font-size:12px}} .ds-checks{{margin:0;padding-left:18px}} .ds-checks li{{margin:4px 0;font-size:13px;line-height:1.55}}
+.ds-cid{{color:#59636e;font-size:11px;margin-left:4px;background:#f6f8fa;padding:1px 4px;border-radius:4px}}
+.ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
 .queue-history{{overflow-wrap:anywhere}}
 @media (min-width:800px){{.queue-history{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}}}}
-small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
+small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}} details.fold-more>details{{margin-left:14px}}
 </style></head><body>
 <p><a href="/">← 全案件一覧へ戻る</a></p>
 <h1>{e(name)}</h1>
@@ -220,9 +230,9 @@ small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:an
 <section><h2>キューの最近の変化</h2>{queue_events.html_of(snap["queue_events"]) if snap.get("queue_events") else ""}</section>
 <section><h2>キューの調整</h2>{queue_advice.html_of(snap["queue_advice_panel"]) if snap.get("queue_advice_panel") else ""}</section>
 </div>
-<section><h2>仮完了・要確認</h2>{done_status_view.html_of(snap["done_status"]) if snap.get("done_status") else ""}</section>
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
+<section><h2>仮完了・要確認</h2>{done_status_view.html_of(snap["done_status"]) if snap.get("done_status") else ""}</section>
 </body></html>"""
 
 

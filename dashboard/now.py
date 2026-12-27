@@ -619,6 +619,10 @@ def snapshot(relay_dir, now=None):
             base_tag = '取り込み中（rebase・検証）'
         elif phase == 'merged':
             base_tag = '取り込み済み・後始末'
+        elif phase == 'intent_review':
+            base_tag = '意図レビュー中'
+        elif phase == 'finishing':
+            base_tag = '後始末中'
         else:
             base_tag = '作業中'
         log = verify_activity.newest_log(relay_dir, n) if item else None

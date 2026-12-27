@@ -28,10 +28,272 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
 import time
+
+INTENT_MAX_BYTES = 65536
+LANE_INTENT_FILES = ("intent.md", "intent_meta.json", "intent_review_result.json", "intent_review.log")
+TRASH_BIN = "/usr/bin/trash"
+
+
+def _fsync_dir(dir_path):
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _durable_write_bytes(dest_path, data_bytes, staging_dir=None, mode=0o600):
+    dest = pathlib.Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sdir = pathlib.Path(staging_dir) if staging_dir else dest.parent
+    sdir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(sdir), prefix=f".{dest.name}.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, dest)
+        _fsync_dir(dest.parent)
+    except Exception:
+        try:
+            fallback_trash = dest.parent / ".trash"
+            fallback_trash.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp_name, fallback_trash / f"{dest.name}.failed.{secrets.token_hex(4)}")
+        except OSError:
+            pass
+        raise
+
+
+def _new_event_id():
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{secrets.token_hex(4)}"
+
+
+def _trash_or_move(target_path, fallback_dir, label_prefix):
+    target = pathlib.Path(target_path)
+    if not target.exists() and not target.is_symlink():
+        return True
+    if os.path.isfile(TRASH_BIN) and os.access(TRASH_BIN, os.X_OK):
+        r = subprocess.run([TRASH_BIN, str(target)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode == 0 and not target.exists():
+            return True
+    fdir = pathlib.Path(fallback_dir)
+    fdir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dst = fdir / f"{label_prefix}.{ts}.{secrets.token_hex(4)}"
+    os.replace(target, dst)
+    _fsync_dir(fdir)
+    return True
+
+
+def _validate_intent_path(relay_dir, qid):
+    if not re.fullmatch(r"Q\d+", qid or ""):
+        return None, f"不正な項目番号：{qid!r}（Q数字のみ）"
+    intents_dir = (pathlib.Path(relay_dir) / "intents").resolve()
+    target = intents_dir / f"{qid}.md"
+    if target.is_symlink():
+        return None, f"意図ファイルに symlink は使えない：{target}"
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(intents_dir)
+    except (OSError, ValueError):
+        return None, f"意図ファイルパスが許可範囲外：{target}"
+    return target, ""
+
+
+def _read_and_validate_intent_bytes(raw_bytes):
+    if len(raw_bytes) > INTENT_MAX_BYTES:
+        return None, f"意図メモがサイズ上限（{INTENT_MAX_BYTES} バイト）を超えている（{len(raw_bytes)} バイト）"
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "意図メモは UTF-8 テキストである必要がある"
+    if not text.strip():
+        return None, "意図メモが空である"
+    return raw_bytes, ""
+
+
+def cmd_intent(argv):
+    if len(argv) < 2:
+        print("使い方：relay-ops intent <DIR> <set|show|remove> <Qnn> [--file <path>]", file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    sub = argv[1]
+    rest = argv[2:]
+    if sub == "set":
+        if not rest:
+            print("使い方：relay-ops intent <DIR> set <Qnn> [--file <path>]", file=sys.stderr)
+            return 2
+        qid = rest[0].strip()
+        file_path = None
+        i = 1
+        while i < len(rest):
+            if rest[i] == "--file" and i + 1 < len(rest):
+                file_path = rest[i + 1]
+                i += 2
+            else:
+                print(f"不明な引数：{rest[i]}", file=sys.stderr)
+                return 2
+        target, err = _validate_intent_path(d, qid)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
+        try:
+            if file_path is not None:
+                src = pathlib.Path(file_path)
+                if not src.is_file():
+                    print(f"意図ファイルが見つからない：{src}", file=sys.stderr)
+                    return 1
+                raw = src.read_bytes()
+            else:
+                raw = sys.stdin.buffer.read(INTENT_MAX_BYTES + 1)
+        except OSError as exc:
+            print(f"意図メモを読めない：{exc}", file=sys.stderr)
+            return 1
+        data_bytes, verr = _read_and_validate_intent_bytes(raw)
+        if verr:
+            print(verr, file=sys.stderr)
+            return 1
+        _durable_write_bytes(target, data_bytes, staging_dir=d / "intents" / ".staging")
+        print(f"{qid} の意図メモを保存した（{len(data_bytes)} バイト・hash={hashlib.sha256(data_bytes).hexdigest()[:16]}）")
+        return 0
+
+    if sub == "show":
+        if len(rest) != 1:
+            print("使い方：relay-ops intent <DIR> show <Qnn>", file=sys.stderr)
+            return 2
+        qid = rest[0].strip()
+        target, err = _validate_intent_path(d, qid)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
+        if not target.is_file():
+            print(f"{qid} の意図メモはない", file=sys.stderr)
+            return 1
+        sys.stdout.write(target.read_text(encoding="utf-8", errors="replace"))
+        return 0
+
+    if sub == "remove":
+        if len(rest) != 1:
+            print("使い方：relay-ops intent <DIR> remove <Qnn>", file=sys.stderr)
+            return 2
+        qid = rest[0].strip()
+        target, err = _validate_intent_path(d, qid)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
+        if not target.is_file():
+            print(f"{qid} の意図メモはない", file=sys.stderr)
+            return 1
+        _trash_or_move(target, d / "intents" / ".trash", f"{qid}.removed")
+        print(f"{qid} の意図メモを削除した")
+        return 0
+
+    print(f"不明な intent サブコマンド：{sub}", file=sys.stderr)
+    return 2
+
+
+def cmd_snapshot_lane_intent(argv):
+    """配布時に意図メモと設定スナップショット（dispatch_id, review_required 等）をレーンへ耐久固定する。"""
+    if len(argv) < 5:
+        return 2
+    d = pathlib.Path(argv[0])
+    lane_dir = pathlib.Path(argv[1])
+    item = argv[2].strip()
+    intent_review_enabled = argv[3].strip() != "0"
+    fallback_queue = argv[4].strip() == "1"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+
+    dispatch_id = _new_event_id()
+    is_qid = bool(re.fullmatch(r"Q\d+", item))
+    source = "none"
+    intent_hash = ""
+
+    if is_qid:
+        target, err = _validate_intent_path(d, item)
+        if not err and target is not None and target.is_file():
+            raw = target.read_bytes()
+            data_bytes, verr = _read_and_validate_intent_bytes(raw)
+            if verr:
+                print(f"配布時スナップショット失敗（{item}）：{verr}", file=sys.stderr)
+                return 1
+            _durable_write_bytes(lane_dir / "intent.md", data_bytes)
+            source = "intent_file"
+            intent_hash = hashlib.sha256(data_bytes).hexdigest()[:16]
+        elif fallback_queue:
+            source = "queue_line"
+
+    review_required = bool(intent_review_enabled and is_qid and source in ("intent_file", "queue_line"))
+    meta = {
+        "schema_version": 1,
+        "item": item,
+        "dispatch_id": dispatch_id,
+        "review_required": review_required,
+        "source": source,
+        "intent_hash": intent_hash,
+        "intent_review_enabled": intent_review_enabled,
+        "fallback_queue": fallback_queue,
+        "snapshotted_at": datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _durable_write_bytes(
+        lane_dir / "intent_meta.json",
+        (json.dumps(meta, ensure_ascii=False, indent=1) + "\n").encode("utf-8"),
+    )
+    return 0
+
+
+def cmd_archive_lane_intent(argv):
+    """レーン回収時に新規意図関連ファイルを prev_intent/<世代>/ へ os.replace 退避する（rm/unlink 不使用）。"""
+    if len(argv) < 1:
+        return 2
+    lane_dir = pathlib.Path(argv[0]).resolve()
+    if not lane_dir.is_dir():
+        return 0
+    extra_names = argv[1:]
+    names = list(LANE_INTENT_FILES) + [n for n in extra_names if n and "/" not in n and n not in ("..", ".")]
+    existing = []
+    for name in names:
+        p = lane_dir / name
+        if p.exists() or p.is_symlink():
+            try:
+                p.parent.resolve().relative_to(lane_dir)
+            except ValueError:
+                continue
+            existing.append((name, p))
+    if not existing:
+        return 0
+    prev_root = lane_dir / "prev_intent"
+    prev_root.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    gen_dir = prev_root / f"{ts}-{os.getpid()}-{secrets.token_hex(3)}"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    for name, p in existing:
+        os.replace(p, gen_dir / name)
+    _fsync_dir(gen_dir)
+
+    # 過去世代は直近 5 件を保持、超過分は /usr/bin/trash で整理（非 macOS で不在時は 20 件超で警告）
+    gens = sorted([c for c in prev_root.iterdir() if c.is_dir()], key=lambda x: x.name)
+    if len(gens) > 5:
+        old_gens = gens[:-5]
+        if os.path.isfile(TRASH_BIN) and os.access(TRASH_BIN, os.X_OK):
+            for og in old_gens:
+                subprocess.run([TRASH_BIN, str(og)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        elif len(gens) > 20:
+            print(
+                f"警告：{prev_root} の退避世代が {len(gens)} 件ある（/usr/bin/trash 不在のため手動整理してください）",
+                file=sys.stderr,
+            )
+    return 0
 
 
 def _now_epoch():
@@ -2217,6 +2479,36 @@ def cmd_merge_receipt(argv):
         _write_compat(rec)
         return 0
 
+    if action == "noop":
+        if len(argv) < 3:
+            return 2
+        repo = argv[2]
+        r_oid = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "main"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if r_oid.returncode != 0 or not r_oid.stdout.strip():
+            return 1
+        oid = r_oid.stdout.strip()
+        rec = {
+            "schema_version": 1,
+            "state": "committed",
+            "noop": True,
+            "base_oid": oid,
+            "head_oid": oid,
+            "commits": [],
+            "short_commits": [],
+        }
+        _durable_write_bytes(receipt_path, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+        _write_compat(rec)
+        return 0
+
+    if action == "is-noop-committed":
+        rec = _read_merge_receipt(lane_dir)
+        if rec and rec.get("state") == "committed" and rec.get("noop") is True:
+            return 0
+        return 1
+
     if action == "check":
         if len(argv) < 3:
             return 2
@@ -2269,7 +2561,23 @@ def cmd_finish_lane(argv):
     d = pathlib.Path(argv[0])
     lane_dir = pathlib.Path(argv[1])
     kind = argv[2]
-    memory_index = argv[3] if len(argv) > 3 else ""
+    memory_index = ""
+    cli_intent_review = None
+    cli_fallback_queue = None
+    pos = []
+    idx = 3
+    while idx < len(argv):
+        if argv[idx] == "--intent-review" and idx + 1 < len(argv):
+            cli_intent_review = argv[idx + 1].strip() != "0"
+            idx += 2
+        elif argv[idx] == "--intent-fallback-queue" and idx + 1 < len(argv):
+            cli_fallback_queue = argv[idx + 1].strip() == "1"
+            idx += 2
+        else:
+            pos.append(argv[idx])
+            idx += 1
+    if pos:
+        memory_index = pos[0]
 
     # 二重適用防止
     if read_text(lane_dir / "phase").strip() in ("reaped", "held"):
@@ -2306,6 +2614,26 @@ def cmd_finish_lane(argv):
         head_oid = receipt.get("head_oid") or None
         commits = receipt.get("commits") if isinstance(receipt.get("commits"), list) else []
 
+        intent_meta = None
+        mp = lane_dir / "intent_meta.json"
+        if mp.is_file():
+            try:
+                loaded_meta = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    intent_meta = loaded_meta
+            except (OSError, ValueError):
+                intent_meta = None
+
+        intent_review_result = None
+        irp = lane_dir / "intent_review_result.json"
+        if irp.is_file():
+            try:
+                loaded_ir = json.loads(irp.read_text(encoding="utf-8"))
+                if isinstance(loaded_ir, dict) and isinstance(loaded_ir.get("status"), str):
+                    intent_review_result = loaded_ir
+            except (OSError, ValueError):
+                intent_review_result = None
+
         # Q? プレースホルダの解決結果も初回に確定してジャーナルへ固定し、再実行時の別番号再採番を防ぐ
         q_init = read_text(q_path)
         bump_to = None
@@ -2331,6 +2659,8 @@ def cmd_finish_lane(argv):
             "base_oid": base_oid,
             "head_oid": head_oid,
             "commits": commits,
+            "intent_meta": intent_meta,
+            "intent_review_result": intent_review_result,
             "bump_next_q_to": bump_to,
             "steps": {
                 "handover": False,
@@ -2458,18 +2788,90 @@ def cmd_finish_lane(argv):
                 dec_lines = [l.strip() for l in raw_dec.splitlines() if l.strip()]
                 st_tail = [l.rstrip() for l in state_text.splitlines()[1:] if l.strip()]
                 commits = fstate.get("commits") or []
-                comp_src = json.dumps([commits, norm_done_line], ensure_ascii=False)
-                comp_id = f"{item}:{sha256_text(comp_src)[:16]}"
+                content_src = json.dumps([commits, norm_done_line], ensure_ascii=False)
+                content_hash = sha256_text(content_src)[:16]
+                imeta = fstate.get("intent_meta") if isinstance(fstate.get("intent_meta"), dict) else None
+                dispatch_id = str(imeta.get("dispatch_id") or "").strip() if imeta else ""
+                if dispatch_id:
+                    comp_src = json.dumps([dispatch_id, commits, norm_done_line], ensure_ascii=False)
+                    comp_id = f"{item}:{sha256_text(comp_src)[:16]}"
+                else:
+                    comp_id = f"{item}:{content_hash}"
+
+                # A-01 クラッシュ補完：レビュー対象なのに結果未生成なら自動で status="error" を合成
+                ir_payload = fstate.get("intent_review_result")
+                if not (isinstance(ir_payload, dict) and isinstance(ir_payload.get("status"), str)):
+                    now_ts = datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y-%m-%d %H:%M:%S")
+                    if imeta is not None:
+                        rev_req = bool(imeta.get("review_required"))
+                        rev_enabled = bool(imeta.get("intent_review_enabled", True))
+                        ir_src = str(imeta.get("source") or "none")
+                        ir_hash = str(imeta.get("intent_hash") or "")
+                    else:
+                        rev_enabled = True if cli_intent_review is None else bool(cli_intent_review)
+                        fb_q = False if cli_fallback_queue is None else bool(cli_fallback_queue)
+                        has_lane_intent = (lane_dir / "intent.md").is_file()
+                        ir_src = "intent_file" if has_lane_intent else ("queue_line" if fb_q else "none")
+                        ir_hash = ""
+                        if has_lane_intent:
+                            try:
+                                ir_hash = hashlib.sha256((lane_dir / "intent.md").read_bytes()).hexdigest()[:16]
+                            except OSError:
+                                ir_hash = ""
+                        rev_req = bool(rev_enabled and ir_src in ("intent_file", "queue_line"))
+                    if rev_req:
+                        ir_payload = {
+                            "schema_version": 1,
+                            "review_id": _new_event_id(),
+                            "item": item,
+                            "status": "error",
+                            "source": ir_src,
+                            "intent_hash": ir_hash,
+                            "reviewed_at": now_ts,
+                            "backend": "",
+                            "model": "",
+                            "base_oid": fstate.get("base_oid") or "",
+                            "head_oid": fstate.get("head_oid") or "",
+                            "summary": "",
+                            "findings_count": 0,
+                            "findings": [],
+                            "error": "意図レビューが中断された（クラッシュまたはすぐ停止）— done-status review で再実行可",
+                            "error_code": "interrupted",
+                            "diff_truncated": False,
+                        }
+                    else:
+                        ir_payload = {
+                            "schema_version": 1,
+                            "review_id": "",
+                            "item": item,
+                            "status": "skipped_disabled" if not rev_enabled else "skipped_no_intent",
+                            "source": "none",
+                            "intent_hash": "",
+                            "reviewed_at": now_ts,
+                            "backend": "",
+                            "model": "",
+                            "base_oid": fstate.get("base_oid") or "",
+                            "head_oid": fstate.get("head_oid") or "",
+                            "summary": "",
+                            "findings_count": 0,
+                            "findings": [],
+                            "error": "",
+                            "error_code": "",
+                            "diff_truncated": False,
+                        }
+
                 fstate["done_payload"] = {
                     "recorded": True,
                     "item": item,
                     "completion_id": comp_id,
+                    "content_hash": content_hash,
                     "done_line": norm_done_line,
                     "decisions": dec_lines,
                     "state_tail": st_tail,
                     "base_oid": fstate.get("base_oid"),
                     "head_oid": fstate.get("head_oid"),
                     "commits": commits,
+                    "intent_review": ir_payload,
                 }
             else:
                 fstate["done_payload"] = {"recorded": False}
@@ -2901,11 +3303,13 @@ def reserved_lane_q_ids(d):
 
 
 def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
-    usage = '使い方：queue-edit insert --top|--after Qnn [--exclusive <名前|Qnn>]... [--barrier] "<行>"'
+    usage = '使い方：queue-edit insert --top|--after Qnn [--exclusive <名前|Qnn>]... [--barrier] [--intent-file <path>|--intent-stdin] "<行>"'
     mode = None
     target_id = None
     exclusives = []
     add_barrier = False
+    intent_file = None
+    intent_stdin = False
     positional = []
     i = 0
     while i < len(args):
@@ -2938,6 +3342,18 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         elif tok == "--barrier":
             add_barrier = True
             i += 1
+        elif tok == "--intent-file":
+            if i + 1 >= len(args) or intent_file is not None or intent_stdin:
+                print(usage, file=sys.stderr)
+                return 2
+            intent_file = args[i + 1]
+            i += 2
+        elif tok == "--intent-stdin":
+            if intent_file is not None or intent_stdin:
+                print(usage, file=sys.stderr)
+                return 2
+            intent_stdin = True
+            i += 1
         else:
             positional.append(tok)
             i += 1
@@ -2946,6 +3362,25 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         print(usage, file=sys.stderr)
         return 2
     raw_line = positional[0]
+
+    intent_bytes = None
+    if intent_file is not None or intent_stdin:
+        try:
+            if intent_file is not None:
+                src = pathlib.Path(intent_file)
+                if not src.is_file():
+                    print(f"意図ファイルが見つからない：{src}", file=sys.stderr)
+                    return 1
+                raw_ib = src.read_bytes()
+            else:
+                raw_ib = sys.stdin.buffer.read(INTENT_MAX_BYTES + 1)
+        except OSError as exc:
+            print(f"意図メモを読めない：{exc}", file=sys.stderr)
+            return 1
+        intent_bytes, ierr = _read_and_validate_intent_bytes(raw_ib)
+        if ierr:
+            print(f"挿入できない意図メモ：{ierr}", file=sys.stderr)
+            return 1
 
     extra_tags = []
     if add_barrier:
@@ -3037,7 +3472,36 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
         raise
 
+    placed_intent_path = None
+    inserted_qid = assigned_id or (m_explicit.group(1) if m_explicit else "")
+    if intent_bytes is not None:
+        if not re.fullmatch(r"Q\d+", inserted_qid or ""):
+            _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+            print("意図メモを付ける行には Q? または Q数字 の項目番号が必要", file=sys.stderr)
+            return 1
+        ip, iperr = _validate_intent_path(d, inserted_qid)
+        if iperr:
+            _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+            print(iperr, file=sys.stderr)
+            return 1
+        if ip.exists():
+            _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+            print(f"{inserted_qid} の意図メモが既に存在するため挿入を中止した（上書き防止）", file=sys.stderr)
+            return 1
+        try:
+            _durable_write_bytes(ip, intent_bytes, staging_dir=d / "intents" / ".staging")
+            placed_intent_path = ip
+        except OSError as exc:
+            _cleanup_queue_edit_files(edit_path, base_path, sha_path)
+            print(f"意図メモの耐久保存に失敗したため queue.md を更新しなかった：{exc}", file=sys.stderr)
+            return 1
+
     rc = _queue_edit_end(q_path, edit_path, base_path, sha_path)
+    if rc != 0 and placed_intent_path is not None and placed_intent_path.exists():
+        try:
+            _trash_or_move(placed_intent_path, d / "intents" / ".trash", f"{inserted_qid}.rollback")
+        except OSError as exc:
+            print(f"警告：queue 更新失敗後の意図メモロールバックに失敗した：{exc}", file=sys.stderr)
     if rc == 3:
         ref = save_rejected(d, "insert", [("行", raw_line), ("指定", " ".join(args))])
         _cleanup_queue_edit_files(edit_path, base_path, sha_path)
@@ -3146,6 +3610,9 @@ def main(argv):
         "finish-lane": cmd_finish_lane,
         "merge-receipt": cmd_merge_receipt,
         "mark-done-recorded": cmd_mark_done_recorded,
+        "intent": cmd_intent,
+        "snapshot-lane-intent": cmd_snapshot_lane_intent,
+        "archive-lane-intent": cmd_archive_lane_intent,
         "item-in-todo": cmd_item_in_todo,
         "classify-failure": cmd_classify_failure,
         "write-state": cmd_write_state,

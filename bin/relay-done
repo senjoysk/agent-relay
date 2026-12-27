@@ -33,6 +33,252 @@ HEARING_REF_RE = re.compile(r'(?<![A-Za-z0-9_])#(\d+)\b')
 PROVISIONAL_MARK_RE = re.compile(r'【仮[^】]*】')
 RESERVED_PREFIXES = ('PUBLISH', 'CHECK')
 RESERVED_LINE_RE = re.compile(r'^(PUBLISH|CHECK)\s*[:：]\s*(.+)$')
+OID_RE = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
+REVIEW_ID_RE = re.compile(r'^[A-Za-z0-9._\-]{1,64}$')
+MAX_REPORT_BYTES = 128 * 1024
+SEVERITY_LABELS = {
+    'mismatch': '不一致',
+    'missing': '未実装',
+    'unintended': '意図外変更',
+    'note': '補足',
+}
+
+
+def _fsync_dir(dir_path):
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _save_immutable_report(relay_dir, qid, review_obj):
+    """不変レポートを intents/reviews/<Qnn>.<review_id>.json へ回復可能に保存する（R-02）。
+    返り値: (rel_path, err_msg)"""
+    review_id = str(review_obj.get('review_id') or '').strip()
+    if not review_id or not REVIEW_ID_RE.match(review_id):
+        return '', ''
+    reviews_dir = (Path(relay_dir) / 'intents' / 'reviews').resolve()
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    dest = reviews_dir / f'{qid}.{review_id}.json'
+    if dest.is_symlink():
+        return '', f'レポート保存先が symlink のため拒否した：{dest}'
+    raw = (json.dumps(review_obj, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    if len(raw) > MAX_REPORT_BYTES:
+        trimmed = dict(review_obj)
+        trimmed['findings'] = list(review_obj.get('findings') or [])[:5]
+        raw = (json.dumps(trimmed, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    new_sha = hashlib.sha256(raw).hexdigest()
+    if dest.exists():
+        try:
+            existing_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+        except OSError as exc:
+            return '', f'既存レポート読取失敗：{exc}'
+        if existing_sha == new_sha:
+            return f'intents/reviews/{qid}.{review_id}.json', ''
+        return '', f'同一 review_id の別内容レポートが既に存在するため上書きを拒否した：{dest.name}'
+    fd, tmp_name = tempfile.mkstemp(dir=str(reviews_dir), prefix=f'.tmp.{qid}.{review_id}.', suffix='.json')
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest)
+        _fsync_dir(reviews_dir)
+    except Exception as exc:
+        try:
+            trash_dir = Path(relay_dir) / 'intents' / '.trash'
+            trash_dir.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp_name, trash_dir / f'{qid}.{review_id}.failed.json')
+        except OSError:
+            pass
+        return '', f'レポート保存失敗：{exc}'
+    return f'intents/reviews/{qid}.{review_id}.json', ''
+
+
+def _read_report_safely(relay_dir, rel_path):
+    """show 表示用に report_path を安全検証して読み取る（R-01）。返り値: (obj_or_None, warn_msg)"""
+    if not rel_path:
+        return None, ''
+    reviews_dir = (Path(relay_dir) / 'intents' / 'reviews').resolve()
+    cand = Path(relay_dir) / rel_path
+    if cand.is_symlink():
+        return None, f'警告：report_path が symlink のため読取を拒否した（{rel_path}）'
+    try:
+        resolved = cand.resolve()
+        resolved.relative_to(reviews_dir)
+    except (OSError, ValueError):
+        return None, f'警告：report_path が許可ディレクトリ外のため読取を拒否した（{rel_path}）'
+    if not resolved.is_file():
+        return None, f'警告：詳細レポートが見つからない（{rel_path}）'
+    try:
+        raw = resolved.read_bytes()
+    except OSError as exc:
+        return None, f'警告：詳細レポートを読めない（{type(exc).__name__}）'
+    if len(raw) > MAX_REPORT_BYTES:
+        return None, f'警告：詳細レポートがサイズ上限超過のため読取を省略した（{len(raw)} バイト）'
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, f'警告：詳細レポートの JSON 解析に失敗した（{type(exc).__name__}）'
+    if not isinstance(obj, dict):
+        return None, '警告：詳細レポートのルートが JSON オブジェクトではない'
+    return obj, ''
+
+
+def _build_intent_review_meta(review_obj, review_gen, report_path):
+    status = str(review_obj.get('status') or 'error')
+    findings = review_obj.get('findings') or []
+    major_cnt = sum(
+        1 for f in findings
+        if isinstance(f, dict) and f.get('severity') in ('mismatch', 'missing', 'unintended')
+    )
+    if 'findings_count' in review_obj and isinstance(review_obj['findings_count'], int):
+        major_cnt = max(0, review_obj['findings_count'])
+    return {
+        'review_id': dsv.clean_text(review_obj.get('review_id') or '', 64),
+        'review_generation': int(review_gen),
+        'status': status,
+        'source': dsv.clean_text(review_obj.get('source') or 'none', 32),
+        'intent_hash': dsv.clean_text(review_obj.get('intent_hash') or '', 32),
+        'reviewed_at': dsv.clean_text(review_obj.get('reviewed_at') or _now_str(), 32),
+        'backend': dsv.clean_text(review_obj.get('backend') or '', 32),
+        'model': dsv.clean_text(review_obj.get('model') or '', 80),
+        'base_oid': dsv.clean_text(review_obj.get('base_oid') or '', 64),
+        'head_oid': dsv.clean_text(review_obj.get('head_oid') or '', 64),
+        'summary': dsv.clean_text(review_obj.get('summary') or '', 400),
+        'findings_count': major_cnt,
+        'error': dsv.clean_text(review_obj.get('error') or '', 300),
+        'report_path': report_path,
+    }
+
+
+def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str):
+    """意図レビュー結果を checks 配列へ反映する（手動 resolved / linked は絶対に壊さない）。"""
+    status = str(review_obj.get('status') or 'error')
+    checks = rec.setdefault('checks', [])
+    seq = int(rec.get('next_check_seq') or (len(checks) + 1))
+    backend = dsv.clean_text(review_obj.get('backend') or 'intent_review', 32)
+    src = f'intent_review:{backend}' if backend else 'intent_review'
+
+    def _auto_resolve_open(kinds, note_msg):
+        for c in checks:
+            if c.get('state') == 'open' and c.get('kind') in kinds:
+                c['state'] = 'resolved'
+                c['resolved_at'] = now_str
+                c['resolved_by'] = 'intent_review'
+                if note_msg and not c.get('note'):
+                    c['note'] = note_msg
+
+    if status == 'ok':
+        _auto_resolve_open(('intent_review_error', 'intent_mismatch'), '意図レビュー OK')
+    elif status == 'needs_fix':
+        _auto_resolve_open(('intent_review_error',), '再レビューで判定確定')
+        findings = [
+            f for f in (review_obj.get('findings') or [])
+            if isinstance(f, dict) and f.get('severity') in ('mismatch', 'missing', 'unintended')
+        ]
+        if not findings:
+            findings = [{
+                'severity': 'mismatch',
+                'title': review_obj.get('summary') or '意図との不一致を検出',
+                'expected': '',
+                'actual': '',
+                'location': '',
+            }]
+        known_fps = {c.get('fingerprint') for c in checks}
+        emit_list = findings[:10]
+        overflow = len(findings) - len(emit_list)
+        for f in emit_list:
+            sev = str(f.get('severity') or 'mismatch')
+            title = dsv.clean_text(f.get('title') or '意図ズレ', 120)
+            exp = dsv.clean_text(f.get('expected') or '', 100)
+            act = dsv.clean_text(f.get('actual') or '', 100)
+            loc = dsv.clean_text(f.get('location') or '', 120)
+            fp = f'intent_mismatch:{completion_id}:{_sha16(f"{sev}|{title}|{loc}")}'
+            if fp in known_fps:
+                continue
+            sev_lbl = SEVERITY_LABELS.get(sev, sev)
+            detail_parts = []
+            if exp:
+                detail_parts.append(f'期待：{exp}')
+            if act:
+                detail_parts.append(f'実際：{act}')
+            if loc:
+                detail_parts.append(loc)
+            tail = f'（{" / ".join(detail_parts)}）' if detail_parts else ''
+            text = dsv.clean_text(f'[{sev_lbl}] {title}{tail}')
+            checks.append({
+                'id': f'C{seq}',
+                'fingerprint': fp,
+                'completion_id': completion_id,
+                'kind': 'intent_mismatch',
+                'source': src,
+                'hearing_ids': [],
+                'text': text,
+                'state': 'open',
+                'linked_item': None,
+                'note': '',
+                'created_at': now_str,
+                'resolved_at': None,
+                'resolved_by': None,
+            })
+            seq += 1
+            known_fps.add(fp)
+        if overflow > 0:
+            fp_ov = f'intent_mismatch_overflow:{completion_id}:g{new_gen}'
+            if fp_ov not in known_fps:
+                checks.append({
+                    'id': f'C{seq}',
+                    'fingerprint': fp_ov,
+                    'completion_id': completion_id,
+                    'kind': 'intent_mismatch',
+                    'source': src,
+                    'hearing_ids': [],
+                    'text': dsv.clean_text(f'ほか意図ズレ {overflow}件（詳細は done-status show で確認）'),
+                    'state': 'open',
+                    'linked_item': None,
+                    'note': '',
+                    'created_at': now_str,
+                    'resolved_at': None,
+                    'resolved_by': None,
+                })
+                seq += 1
+    elif status in ('unclear', 'error'):
+        err_msg = dsv.clean_text(review_obj.get('error') or review_obj.get('summary') or '詳細不明', 140)
+        label = f'意図レビュー判断保留：{err_msg}' if status == 'unclear' else f'意図レビュー失敗（再実行可）：{err_msg}'
+        text = dsv.clean_text(label)
+        open_err = next((c for c in checks if c.get('kind') == 'intent_review_error' and c.get('state') == 'open'), None)
+        if open_err is not None:
+            open_err['text'] = text
+            open_err['source'] = src
+        else:
+            base_fp = f'intent_review_error:{completion_id}'
+            has_linked = any(c.get('fingerprint') == base_fp and c.get('state') == 'linked' for c in checks)
+            if not has_linked:
+                used_fps = {c.get('fingerprint') for c in checks}
+                fp = base_fp if base_fp not in used_fps else f'{base_fp}:g{new_gen}'
+                checks.append({
+                    'id': f'C{seq}',
+                    'fingerprint': fp,
+                    'completion_id': completion_id,
+                    'kind': 'intent_review_error',
+                    'source': src,
+                    'hearing_ids': [],
+                    'text': text,
+                    'state': 'open',
+                    'linked_item': None,
+                    'note': '',
+                    'created_at': now_str,
+                    'resolved_at': None,
+                    'resolved_by': None,
+                })
+                seq += 1
+    rec['next_check_seq'] = seq
 
 
 def _now_str():
@@ -219,7 +465,7 @@ def _detect_hearing_additions(relay_dir, repo, base_oid, head_oid):
     return out
 
 
-def _detect_checks(relay_dir, repo, payload, provisional_diff_paths=''):
+def _detect_checks(relay_dir, repo, payload, provisional_diff_paths='', check_summary_regex='', check_ignore_regex=''):
     """payload（done_payload）と repo から 3 条件のチェック候補を機械検出する。"""
     detected = []
     decision_hids = set()
@@ -250,6 +496,9 @@ def _detect_checks(relay_dir, repo, payload, provisional_diff_paths=''):
     detected.extend(_detect_hearing_additions(relay_dir, repo, base_oid, head_oid))
 
     # 3. 監督依頼・未確認（state 2行目以降の予約 prefix PUBLISH: / CHECK: のみ）
+    # PUBLISH: は手順が明確で要修正ではない運用タスク（operational_task）、
+    # CHECK: は確認結果しだいで修正になり得る要確認事項（manual_check）として分離する。
+    has_state_check = False
     for raw in payload.get('state_tail') or []:
         s = str(raw or '').strip()
         m = RESERVED_LINE_RE.match(s)
@@ -257,13 +506,44 @@ def _detect_checks(relay_dir, repo, payload, provisional_diff_paths=''):
             continue
         prefix = m.group(1)
         body = dsv.clean_text(f'{prefix}: {m.group(2).strip()}')
+        kind = 'operational_task' if prefix == 'PUBLISH' else 'manual_check'
+        if prefix == 'CHECK':
+            has_state_check = True
         detected.append({
             'fingerprint': f'state_prefix:{prefix}:{_sha16(body)}',
-            'kind': 'manual_check',
+            'kind': kind,
             'source': f'state:{prefix}',
-            'hearing_ids': _extract_hearing_ids(body),
+            'hearing_ids': [] if kind == 'operational_task' else _extract_hearing_ids(body),
             'text': body,
         })
+
+    # 3b. CHECK: 書き忘れ補助検出（opt-in：DONE_CHECK_SUMMARY_REGEX が指定され、state:CHECK が 0 件のときのみ）
+    if not has_state_check and check_summary_regex:
+        done_line = str(payload.get('done_line') or '')
+        try:
+            m_sum = re.search(check_summary_regex, done_line)
+        except re.error as exc:
+            print(f'警告：DONE_CHECK_SUMMARY_REGEX の正規表現が不正なため無視した（{exc}）', file=sys.stderr)
+            m_sum = None
+        if m_sum:
+            captured = m_sum.group(1) if m_sum.lastindex else m_sum.group(0)
+            captured = dsv.clean_text(captured)
+            ignored = False
+            if captured and check_ignore_regex:
+                try:
+                    if re.search(check_ignore_regex, captured):
+                        ignored = True
+                except re.error as exc:
+                    print(f'警告：DONE_CHECK_IGNORE_REGEX の正規表現が不正なため無視した（{exc}）', file=sys.stderr)
+            if captured and not ignored:
+                body = dsv.clean_text(f'CHECK: {captured}')
+                detected.append({
+                    'fingerprint': f'done_line_fallback:{_sha16(body)}',
+                    'kind': 'manual_check',
+                    'source': 'done_line:fallback',
+                    'hearing_ids': _extract_hearing_ids(body),
+                    'text': body,
+                })
 
     return detected
 
@@ -356,26 +636,35 @@ def _has_cycle(items, origin_id, target_id):
     return False
 
 
-def _select_target_check(rec, check_id, allowed_states, allow_all=False, all_flag=False):
-    """対象チェックを選ぶ。エラー時は (None, error_msg)。"""
+def _select_target_check(rec, check_id, allowed_states, allow_all=False, all_flag=False, include_tasks=False):
+    """対象チェックを選ぶ。エラー時は (None, error_msg)。
+    check_id が明示されたときは運用タスクも選択できるが、省略時・--all 時は既定で要確認チェックのみ対象。"""
     checks = rec.get('checks') or []
-    candidates = [c for c in checks if c.get('state') in allowed_states]
+    if check_id:
+        for c in checks:
+            if c['id'] == check_id:
+                if c['state'] not in allowed_states:
+                    return None, f'{check_id} の状態は {c["state"]} のため操作できない'
+                if not include_tasks and dsv.is_operational_task(c):
+                    return None, f'{check_id} は運用タスクのためこの操作は使えない（resolve-tasks を使用）'
+                return [c], ''
+        return None, f'{check_id} が見つからない（利用可能：{", ".join(c["id"] for c in checks) or "なし"}）'
+    candidates = [
+        c for c in checks
+        if c.get('state') in allowed_states and (include_tasks or not dsv.is_operational_task(c))
+    ]
     if all_flag:
         if not allow_all:
             return None, '--all はこの操作では使えない'
         if not candidates:
             return None, '対象の未解決チェックがない'
         return candidates, ''
-    if check_id:
-        for c in checks:
-            if c['id'] == check_id:
-                if c['state'] not in allowed_states:
-                    return None, f'{check_id} の状態は {c["state"]} のため操作できない'
-                return [c], ''
-        return None, f'{check_id} が見つからない（利用可能：{", ".join(c["id"] for c in checks) or "なし"}）'
     if len(candidates) == 1:
         return [candidates[0]], ''
     if len(candidates) == 0:
+        has_open_tasks = any(c.get('state') in allowed_states and dsv.is_operational_task(c) for c in checks)
+        if has_open_tasks:
+            return None, '対象の要確認チェックがない（運用タスクの消化は resolve-tasks または C番号指定）'
         return None, '対象のチェックがない'
     cand_desc = ', '.join(f'{c["id"]}({c["text"][:30]})' for c in candidates)
     hint = '（--all または C番号を指定）' if allow_all else '（C番号を指定）'
@@ -410,7 +699,14 @@ def cmd_record(args):
     before_statuses = _snapshot_statuses(data)
     now_str = _now_str()
     diff_paths = args.provisional_diff_paths or os.environ.get('DONE_PROVISIONAL_DIFF_PATHS', '')
-    detected = _detect_checks(relay_dir, args.repo, payload, provisional_diff_paths=diff_paths)
+    sum_regex = getattr(args, 'check_summary_regex', '') or os.environ.get('DONE_CHECK_SUMMARY_REGEX', '')
+    ign_regex = getattr(args, 'check_ignore_regex', '') or os.environ.get('DONE_CHECK_IGNORE_REGEX', '')
+    detected = _detect_checks(
+        relay_dir, args.repo, payload,
+        provisional_diff_paths=diff_paths,
+        check_summary_regex=sum_regex,
+        check_ignore_regex=ign_regex,
+    )
 
     items = data['items']
     existing = items.get(qid)
@@ -418,7 +714,10 @@ def cmd_record(args):
     base_oid = payload.get('base_oid') or None
     head_oid = payload.get('head_oid') or None
     commits = [str(x) for x in (payload.get('commits') or []) if str(x)]
+    content_hash = str(payload.get('content_hash') or '').strip() or None
+    ir_obj = payload.get('intent_review') if isinstance(payload.get('intent_review'), dict) else None
 
+    apply_ir = False
     if existing is None:
         checks = []
         seq = 1
@@ -450,6 +749,9 @@ def cmd_record(args):
             'next_check_seq': seq,
             'checks': checks,
         }
+        if content_hash:
+            items[qid]['content_hash'] = content_hash
+        apply_ir = ir_obj is not None
     else:
         same_event = existing.get('completion_id') == completion_id
         checks = existing.setdefault('checks', [])
@@ -481,15 +783,20 @@ def cmd_record(args):
                 })
                 seq += 1
                 known_fps.add(d['fingerprint'])
+            # A-05 巻き戻し防止：既に intent_review（review_generation >= 1）があれば絶対に上書きしない
+            cur_ir = existing.get('intent_review')
+            cur_gen = int(cur_ir.get('review_generation') or 0) if isinstance(cur_ir, dict) else 0
+            apply_ir = (ir_obj is not None) and (cur_gen < 1)
         else:
             # 異なる completion_id（再投入・再完了）：新しい完了イベントの確認事項として新規 check を open で追加
-            # （同一 completion_id 内重複は防ぎつつ、過去イベントで resolved だった同 fingerprint も見逃さない）
             existing['origin'] = 'finish'
             existing['completion_id'] = completion_id
             existing['finished_at'] = now_str
             existing['base_oid'] = base_oid
             existing['head_oid'] = head_oid
             existing['commits'] = commits
+            if content_hash:
+                existing['content_hash'] = content_hash
             if summary:
                 existing['summary'] = summary
             added_this_event = set()
@@ -513,7 +820,16 @@ def cmd_record(args):
                 })
                 seq += 1
                 added_this_event.add(d['fingerprint'])
+            apply_ir = ir_obj is not None
         existing['next_check_seq'] = seq
+
+    if apply_ir and ir_obj is not None:
+        rel_report, rep_err = _save_immutable_report(relay_dir, qid, ir_obj)
+        if rep_err:
+            print(f'エラー：{rep_err}', file=sys.stderr)
+            return 1
+        items[qid]['intent_review'] = _build_intent_review_meta(ir_obj, 1, rel_report)
+        _apply_intent_review_checks(items[qid], completion_id, ir_obj, 1, now_str)
 
     fwd, rev = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
@@ -523,10 +839,16 @@ def cmd_record(args):
         except Exception:
             pass
     st_after = dsv.derive_status(items[qid])
-    open_n = sum(1 for c in items[qid]['checks'] if c['state'] != 'resolved')
+    open_n = sum(1 for c in items[qid]['checks'] if not dsv.is_operational_task(c) and c['state'] != 'resolved')
+    task_n = sum(1 for c in items[qid]['checks'] if dsv.is_operational_task(c) and c['state'] != 'resolved')
     msg = f'{qid}: {st_after}'
+    notes_tail = []
     if open_n:
-        msg += f'（要確認 {open_n}件）'
+        notes_tail.append(f'要確認 {open_n}件')
+    if task_n:
+        notes_tail.append(f'運用タスク {task_n}件')
+    if notes_tail:
+        msg += f'（{"・".join(notes_tail)}）'
     if fwd:
         msg += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
     if rev:
@@ -550,20 +872,40 @@ def cmd_list(args):
         print(json.dumps(view, ensure_ascii=False, indent=2))
         return 0
     rows = view['all_items'] if args.all else view['items']
-    if not rows:
+    tasks = view.get('tasks') or []
+    if not rows and not tasks:
         label = '記録なし' if view['state'] == 'missing' else '仮完了・要確認なし'
         print(label)
         return 0
+    if tasks:
+        print('[運用タスク（公開・反映 ToDo）]')
+        for t in tasks:
+            qids = '・'.join(x['id'] for x in t['items'])
+            gate_parts = []
+            if t.get('ready_count'):
+                gate_parts.append(f'公開可能 {t["ready_count"]}件')
+            if t.get('blocked_count'):
+                gate_parts.append(f'先にチェック {t["blocked_count"]}件')
+            gate_s = f'（{"・".join(gate_parts)}）' if gate_parts else ''
+            print(f"  - [{t['prefix_label']}] {t['label']}{gate_s}（対象 {t['count']}件：{qids}）")
+    if not rows:
+        print('仮完了・要確認なし')
+        return 0
     for it in rows:
         st_label = '仮完了' if it['status'] == 'provisional' else '正式完了'
-        print(f"{it['id']} [{st_label}]（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
+        ir = it.get('intent_review')
+        ir_tag = f" [{ir['badge_label']}]" if isinstance(ir, dict) and ir.get('badge_label') else ''
+        print(f"{it['id']} [{st_label}]{ir_tag}（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
         for c in it['checks']:
             if not args.all and c['state'] == 'resolved':
                 continue
             h_desc = ''
             if c['hearings']:
                 h_desc = ' [' + ', '.join(f"#{h['number']}:{h['raw_state']}" for h in c['hearings']) + ']'
-            print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}{h_desc} {c['text']}")
+            print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}{h_desc} {c['display_text']}")
+        if args.all:
+            for t in it.get('tasks') or []:
+                print(f"  - {t['id']} [{t['kind_label']}] {t['badge_label']} {t['text']}")
     return 0
 
 
@@ -591,11 +933,41 @@ def cmd_show(args):
     print(f"  要約：{target['summary']}")
     if target['commits']:
         print(f"  コミット：{' '.join(c[:8] for c in target['commits'])}")
+    ir = target.get('intent_review')
+    if isinstance(ir, dict):
+        print(
+            f"  意図レビュー：{ir['status']}（世代={ir['review_generation']}・"
+            f"source={ir['source'] or '-'}・backend={ir['backend'] or '-'}"
+            f"{'/' + ir['model'] if ir['model'] else ''}・{ir['reviewed_at'] or '-'}）"
+        )
+        if ir['summary']:
+            print(f"    総評：{ir['summary']}")
+        if ir['error']:
+            print(f"    エラー：{ir['error']}")
+        if ir['report_path']:
+            rep, warn = _read_report_safely(relay_dir, ir['report_path'])
+            if warn:
+                print(f"    {warn}")
+            elif rep and isinstance(rep.get('findings'), list) and rep['findings']:
+                print(f"    指摘詳細（{len(rep['findings'])}件）：")
+                for f in rep['findings']:
+                    if not isinstance(f, dict):
+                        continue
+                    sev = SEVERITY_LABELS.get(f.get('severity'), str(f.get('severity') or ''))
+                    title = dsv.clean_text(f.get('title') or '', 120)
+                    loc = dsv.clean_text(f.get('location') or '', 120)
+                    exp = dsv.clean_text(f.get('expected') or '', 200)
+                    act = dsv.clean_text(f.get('actual') or '', 200)
+                    print(f"      - [{sev}] {title}{f'（{loc}）' if loc else ''}")
+                    if exp:
+                        print(f"        期待：{exp}")
+                    if act:
+                        print(f"        実際：{act}")
     if not target['checks']:
-        print('  チェック：なし')
+        print('  要確認チェック：なし')
     for c in target['checks']:
         print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}（source={c['source']}）")
-        print(f"    内容：{c['text']}")
+        print(f"    内容：{c['display_text']}")
         if c['hearings']:
             for h in c['hearings']:
                 q = f"（{h['question']}）" if h['question'] else ''
@@ -606,6 +978,14 @@ def cmd_show(args):
             print(f"    メモ：{c['note']}")
         if c['resolved_at']:
             print(f"    解消：{c['resolved_at']}（by={c['resolved_by']}）")
+    if target.get('tasks'):
+        print('  運用タスク：')
+        for t in target['tasks']:
+            print(f"  - {t['id']} [{t['badge_label']}] {t['text']}（{t['state']}）")
+            if t['note']:
+                print(f"    メモ：{t['note']}")
+            if t['resolved_at']:
+                print(f"    消化：{t['resolved_at']}（by={t['resolved_by']}）")
     return 0
 
 
@@ -629,7 +1009,9 @@ def cmd_resolve(args):
         note_parts.extend(args.note)
     note = dsv.clean_text(' '.join(note_parts))
 
-    selected, err = _select_target_check(rec, check_id, ('open', 'linked'), allow_all=True, all_flag=args.all)
+    selected, err = _select_target_check(
+        rec, check_id, ('open', 'linked'), allow_all=True, all_flag=args.all, include_tasks=bool(check_id)
+    )
     if err:
         print(f'エラー：{err}', file=sys.stderr)
         return 1
@@ -649,6 +1031,221 @@ def cmd_resolve(args):
     if fwd:
         out += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
     print(out)
+    return 0
+
+
+def cmd_apply_review(args):
+    """手動／再実行した意図レビュー結果を厳格 CAS 付きで台帳へ反映する（ロック保持下）。"""
+    relay_dir = Path(args.dir)
+    qid = args.item.strip()
+    if not dsv.QID_RE.match(qid):
+        print(f'エラー：不正な項目番号：{qid}', file=sys.stderr)
+        return 2
+    try:
+        review_obj = json.loads(Path(args.result_json).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        print(f'エラー：レビュー結果 JSON を読めない（{exc}）', file=sys.stderr)
+        return 1
+    if not isinstance(review_obj, dict) or not isinstance(review_obj.get('status'), str):
+        print('エラー：レビュー結果 JSON の形式が不正', file=sys.stderr)
+        return 1
+
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+    rec = data['items'].get(qid)
+    if not rec:
+        print(f'エラー：{qid} は完了ステータス台帳にない', file=sys.stderr)
+        return 1
+
+    # 厳格 CAS 検証（A-04）
+    cur_cid = str(rec.get('completion_id') or '')
+    if args.expected_completion_id and cur_cid != args.expected_completion_id:
+        print(f'エラー：CAS 不一致（{qid} の completion_id が変化した：{args.expected_completion_id} -> {cur_cid}）', file=sys.stderr)
+        return 1
+    cur_ir = rec.get('intent_review') if isinstance(rec.get('intent_review'), dict) else None
+    cur_gen = int(cur_ir.get('review_generation') or 0) if cur_ir else 0
+    if args.expected_generation is not None and cur_gen != args.expected_generation:
+        print(f'エラー：CAS 不一致（{qid} で別のレビューが先に反映された：gen {args.expected_generation} -> {cur_gen}）', file=sys.stderr)
+        return 1
+    cur_base = str(rec.get('base_oid') or '')
+    cur_head = str(rec.get('head_oid') or '')
+    if args.expected_base_oid and cur_base != args.expected_base_oid:
+        print(f'エラー：CAS 不一致（base_oid が変化した）', file=sys.stderr)
+        return 1
+    if args.expected_head_oid and cur_head != args.expected_head_oid:
+        print(f'エラー：CAS 不一致（head_oid が変化した）', file=sys.stderr)
+        return 1
+
+    source = str(review_obj.get('source') or '')
+    if source == 'intent_file' and args.expected_intent_hash:
+        intent_path = (relay_dir / 'intents' / f'{qid}.md')
+        if not intent_path.is_file() or intent_path.is_symlink():
+            print(f'エラー：CAS 不一致（レビュー中に {qid} の意図メモが削除された。再実行してください）', file=sys.stderr)
+            return 1
+        actual_hash = hashlib.sha256(intent_path.read_bytes()).hexdigest()[:16]
+        if actual_hash != args.expected_intent_hash:
+            print(
+                f'エラー：CAS 不一致（レビュー中に {qid} の意図メモが変更された：{args.expected_intent_hash} -> {actual_hash}。再実行してください）',
+                file=sys.stderr,
+            )
+            return 1
+
+    rel_report, rep_err = _save_immutable_report(relay_dir, qid, review_obj)
+    if rep_err:
+        print(f'エラー：{rep_err}', file=sys.stderr)
+        return 1
+
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
+    new_gen = cur_gen + 1
+    rec['intent_review'] = _build_intent_review_meta(review_obj, new_gen, rel_report)
+    _apply_intent_review_checks(rec, cur_cid, review_obj, new_gen, now_str)
+
+    fwd, rev = _apply_transitions(data, before_statuses, now_str)
+    _save_ledger(relay_dir, data)
+    st_after = dsv.derive_status(rec)
+    ir_st = rec['intent_review']['status']
+    msg = f'{qid}: 意図レビュー反映（{ir_st}・世代 {new_gen}／現在：{st_after}）'
+    if fwd:
+        msg += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+    if rev:
+        msg += '／逆伝播：' + '・'.join(f'{o}:{cid}' for o, cid, _ in rev)
+    print(msg)
+    return 0
+
+
+def cmd_resolve_publish(args):
+    """チェックがすべて通過済み（derive_status == 'done'）の項目の PUBLISH: チェックだけを一括解消する。"""
+    relay_dir = Path(args.dir)
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+
+    query = (args.target or '').strip().lower()
+    ready_targets = []
+    blocked_qids = set()
+
+    for qid, rec in (data.get('items') or {}).items():
+        is_ready = dsv.derive_status(rec) == 'done'
+        for c in rec.get('checks') or []:
+            if c.get('state') == 'resolved':
+                continue
+            if not (c.get('source') == 'state:PUBLISH' or (dsv.is_operational_task(c) and str(c.get('text') or '').startswith('PUBLISH'))):
+                continue
+            _, _, body, key = dsv.parse_task_display(c.get('text') or '', c.get('source') or '')
+            if query and query not in key.lower() and query not in body.lower():
+                continue
+            if is_ready:
+                ready_targets.append((qid, c, key))
+            else:
+                blocked_qids.add(qid)
+
+    if not ready_targets:
+        if blocked_qids:
+            b_list = '・'.join(sorted(blocked_qids, key=dsv._qid_sort_key))
+            print(f'公開可能なチェック済 PUBLISH 項目はない（先にチェックが必要：{b_list}）')
+        else:
+            print('未消化の PUBLISH 項目はない')
+        return 0
+
+    qids = sorted({qid for qid, _, _ in ready_targets}, key=dsv._qid_sort_key)
+    if args.dry_run:
+        out = f'公開可能（対象 {len(ready_targets)}件）：{", ".join(qids)}'
+        if blocked_qids:
+            out += '／スキップ（先にチェックが必要）：' + ', '.join(sorted(blocked_qids, key=dsv._qid_sort_key))
+        print(out)
+        return 0
+
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
+    note = dsv.clean_text(args.note or '')
+    for _, c, _ in ready_targets:
+        c['state'] = 'resolved'
+        c['resolved_at'] = now_str
+        c['resolved_by'] = 'manual'
+        if note:
+            c['note'] = note
+    _apply_transitions(data, before_statuses, now_str)
+    _save_ledger(relay_dir, data)
+    out = f'チェック済の公開タスクを消化した（{len(ready_targets)}件／対象：{", ".join(qids)}）'
+    if blocked_qids:
+        out += '／未チェックのため維持：' + ', '.join(sorted(blocked_qids, key=dsv._qid_sort_key))
+    print(out)
+    return 0
+
+
+def cmd_resolve_tasks(args):
+    """未消化の運用タスク（PUBLISH 等）を内容ごと・または一括で解消する。"""
+    relay_dir = Path(args.dir)
+    data = _load_for_write(relay_dir)
+    if data is None:
+        return 1
+
+    ready_only = bool(getattr(args, 'ready_only', False))
+    open_tasks = []
+    skipped_blocked = set()
+    for qid, rec in (data.get('items') or {}).items():
+        is_ready = dsv.derive_status(rec) == 'done'
+        for c in rec.get('checks') or []:
+            if dsv.is_operational_task(c) and c.get('state') != 'resolved':
+                if ready_only and not is_ready:
+                    skipped_blocked.add(qid)
+                    continue
+                _, p_label, body, key = dsv.parse_task_display(c.get('text') or '', c.get('source') or '')
+                open_tasks.append((qid, c, key, p_label, body))
+
+    if not open_tasks:
+        if skipped_blocked:
+            print(f'チェック済の未消化タスクはない（先にチェックが必要：{", ".join(sorted(skipped_blocked, key=dsv._qid_sort_key))}）')
+        else:
+            print('未消化の運用タスクはない')
+        return 0
+
+    keys = sorted({k for _, _, k, _, _ in open_tasks})
+    query = ''
+    note_parts = []
+    if args.all:
+        if args.target:
+            note_parts.append(args.target)
+        if args.note:
+            note_parts.extend(args.note)
+        targets = open_tasks
+    elif args.target:
+        query = args.target.strip()
+        if args.note:
+            note_parts.extend(args.note)
+        q_low = query.lower()
+        targets = [
+            row for row in open_tasks
+            if q_low in row[2].lower() or q_low in row[4].lower()
+        ]
+        if not targets:
+            print(f'エラー：「{query}」に一致する運用タスクがない（対象：{", ".join(keys)}）', file=sys.stderr)
+            return 1
+    else:
+        if len(keys) == 1:
+            targets = open_tasks
+        else:
+            print(f'エラー：運用タスクが複数ある（--all またはキーワードを指定）：{", ".join(keys)}', file=sys.stderr)
+            return 1
+
+    note = dsv.clean_text(' '.join(note_parts))
+    now_str = _now_str()
+    resolved_keys = []
+    seen_keys = set()
+    for _, c, key, _, _ in targets:
+        c['state'] = 'resolved'
+        c['resolved_at'] = now_str
+        c['resolved_by'] = 'manual'
+        if note:
+            c['note'] = note
+        if key not in seen_keys:
+            seen_keys.add(key)
+            resolved_keys.append(key)
+    _save_ledger(relay_dir, data)
+    qids = sorted({qid for qid, _, _, _, _ in targets}, key=dsv._qid_sort_key)
+    print(f"運用タスクを消化した（{len(targets)}件・{', '.join(resolved_keys)}／対象：{', '.join(qids)}）")
     return 0
 
 
@@ -846,6 +1443,8 @@ def cmd_repair(args):
             repo=args.repo,
             payload=str(fpath),
             provisional_diff_paths=args.provisional_diff_paths or '',
+            check_summary_regex=getattr(args, 'check_summary_regex', '') or '',
+            check_ignore_regex=getattr(args, 'check_ignore_regex', '') or '',
         )
         rc = cmd_record(rec_args)
         if rc != 0:
@@ -879,7 +1478,20 @@ def build_parser():
     pr.add_argument('repo')
     pr.add_argument('payload')
     pr.add_argument('--provisional-diff-paths', default='')
+    pr.add_argument('--check-summary-regex', default='')
+    pr.add_argument('--check-ignore-regex', default='')
     pr.set_defaults(func=cmd_record)
+
+    par = sub.add_parser('apply-review')
+    par.add_argument('dir')
+    par.add_argument('item')
+    par.add_argument('result_json')
+    par.add_argument('--expected-completion-id', default='')
+    par.add_argument('--expected-generation', type=int, default=None)
+    par.add_argument('--expected-intent-hash', default='')
+    par.add_argument('--expected-base-oid', default='')
+    par.add_argument('--expected-head-oid', default='')
+    par.set_defaults(func=cmd_apply_review)
 
     pl = sub.add_parser('list')
     pl.add_argument('dir')
@@ -902,6 +1514,21 @@ def build_parser():
     prs.add_argument('note', nargs='*')
     prs.add_argument('--all', action='store_true')
     prs.set_defaults(func=cmd_resolve)
+
+    prt = sub.add_parser('resolve-tasks')
+    prt.add_argument('dir')
+    prt.add_argument('target', nargs='?', default='')
+    prt.add_argument('note', nargs='*')
+    prt.add_argument('--all', action='store_true')
+    prt.add_argument('--ready-only', action='store_true')
+    prt.set_defaults(func=cmd_resolve_tasks)
+
+    prpub = sub.add_parser('resolve-publish')
+    prpub.add_argument('dir')
+    prpub.add_argument('target', nargs='?', default='')
+    prpub.add_argument('--note', default='')
+    prpub.add_argument('--dry-run', action='store_true')
+    prpub.set_defaults(func=cmd_resolve_publish)
 
     plk = sub.add_parser('link')
     plk.add_argument('dir')
@@ -929,6 +1556,8 @@ def build_parser():
     prp.add_argument('repo')
     prp.add_argument('lane', nargs='?', default='')
     prp.add_argument('--provisional-diff-paths', default='')
+    prp.add_argument('--check-summary-regex', default='')
+    prp.add_argument('--check-ignore-regex', default='')
     prp.set_defaults(func=cmd_repair)
 
     prc = sub.add_parser('refresh-cache')

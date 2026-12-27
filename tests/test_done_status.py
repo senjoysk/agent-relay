@@ -156,15 +156,17 @@ class DoneStatusTest(unittest.TestCase):
         checks = item['checks']
         # 1) decisions.md (#100), 2) diff provisional (#6 のみ。#100 は重複除外),
         # 3) hearing_added (4 と 5 のみ。2 は更新なので除外、#88/#99 参照も除外),
-        # 4) state prefix (PUBLISH と CHECK のみ。一般申し送り・done.md自由文は除外)
+        # 4) state prefix (PUBLISH は operational_task、CHECK は manual_check。一般申し送り・done.md自由文は除外)
         kinds_sources = [(c['kind'], c['source'], c['hearing_ids']) for c in checks]
         self.assertIn(('provisional_decision', 'decisions.md', [100]), kinds_sources)
         self.assertIn(('provisional_decision', 'git_diff:provisional', [6]), kinds_sources)
         self.assertIn(('hearing_added', 'git_diff:hearings', [4]), kinds_sources)
         self.assertIn(('hearing_added', 'git_diff:hearings', [5]), kinds_sources)
+        self.assertIn(('operational_task', 'state:PUBLISH', []), kinds_sources)
+        self.assertIn(('manual_check', 'state:CHECK', []), kinds_sources)
         self.assertEqual(len([c for c in checks if c['kind'] == 'hearing_added']), 2)
-        self.assertEqual(len([c for c in checks if c['kind'] == 'manual_check']), 2)
-        self.assertTrue(all(c['source'] in ('state:PUBLISH', 'state:CHECK') for c in checks if c['kind'] == 'manual_check'))
+        self.assertEqual(len([c for c in checks if c['kind'] == 'manual_check']), 1)
+        self.assertEqual(len([c for c in checks if c['kind'] == 'operational_task']), 1)
         self.assertEqual(len(checks), 6)
 
     def test_hearing_base_broken_creates_manual_check_without_fake_ids(self):
@@ -386,6 +388,12 @@ class DoneStatusTest(unittest.TestCase):
         self.assertIn('id="kpi-queue-provisional"', html_out)
         self.assertIn('回答あり・対処待ち', html_out)
         self.assertIn('関連：Q10', html_out)
+        self.assertIn('class="ds-card"', html_out)
+        # 仮完了・要確認セクションは #queue-overview（「いま」とキュー2列）の下に配置される
+        self.assertGreater(
+            html_out.index('id="done-status-section"'),
+            html_out.index('id="queue-overview"'),
+        )
 
         # done_status_view.build_view 自体は config を一切 source せず・ファイルも作らない（B6）
         marker = self.tmp / 'config_sourced'
@@ -456,6 +464,166 @@ class DoneStatusTest(unittest.TestCase):
         r_res = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'resolve', 'Q10', 'C1', '確認済'], env=env)
         self.assertEqual(r_res.returncode, 0, r_res.stderr)
         self.assertIn('done', r_res.stdout)
+
+    def test_publish_operational_tasks_separated_grouped_and_resolved(self):
+        # Q10: PUBLISH: viewer のみ → 仮完了にならず正式完了＋運用タスク
+        ld10 = self._make_lane(1, 'Q10', 'CONTINUE\nPUBLISH: viewer\n', done_text='- Q10 画面修正完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        rec10 = _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+        self.assertEqual(rec10.returncode, 0, rec10.stderr)
+        self.assertIn('Q10: done', rec10.stdout)
+        self.assertIn('運用タスク 1件', rec10.stdout)
+
+        # Q11: PUBLISH: viewer + CHECK: 確認内容 → 仮完了（要確認1件、運用タスクは別枠）
+        ld11 = self._make_lane(
+            2, 'Q11', 'CONTINUE\nPUBLISH: viewer\nCHECK: 出力フォーマットの見た目を確認\n',
+            done_text='- Q11 帳票出力を実装\n',
+        )
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld11), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld11 / 'finish-state.json')])
+
+        # Q12: 旧データ互換（kind='manual_check', source='state:PUBLISH'）を直接混ぜても運用タスクとして分離される
+        st, raw, err = dsv.load_ledger(self.proj)
+        self.assertEqual(st, 'ok', err)
+        raw['items']['Q12'] = {
+            'origin': 'finish',
+            'completion_id': 'Q12:legacy_pub',
+            'finished_at': '2026-12-27 09:00:00',
+            'base_oid': None,
+            'head_oid': None,
+            'commits': [],
+            'summary': 'Q12 API調整',
+            'next_check_seq': 2,
+            'checks': [{
+                'id': 'C1',
+                'fingerprint': 'state_prefix:PUBLISH:legacy',
+                'completion_id': 'Q12:legacy_pub',
+                'kind': 'manual_check',
+                'source': 'state:PUBLISH',
+                'hearing_ids': [],
+                'text': 'PUBLISH: api',
+                'state': 'open',
+                'linked_item': None,
+                'note': '',
+                'created_at': '2026-12-27 09:00:00',
+                'resolved_at': None,
+                'resolved_by': None,
+            }],
+        }
+        (self.proj / 'done-status.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+
+        view = dsv.build_view(self.proj)
+        # Q10 と Q12 は運用タスクのみなので done、仮完了は Q11 のみ
+        self.assertEqual(view['counts']['provisional'], 1)
+        self.assertEqual(view['counts']['done'], 2)
+        self.assertEqual([it['id'] for it in view['items']], ['Q11'])
+        self.assertEqual(len(view['items'][0]['checks']), 1)
+        self.assertEqual(view['items'][0]['checks'][0]['display_text'], '出力フォーマットの見た目を確認')
+        # 運用タスクは viewer(2件: Q11, Q10) と api(1件: Q12) の 2 グループに集約
+        self.assertEqual(view['counts']['tasks'], 2)
+        self.assertEqual(view['counts']['task_entries'], 3)
+        by_label = {t['label']: t for t in view['tasks']}
+        self.assertEqual(by_label['viewer']['count'], 2)
+        self.assertEqual([x['id'] for x in by_label['viewer']['items']], ['Q11', 'Q10'])
+        self.assertEqual(by_label['api']['count'], 1)
+
+        # Q11 に対し C番号省略で resolve すると、運用タスク(C1)ではなく要確認(C2)だけが解消され done になる
+        r_res11 = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve', str(self.proj), 'Q11', '確認OK'])
+        self.assertEqual(r_res11.returncode, 0, r_res11.stderr)
+        self.assertIn('C2', r_res11.stdout)
+        self.assertIn('done', r_res11.stdout)
+
+        # resolve-tasks: 2種類残っているので引数なしは安全にエラー
+        r_amb = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve-tasks', str(self.proj)])
+        self.assertNotEqual(r_amb.returncode, 0)
+        self.assertIn('複数ある', r_amb.stderr)
+
+        # キーワード viewer 指定で 2 件を一括消化
+        r_v = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve-tasks', str(self.proj), 'viewer', '公開済'])
+        self.assertEqual(r_v.returncode, 0, r_v.stderr)
+        self.assertIn('2件', r_v.stdout)
+        view2 = dsv.build_view(self.proj)
+        self.assertEqual(view2['counts']['tasks'], 1)
+        self.assertEqual(view2['tasks'][0]['label'], 'api')
+
+        # 残り 1 種類（api）になったので CLI 経由・引数なしで一括消化できる
+        env = {
+            **os.environ,
+            'AGENT_RELAY_HOME': str(self.home),
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': '/dev/null',
+        }
+        r_cli = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'resolve-tasks'], env=env)
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+        self.assertIn('1件', r_cli.stdout)
+        view3 = dsv.build_view(self.proj)
+        self.assertEqual(view3['counts']['tasks'], 0)
+        self.assertEqual(view3['counts']['done'], 3)
+
+    def test_dashboard_html_and_js_render_done_status_cards_and_tasks(self):
+        ld10 = self._make_lane(
+            1, 'Q10', 'CONTINUE\nPUBLISH: viewer\nCHECK: 画面レイアウトを確認\n',
+            done_text='- Q10 画面実装\n',
+        )
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+
+        old_home = dash_build.HOME_DIR
+        old_now_home = dash_now.HOME_DIR
+        try:
+            dash_build.HOME_DIR = str(self.home)
+            dash_now.HOME_DIR = str(self.home)
+            dash_build.main('demo')
+        finally:
+            dash_build.HOME_DIR = old_home
+            dash_now.HOME_DIR = old_now_home
+
+        html_out = (self.proj / 'dashboard.html').read_text(encoding='utf-8')
+        # 運用タスク枠と仮完了カードの両方が表示され、CHECK: prefix は表示上取り除かれている
+        self.assertIn('運用タスク（要修正ではない ToDo）', html_out)
+        self.assertIn('<b>viewer</b>', html_out)
+        self.assertIn('<span class="ds-body">画面レイアウトを確認</span>', html_out)
+        self.assertNotIn('<span class="ds-body">CHECK:', html_out)
+        # 簡易表示（serve.py）でも「止めたもの」の下に「仮完了・要確認」がある
+        code, _, body, _ = dash_serve.dispatch_request(str(self.home), 'GET', '/project/demo/dashboard.html')
+        self.assertEqual(code, 200)
+        snap = dash_now.snapshot(str(self.proj))
+        fallback = dash_serve.render_fallback_project_html('demo', snap, has_dashboard_json=True)
+        self.assertGreater(fallback.index('<h2>仮完了・要確認</h2>'), fallback.index('<h2>止めたもの（人が見る）</h2>'))
+
+        # JS の renderDoneStatusPanel を Node で検証（同期描画＋運用タスク＋カード）
+        import re as _re
+        script = _re.search(r'<script>(.*?)</script>', html_out, _re.S).group(1)
+        now_text = (self.proj / 'dashboard-now.js').read_text(encoding='utf-8')
+        now_data = json.loads(now_text[len('window.RELAY_NOW = '):].rstrip(';\n'))
+        runner = self.tmp / 'run_ds_panel.js'
+        runner.write_text(f"""
+let panelInner = '';
+const panel = {{
+  get innerHTML() {{ return panelInner; }},
+  set innerHTML(v) {{ panelInner = v; }},
+  querySelectorAll: () => [],
+  querySelector: () => null,
+}};
+global.window = {{ RELAY_NOW: {json.dumps(now_data, ensure_ascii=False)} }};
+global.document = {{
+  querySelectorAll: () => [],
+  getElementById: (id) => (id === 'done-status-panel' ? panel : null),
+  createElement: () => ({{ remove() {{}} }}),
+  addEventListener: () => {{}},
+  body: {{ appendChild: () => {{}} }},
+}};
+global.setInterval = () => {{}};
+{script}
+renderDoneStatusPanel(window.RELAY_NOW.done_status);
+console.log(panelInner);
+""", encoding='utf-8')
+        res = subprocess.run(['node', str(runner)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('運用タスク（要修正ではない ToDo）', res.stdout)
+        self.assertIn('<b>viewer</b>', res.stdout)
+        self.assertIn('class="ds-card"', res.stdout)
+        self.assertIn('<span class="ds-body">画面レイアウトを確認</span>', res.stdout)
 
 
 if __name__ == '__main__':

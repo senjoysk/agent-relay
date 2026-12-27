@@ -194,7 +194,7 @@ dialog .body{{white-space:pre-wrap;font-size:14px;line-height:1.7;margin-bottom:
 .cond{{border:2px solid #8c959f;border-radius:6px;padding:6px 12px;margin:8px 0;background:#f6f8fa}} .cond.live{{border-color:#0969da;background:#ddf4ff}} .cond ul{{margin:4px 0 2px;padding-left:18px}} .cond li{{font-size:13px;margin:1px 0}}
 .lane{{margin:8px 0}} .ln{{font-size:12px;color:#59636e;margin:4px 0}} .said{{font-size:13px;margin:6px 0}} .ev{{margin:4px 0;padding-left:18px}} .ev li{{font-size:12px;margin:1px 0}}
 details{{margin:6px 0}} #queue-advice-panel{{font-size:13px;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px;color:#59636e}} details[open]>summary{{margin-bottom:8px}}
-details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}}
+details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}} details.fold-more>details{{margin-left:14px}}
 #queue-overview,#queue-history {{overflow-wrap:anywhere}}
 #queue-overview .now p {{margin:3px 0}}
 #queue-overview .cond ul {{display:flex;flex-wrap:wrap;gap:0 28px}}
@@ -211,11 +211,22 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
   #queue-overview .queue-columns :is(ol,ul) {{max-height:30vh;overflow:auto}}
 }}
 .ds-filters{{margin:6px 0}} .ds-filters select{{font:inherit;font-size:13px;border:1px solid #afb8c1;background:#fff;border-radius:6px;padding:4px 8px}}
+.ds-tasks{{border:1px solid #9cd0ff;background:#f0f7ff;border-radius:8px;padding:10px 14px;margin:10px 0 14px}}
+.ds-tasks-head{{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;font-size:13px;margin-bottom:4px}}
+.ds-tasks ul{{margin:4px 0 0;padding-left:18px}} .ds-tasks li{{margin:4px 0;line-height:1.55}}
+.ds-more-ids{{display:inline;margin:0}} .ds-more-ids>summary{{display:inline;cursor:pointer;color:#0969da;font-size:12px}} .ds-more-ids[open]>summary{{margin-right:4px}}
+.ds-list{{display:flex;flex-direction:column;gap:8px;margin-top:8px}}
+.ds-card{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;background:#fff;overflow-wrap:anywhere}}
+.ds-card-head{{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin-bottom:6px;font-size:13px}}
+.ds-summary{{color:#59636e;font-size:12px;flex:1 1 240px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.ds-checks{{margin:0;padding-left:18px}} .ds-checks li{{margin:4px 0;font-size:13px;line-height:1.55}}
+.ds-body{{color:#1f2328}} .ds-cid{{color:#59636e;font-size:11px;margin-left:4px;background:#f6f8fa;padding:1px 4px;border-radius:4px}}
+.ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
 {hearings.CSS if cfg.get("hearings") else ""}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
 <h1>{e(cfg.get("title", name))}</h1><small>{now} に生成（agent-relay/dashboard/build.py {e(name)}。ループが区切りを終えるたびに作り直し、ページは5分ごとに読み直す。「いま」とキューは30秒ごと）</small>
-<p><a href="#queue-overview">レーン・次にやる・止めたものをまとめて見る ↓</a></p>
+<p><a href="#queue-overview">レーン・次にやる・止めたもの・仮完了をまとめて見る ↓</a></p>
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
@@ -416,82 +427,152 @@ function renderQueueEvents(q){{
   if(wasOpen){{const d=el.querySelector('details'); if(d) d.open=true;}}
 }}
 let _lastLoadNowAt=0;
-// queue_advice.html_of（Python）と同じ形。中身が同じなら描き直さず、変わったときも開いていた回は開いたままにする
+// queue_advice.html_of（Python）と同じ形。中身が同じなら描き直さず、変わったときも開いていた回や折りたたみを保つ
 let _adviceSig='';
 function renderAdvicePanel(q){{
   const el=document.getElementById('queue-advice-panel');
   if(!el||!q||!Array.isArray(q.rows)) return;
   const sig=JSON.stringify(q); if(sig===_adviceSig) return;
   _adviceSig=sig;
-  const open=new Set([...el.querySelectorAll('details')].filter(x=>x.open).map(x=>x.dataset.key));
+  const fold=el.querySelector('details.fold-more');
+  const foldOpen=!!(fold&&fold.open);
+  const open=new Set([...el.querySelectorAll('details[data-key]')].filter(x=>x.open).map(x=>x.dataset.key));
   const ul=xs=>'<ul>'+xs.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>';
-  el.innerHTML=ul(q.lines)+q.rows.map(r=>'<details data-key="'+esc(r.key)+'"><summary>'+esc(r.head)+'</summary>'
-    +r.sections.map(s=>'<b>'+esc(s.t)+'</b>'+ul(s.x)).join('')+'</details>').join('');
-  el.querySelectorAll('details').forEach(x=>{{x.open=open.has(x.dataset.key)}});
+  const row=r=>'<details data-key="'+esc(r.key)+'"><summary>'+esc(r.head)+'</summary>'
+    +r.sections.map(s=>'<b>'+esc(s.t)+'</b>'+ul(s.x)).join('')+'</details>';
+  const head=q.rows.slice(0,{queue_advice.VISIBLE}), rest=q.rows.slice({queue_advice.VISIBLE});
+  el.innerHTML=ul(q.lines)+head.map(row).join('')
+    +(rest.length?'<details class="fold-more"><summary>前の'+rest.length+'件</summary>'+rest.map(row).join('')+'</details>':'');
+  if(foldOpen){{const d=el.querySelector('details.fold-more'); if(d) d.open=true;}}
+  el.querySelectorAll('details[data-key]').forEach(x=>{{x.open=open.has(x.dataset.key)}});
 }}
 let _doneSig='';
+function stripDonePrefix(text){{
+  const raw=String(text||'').trim();
+  const body=raw.replace(/^(PUBLISH|CHECK)\s*[:：]\s*/,'').trim();
+  return body||raw;
+}}
+function shortDoneSummary(qid,summary){{
+  let s=String(summary||'').trim();
+  if(qid&&s.startsWith(qid)){{
+    const r=s.slice(qid.length);
+    if(!r||/^[ \t　：:]/.test(r)) s=r.replace(/^[ \t　：:]+/,'');
+  }}
+  return s;
+}}
 function applyDoneStatusFilter(el){{
+  if(!el) return;
   const sel=el.querySelector('select[data-ds-filter]');
   const val=sel?sel.value:'';
-  el.querySelectorAll('details[data-cats]').forEach(d=>{{
-    const cats=(d.dataset.cats||'').split(/\\s+/).filter(Boolean);
-    d.hidden=!!val&&!cats.includes(val);
+  el.querySelectorAll('.ds-card[data-cats]').forEach(card=>{{
+    const cats=(card.dataset.cats||'').split(/\\s+/).filter(Boolean);
+    card.hidden=!!val&&!cats.includes(val);
   }});
+  const fold=el.querySelector('details.fold-more');
+  if(fold){{
+    if(val){{
+      const vis=[...fold.querySelectorAll('.ds-card[data-cats]')].some(c=>!c.hidden);
+      fold.hidden=!vis;
+      if(vis) fold.open=true;
+    }} else {{
+      fold.hidden=false;
+    }}
+  }}
+}}
+function renderDoneTasksBox(tasks){{
+  if(!Array.isArray(tasks)||!tasks.length) return '';
+  const preview={done_status_view.TASK_IDS_PREVIEW};
+  const qlink=x=>'<a href="#" class="qid" data-full="'+esc(x.full_line||x.id)+'">'+esc(x.id)+'</a>';
+  const lis=tasks.map(t=>{{
+    const arr=Array.isArray(t.items)?t.items:[];
+    const head=arr.slice(0,preview).map(qlink).join('・');
+    const rest=arr.slice(preview);
+    const more=rest.length?' <details class="ds-more-ids" data-tkey="'+esc(t.key||t.text||'')+'"><summary>ほか'+rest.length+'件</summary><span>'+rest.map(qlink).join('・')+'</span></details>':'';
+    const gBits=[];
+    if(t.ready_count) gBits.push('<span class="t ok">チェック済・公開可能 '+t.ready_count+'件</span>');
+    if(t.blocked_count) gBits.push('<span class="t mid">先にチェック '+t.blocked_count+'件</span>');
+    const gHtml=gBits.length?' '+gBits.join(' '):'';
+    return '<li><span class="t excl">'+esc(t.prefix_label||'運用タスク')+'</span> <b>'+esc(t.label||t.text||'')+'</b>'+gHtml+' <small>（対象 '+arr.length+'件：'+head+more+'）</small></li>';
+  }}).join('');
+  return '<div class="ds-tasks"><div class="ds-tasks-head"><b>運用タスク（要修正ではない ToDo）</b><small>チェック済のみ一括消化：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div><ul>'+lis+'</ul></div>';
 }}
 function renderDoneStatusPanel(v){{
   const el=document.getElementById('done-status-panel');
   if(!el||!v) return;
-  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items}});
+  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[]}});
   if(sig===_doneSig) return;
   _doneSig=sig;
-  const open=new Set([...el.querySelectorAll('details')].filter(x=>x.open).map(x=>x.dataset.key));
+  const openTasks=new Set([...el.querySelectorAll('details.ds-more-ids')].filter(x=>x.open).map(x=>x.dataset.tkey));
+  const prevFold=el.querySelector('details.fold-more');
+  const wasFoldOpen=!!(prevFold&&prevFold.open);
   const prevSel=el.querySelector('select[data-ds-filter]');
   const prevVal=prevSel?prevSel.value:'';
   if(v.state==='invalid'||v.state==='unsupported_schema'){{
     el.innerHTML='<p><span class="t ng">⛔ '+esc(v.error||'台帳エラー')+'</span></p>';
     return;
   }}
-  const items=v.items||[], c=v.counts||{{}};
+  const items=v.items||[], tasks=v.tasks||[], c=v.counts||{{}};
+  const tasksHtml=renderDoneTasksBox(tasks);
   if(!items.length){{
-    const note=v.state==='missing'?'まだ記録なし':'仮完了・要確認なし（台帳上の正式完了 '+(c.done||0)+'件）';
-    el.innerHTML='<p><small>'+esc(note)+'</small></p>';
+    const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（台帳上の正式完了 '+(c.done||0)+'件）';
+    el.innerHTML=tasksHtml+'<p><small>'+esc(note)+'</small></p>';
+    el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
     return;
   }}
   const bits=['仮完了 '+(c.provisional||0)+'件'];
+  if(c.intent_mismatch) bits.push('意図ズレ '+c.intent_mismatch+'件');
   if(c.answered_ready) bits.push('回答あり '+c.answered_ready+'件');
   if(c.attention) bits.push('要対応 '+c.attention+'件');
   if(c.hearing_waiting) bits.push('ヒアリング待ち '+c.hearing_waiting+'件');
   if(c.linked_waiting) bits.push('別対処待ち '+c.linked_waiting+'件');
   if(c.manual_waiting) bits.push('確認待ち '+c.manual_waiting+'件');
   if(c.done) bits.push('正式完了 '+c.done+'件');
-  const rows=items.map(it=>{{
-    const openCh=(it.checks||[]).filter(x=>x.state!=='resolved');
+  const visible={done_status_view.VISIBLE_ITEMS};
+  const cards=items.map((it,idx)=>{{
+    const allCh=it.checks||[];
+    const openCh=allCh.filter(x=>x.state!=='resolved');
+    const resolvedCh=allCh.filter(x=>x.state==='resolved');
     const seen=new Set(), badges=[];
+    if(it.intent_review&&it.intent_review.badge_label&&it.intent_review.status==='ok'){{
+      const k=it.intent_review.badge_cls+'|'+it.intent_review.badge_label;
+      seen.add(k); badges.push('<span class="t '+esc(it.intent_review.badge_cls)+'">'+esc(it.intent_review.badge_label)+'</span>');
+    }}
     for(const x of openCh){{
       const k=x.badge_cls+'|'+x.badge_label;
       if(!seen.has(k)){{seen.add(k); badges.push('<span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>');}}
     }}
-    const lis=(it.checks||[]).map(x=>{{
+    const renderLi=(x,isRes)=>{{
       const ht=(x.hearings||[]).map(h=>{{
         const cls=(h.status==='answered'||h.status==='unnecessary')?'ok':(h.status==='missing'?'ng':'mid');
         return ' <span class="t '+cls+'">#'+h.number+' '+esc(h.raw_state)+'</span>';
       }}).join('');
-      const nt=x.note?' — '+esc(x.note):'';
-      return '<li><code>'+esc(x.id)+'</code> <span class="t out">'+esc(x.kind_label)+'</span> <span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>'+ht+' '+esc(x.text)+nt+'</li>';
-    }}).join('');
+      const stTag=(isRes||openCh.length>1||x.category==='answered_ready'||x.category==='attention'||x.category==='linked_waiting'||x.category==='intent_mismatch')
+        ?' <span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>':'';
+      const body=x.display_text||stripDonePrefix(x.text);
+      const nt=x.note?' <small>— '+esc(x.note)+'</small>':'';
+      return '<li'+(isRes?' class="ds-resolved"':'')+'><span class="t out">'+esc(x.kind_label)+'</span>'+stTag+ht+' <span class="ds-body">'+esc(body)+'</span>'+nt+' <code class="ds-cid">'+esc(x.id)+'</code></li>';
+    }};
+    const lis=openCh.map(x=>renderLi(x,false)).concat(resolvedCh.map(x=>renderLi(x,true))).join('');
     const qlink='<a href="#" class="qid" data-full="'+esc(it.full_line||it.id)+'">'+esc(it.id)+'</a>';
-    return '<details data-key="'+esc(it.id)+'" data-cats="'+esc((it.categories||[]).join(' '))+'"><summary>'+qlink+' '+badges.join(' ')+' '+esc(it.summary||'')+'</summary><ul>'+lis+'</ul></details>';
-  }}).join('');
-  el.innerHTML='<p><small>'+esc(bits.join(' ／ '))+'</small></p>'
+    const sum=it.summary_short!=null?it.summary_short:shortDoneSummary(it.id,it.summary);
+    const sumHtml=sum?'<span class="ds-summary">'+esc(sum)+'</span>':'';
+    return '<div class="ds-card" data-key="'+esc(it.id)+'" data-cats="'+esc((it.categories||[]).join(' '))+'"><div class="ds-card-head">'+qlink+' '+badges.join(' ')+' '+sumHtml+'</div><ul class="ds-checks">'+lis+'</ul></div>';
+  }});
+  const headCards=cards.slice(0,visible), restCards=cards.slice(visible);
+  const tailHtml=restCards.length?'<details class="fold-more"><summary>前の'+restCards.length+'件</summary><div class="ds-list">'+restCards.join('')+'</div></details>':'';
+  el.innerHTML=tasksHtml+'<p><small>'+esc(bits.join(' ／ '))+'</small></p>'
     +'<div class="ds-filters"><select data-ds-filter aria-label="仮完了の絞り込み">'
     +'<option value="">すべて表示</option>'
+    +'<option value="intent_mismatch">意図ズレ</option>'
     +'<option value="answered_ready">回答あり・対処待ち</option>'
-    +'<option value="attention">要対応（リンク異常・質問欠損）</option>'
+    +'<option value="attention">要対応（リンク異常・未完・質問欠損）</option>'
     +'<option value="hearing_waiting">ヒアリング待ち</option>'
     +'<option value="linked_waiting">別対処待ち</option>'
     +'<option value="manual_waiting">確認待ち</option>'
-    +'</select></div>'+rows;
-  el.querySelectorAll('details').forEach(x=>{{x.open=open.has(x.dataset.key)}});
+    +'</select></div>'
+    +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml;
+  el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
+  if(wasFoldOpen){{const d=el.querySelector('details.fold-more'); if(d) d.open=true;}}
   const sel=el.querySelector('select[data-ds-filter]');
   if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el); applyDoneStatusFilter(el);}}
 }}
@@ -534,7 +615,6 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 }}
 </script>
 <dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
-<section id="done-status-section"><h2>仮完了・要確認</h2><div id="done-status-panel">{done_status_view.html_of(done_view)}</div></section>
 {hearings.render(repo, cfg.get("hearings"), related_by_hearing=done_view.get("related_by_hearing"))}
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
@@ -581,6 +661,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 <section><h2>止めたもの（人が見る）</h2><ul id="queue-stopped">{items(stopped)}</ul></section>
 </div>
 </section>
+<section id="done-status-section"><h2>仮完了・要確認</h2><div id="done-status-panel">{done_status_view.html_of(done_view)}</div></section>
 </body></html>'''
     out = f'{relay_dir}/dashboard.html'
     # ループが区切りごとに作り直すので、開いているページが書きかけを読まないよう、別名に書いて置き換える
