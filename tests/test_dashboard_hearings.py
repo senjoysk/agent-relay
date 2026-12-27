@@ -3,6 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401
+import quiet_notify  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dashboard'))
 import hearings
 

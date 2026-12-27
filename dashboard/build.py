@@ -222,6 +222,10 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
 .ds-checks{{margin:0;padding-left:18px}} .ds-checks li{{margin:4px 0;font-size:13px;line-height:1.55}}
 .ds-body{{color:#1f2328}} .ds-cid{{color:#59636e;font-size:11px;margin-left:4px;background:#f6f8fa;padding:1px 4px;border-radius:4px}}
 .ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
+.ds-ev{{margin-top:4px;padding:4px 8px;background:#f6f8fa;border-radius:6px;font-size:12px}}
+.ds-shot-link{{margin-left:6px;color:#0969da;text-decoration:none;font-size:12px}} .ds-shot-link:hover{{text-decoration:underline}}
+.ds-browser-history{{margin-top:12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
+.ds-browser-history ul{{margin:6px 0 0;padding-left:18px}} .ds-browser-history li{{margin:4px 0;font-size:12px;line-height:1.55}}
 {hearings.CSS if cfg.get("hearings") else ""}
 </style></head><body>
 <div class="nav-home" style="margin-bottom:10px;font-size:12px"><a id="nav-home-link" href="{e(home_url)}">← Agent Relay 全案件一覧</a></div>
@@ -229,6 +233,7 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
 <p><a href="#queue-overview">レーン・次にやる・止めたもの・仮完了をまとめて見る ↓</a></p>
 <h2>いま</h2><div class="now" data-next="1"><small>dashboard-now.js がまだない（ループが動くと書く。すぐ作るなら python3 agent-relay/dashboard/now.py {e(name)}）</small></div>
 <script>
+const PROJECT_NAME = {json.dumps(name, ensure_ascii=False)};
 // ループが待つたびに書く dashboard-now.js を30秒ごとに読み直して描く（file:// でも <script src> は読める）
 {favicon.js_updater()}function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]))}}
 function renderBadges(badges){{
@@ -496,27 +501,68 @@ function renderDoneTasksBox(tasks){{
   }}).join('');
   return '<div class="ds-tasks"><div class="ds-tasks-head"><b>運用タスク（要修正ではない ToDo）</b><small>チェック済のみ一括消化：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div><ul>'+lis+'</ul></div>';
 }}
+function renderShotLink(relPath,label){{
+  const fname=String(relPath||'').split('/').pop();
+  if(!fname) return '';
+  return '<a class="ds-shot-link" href="intents/browser-checks/'+esc(fname)+'" data-shot-file="'+esc(fname)+'" target="_blank" rel="noopener">'+esc(label)+'</a>';
+}}
+function renderEvidenceHtml(ev){{
+  if(!ev||ev.kind!=='browser_check') return '';
+  const cls=ev.badge_cls||'out';
+  const lbl=ev.badge_label||ev.verdict||'ブラウザ確認';
+  const shots=Array.isArray(ev.screenshots)?ev.screenshots:[];
+  const links=shots.map((s,i)=>renderShotLink(s,'スクショ'+(i+1))).filter(Boolean).join(' ');
+  const sum=ev.summary?' <small>'+esc(ev.summary)+'</small>':'';
+  const sh=links?' <span class="ds-shots">'+links+'</span>':'';
+  return '<div class="ds-ev"><span class="t '+esc(cls)+'">'+esc(lbl)+'</span>'+sum+sh+'</div>';
+}}
+function renderBrowserHistoryBox(recent){{
+  if(!Array.isArray(recent)||!recent.length) return '';
+  const lis=recent.map(r=>{{
+    const qlink='<a href="#" class="qid" data-full="'+esc(r.full_line||r.item_id)+'">'+esc(r.item_id)+'</a>';
+    const shots=Array.isArray(r.screenshots)?r.screenshots:[];
+    const links=shots.map((s,i)=>renderShotLink(s,'スクショ'+(i+1))).filter(Boolean).join(' ');
+    const sh=links?' <span class="ds-shots">'+links+'</span>':'';
+    const at=r.checked_at?' <small>('+esc(r.checked_at)+')</small>':'';
+    const sum=r.summary?' <small>— '+esc(r.summary)+'</small>':'';
+    return '<li>'+qlink+' <code class="ds-cid">'+esc(r.check_id)+'</code> <span class="t '+esc(r.badge_cls||'ok')+'">'+esc(r.badge_label||'ブラウザOK')+'</span> <span class="ds-body">'+esc(r.display_text||'')+'</span>'+sum+sh+at+'</li>';
+  }}).join('');
+  return '<details class="ds-browser-history"><summary>直近のブラウザ確認済み証跡（'+recent.length+'件）</summary><ul>'+lis+'</ul></details>';
+}}
+function rewriteEvidenceLinks(root){{
+  if(typeof location==='undefined'||(location.protocol!=='http:'&&location.protocol!=='https:')) return;
+  const scope=root||document;
+  scope.querySelectorAll('a.ds-shot-link[data-shot-file]').forEach(a=>{{
+    const fname=a.dataset.shotFile;
+    if(fname) a.setAttribute('href','/project/'+encodeURIComponent(PROJECT_NAME)+'/evidence/'+encodeURIComponent(fname));
+  }});
+}}
 function renderDoneStatusPanel(v){{
   const el=document.getElementById('done-status-panel');
   if(!el||!v) return;
-  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[]}});
+  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[],r:v.recent_browser_checks||[]}});
   if(sig===_doneSig) return;
   _doneSig=sig;
   const openTasks=new Set([...el.querySelectorAll('details.ds-more-ids')].filter(x=>x.open).map(x=>x.dataset.tkey));
   const prevFold=el.querySelector('details.fold-more');
   const wasFoldOpen=!!(prevFold&&prevFold.open);
+  const prevHist=el.querySelector('details.ds-browser-history');
+  const wasHistOpen=!!(prevHist&&prevHist.open);
   const prevSel=el.querySelector('select[data-ds-filter]');
   const prevVal=prevSel?prevSel.value:'';
   if(v.state==='invalid'||v.state==='unsupported_schema'){{
     el.innerHTML='<p><span class="t ng">⛔ '+esc(v.error||'台帳エラー')+'</span></p>';
     return;
   }}
-  const items=v.items||[], tasks=v.tasks||[], c=v.counts||{{}};
+  const items=v.items||[], tasks=v.tasks||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
   const tasksHtml=renderDoneTasksBox(tasks);
+  const histHtml=renderBrowserHistoryBox(recentBc);
   if(!items.length){{
     const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（台帳上の正式完了 '+(c.done||0)+'件）';
-    el.innerHTML=tasksHtml+'<p><small>'+esc(note)+'</small></p>';
+    el.innerHTML=tasksHtml+'<p><small>'+esc(note)+'</small></p>'+histHtml;
     el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
+    if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
+    rewriteEvidenceLinks(el);
     return;
   }}
   const bits=['仮完了 '+(c.provisional||0)+'件'];
@@ -550,7 +596,8 @@ function renderDoneStatusPanel(v){{
         ?' <span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>':'';
       const body=x.display_text||stripDonePrefix(x.text);
       const nt=x.note?' <small>— '+esc(x.note)+'</small>':'';
-      return '<li'+(isRes?' class="ds-resolved"':'')+'><span class="t out">'+esc(x.kind_label)+'</span>'+stTag+ht+' <span class="ds-body">'+esc(body)+'</span>'+nt+' <code class="ds-cid">'+esc(x.id)+'</code></li>';
+      const evHtml=renderEvidenceHtml(x.evidence);
+      return '<li'+(isRes?' class="ds-resolved"':'')+'><span class="t out">'+esc(x.kind_label)+'</span>'+stTag+ht+' <span class="ds-body">'+esc(body)+'</span>'+nt+' <code class="ds-cid">'+esc(x.id)+'</code>'+evHtml+'</li>';
     }};
     const lis=openCh.map(x=>renderLi(x,false)).concat(resolvedCh.map(x=>renderLi(x,true))).join('');
     const qlink='<a href="#" class="qid" data-full="'+esc(it.full_line||it.id)+'">'+esc(it.id)+'</a>';
@@ -570,11 +617,13 @@ function renderDoneStatusPanel(v){{
     +'<option value="linked_waiting">別対処待ち</option>'
     +'<option value="manual_waiting">確認待ち</option>'
     +'</select></div>'
-    +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml;
+    +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml+histHtml;
   el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
   if(wasFoldOpen){{const d=el.querySelector('details.fold-more'); if(d) d.open=true;}}
+  if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
   const sel=el.querySelector('select[data-ds-filter]');
   if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el); applyDoneStatusFilter(el);}}
+  rewriteEvidenceLinks(el);
 }}
 document.addEventListener('change',ev=>{{
   const sel=ev.target.closest('#done-status-panel select[data-ds-filter]');
@@ -611,6 +660,10 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
     nl.setAttribute('href','/');
     const dup=Array.from(document.querySelectorAll('a[href="/"]')).some(a=>a!==nl&&a.textContent.includes('全案件一覧'));
     if(dup&&nl.parentElement) nl.parentElement.hidden=true;
+  }}
+  if(typeof document!=='undefined'){{
+    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',()=>rewriteEvidenceLinks());
+    else rewriteEvidenceLinks();
   }}
 }}
 </script>

@@ -12,13 +12,16 @@
 """
 import argparse
 import datetime
+import errno
 import html
 import http.server
 import json
 import os
 import pathlib
 import re
+import socket
 import socketserver
+import stat
 import sys
 import urllib.parse
 
@@ -35,6 +38,85 @@ import queue_events  # noqa: E402
 e = html.escape
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
+EVIDENCE_FILENAME_RE = re.compile(r"^Q\d+\.C\d+\.20\d{6}T\d{6}Z-[0-9a-f]{8}-\d+\.png$")
+MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_BAD_RAW_PATH_RE = re.compile(r"(?:%2f|%5c|\x00)", re.IGNORECASE)
+
+
+def build_allowed_hosts(port, is_ipv6=False):
+    p = int(port)
+    if is_ipv6:
+        return frozenset({f"localhost:{p}", f"[::1]:{p}"})
+    return frozenset({f"localhost:{p}", f"127.0.0.1:{p}"})
+
+
+def is_allowed_host_headers(host_headers, allowed_hosts):
+    if not host_headers or len(host_headers) != 1:
+        return False
+    raw = str(host_headers[0])
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\t", " ", "\x00")):
+        return False
+    # 末尾ドット（localhost.:port 等）を拒否
+    host_only = raw.rsplit(":", 1)[0] if (":" in raw and not raw.endswith("]")) else raw
+    if host_only.endswith("."):
+        return False
+    norm = raw.lower()
+    return norm in allowed_hosts
+
+
+def _read_evidence_png(pdir, filename):
+    """<DIR> -> intents -> browser-checks -> <filename> を単一 fd（O_NOFOLLOW）で読み取り検証する。
+    返り値: (status_code, content_type, body_bytes)"""
+    if not EVIDENCE_FILENAME_RE.match(filename):
+        return 400, "text/plain; charset=utf-8", b"bad evidence filename\n"
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY
+    file_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+        file_flags |= os.O_NOFOLLOW
+
+    pdir_fd = -1
+    intents_fd = -1
+    bc_fd = -1
+    file_fd = -1
+    try:
+        pdir_fd = os.open(os.path.realpath(pdir), dir_flags)
+        intents_fd = os.open("intents", dir_flags, dir_fd=pdir_fd)
+        bc_fd = os.open("browser-checks", dir_flags, dir_fd=intents_fd)
+        file_fd = os.open(filename, file_flags, dir_fd=bc_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return 403, "text/plain; charset=utf-8", b"forbidden\n"
+        if st.st_size <= 0 or st.st_size > MAX_EVIDENCE_BYTES:
+            return 403, "text/plain; charset=utf-8", b"evidence size invalid\n"
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_EVIDENCE_BYTES:
+                return 403, "text/plain; charset=utf-8", b"evidence size exceeded\n"
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if not data.startswith(PNG_MAGIC):
+            return 403, "text/plain; charset=utf-8", b"invalid png\n"
+        return 200, "image/png", data
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return 404, "text/plain; charset=utf-8", b"evidence not found\n"
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            return 403, "text/plain; charset=utf-8", b"forbidden\n"
+        return 404, "text/plain; charset=utf-8", b"evidence not found\n"
+    finally:
+        for fd in (file_fd, bc_fd, intents_fd, pdir_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def is_valid_project_name(name):
@@ -214,6 +296,10 @@ h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid 
 .ds-summary{{color:#59636e;font-size:12px}} .ds-checks{{margin:0;padding-left:18px}} .ds-checks li{{margin:4px 0;font-size:13px;line-height:1.55}}
 .ds-cid{{color:#59636e;font-size:11px;margin-left:4px;background:#f6f8fa;padding:1px 4px;border-radius:4px}}
 .ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
+.ds-ev{{margin-top:4px;padding:4px 8px;background:#f6f8fa;border-radius:6px;font-size:12px}}
+.ds-shot-link{{margin-left:6px;color:#0969da;text-decoration:none;font-size:12px}} .ds-shot-link:hover{{text-decoration:underline}}
+.ds-browser-history{{margin-top:12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
+.ds-browser-history ul{{margin:6px 0 0;padding-left:18px}} .ds-browser-history li{{margin:4px 0;font-size:12px;line-height:1.55}}
 .queue-history{{overflow-wrap:anywhere}}
 @media (min-width:800px){{.queue-history{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}}}}
 small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:anywhere}} details>summary{{cursor:pointer;font-size:13px}} details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>summary::after{{content:"を閉じる"}} details.fold-more>ul{{margin-top:4px}} details.fold-more>details{{margin-left:14px}}
@@ -232,13 +318,17 @@ small{{color:#59636e}} a{{color:#0969da}} details{{margin:6px 0;overflow-wrap:an
 </div>
 <h2>次にやる</h2><ol>{q_next}</ol>
 <h2>止めたもの（人が見る）</h2><ul>{q_stopped}</ul>
-<section><h2>仮完了・要確認</h2>{done_status_view.html_of(snap["done_status"]) if snap.get("done_status") else ""}</section>
+<section><h2>仮完了・要確認</h2>{done_status_view.html_of(snap["done_status"], evidence_url_prefix=f"/project/{urllib.parse.quote(name, safe='')}/evidence/") if snap.get("done_status") else ""}</section>
 </body></html>"""
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+
+class ThreadingHTTPServerV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def dispatch_request(norm_home, method, raw_path):
@@ -248,6 +338,8 @@ def dispatch_request(norm_home, method, raw_path):
 
     parsed = urllib.parse.urlsplit(raw_path)
     path = parsed.path
+    if _BAD_RAW_PATH_RE.search(path):
+        return 400, "text/plain; charset=utf-8", b"bad request\n", {}
 
     if path in ("/", "/index.html"):
         return 200, "text/html; charset=utf-8", render_index_html(norm_home).encode("utf-8"), {}
@@ -285,6 +377,12 @@ def dispatch_request(norm_home, method, raw_path):
             js = ("window.RELAY_NOW = " + json.dumps(snap, ensure_ascii=False) + ";\n").encode("utf-8")
             return 200, "application/javascript; charset=utf-8", js, {}
 
+        if len(parts) >= 2 and sub == "evidence":
+            if len(parts) != 3 or ".." in parts[2]:
+                return 400, "text/plain; charset=utf-8", b"bad request\n", {}
+            code, ctype, body = _read_evidence_png(pdir, parts[2])
+            return code, ctype, body, {}
+
         if len(parts) == 2 and sub == "dashboard.html":
             html_path = os.path.join(pdir, "dashboard.html")
             if os.path.isfile(html_path):
@@ -307,7 +405,7 @@ def dispatch_request(norm_home, method, raw_path):
     return 404, "text/plain; charset=utf-8", b"not found\n", {}
 
 
-def make_handler(home_dir):
+def make_handler(home_dir, allowed_hosts=None):
     norm_home = os.path.realpath(home_dir)
 
     class DashboardHandler(http.server.BaseHTTPRequestHandler):
@@ -315,8 +413,26 @@ def make_handler(home_dir):
             sys.stdout.write(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {self.address_string()} {fmt % args}\n")
             sys.stdout.flush()
 
+        def _resolved_allowed_hosts(self):
+            if allowed_hosts is not None:
+                return allowed_hosts
+            srv = getattr(self, "server", None)
+            if srv is not None:
+                is_v6 = getattr(srv, "address_family", socket.AF_INET) == socket.AF_INET6
+                port = srv.server_address[1]
+                return build_allowed_hosts(port, is_ipv6=is_v6)
+            return build_allowed_hosts(DEFAULT_PORT, is_ipv6=False)
+
         def _handle(self, method):
-            code, ctype, body, extra = dispatch_request(norm_home, method, self.path)
+            host_headers = self.headers.get_all("Host") or []
+            if not is_allowed_host_headers(host_headers, self._resolved_allowed_hosts()):
+                code, ctype, body, extra = 403, "text/plain; charset=utf-8", b"forbidden host\n", {}
+            else:
+                raw_path_only = urllib.parse.urlsplit(self.path).path
+                if _BAD_RAW_PATH_RE.search(raw_path_only) or ".." in raw_path_only.split("/"):
+                    code, ctype, body, extra = 400, "text/plain; charset=utf-8", b"bad request\n", {}
+                else:
+                    code, ctype, body, extra = dispatch_request(norm_home, method, self.path)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -340,6 +456,13 @@ def make_handler(home_dir):
     return DashboardHandler
 
 
+def create_server(host, port, home_dir):
+    is_v6 = (host == "::1")
+    srv_cls = ThreadingHTTPServerV6 if is_v6 else ThreadingHTTPServer
+    server = srv_cls((host, port), make_handler(home_dir))
+    return server
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="agent-relay 読み取り専用ダッシュボード HTTP サーバー")
     parser.add_argument("--host", default=DEFAULT_HOST)
@@ -354,8 +477,9 @@ def main(argv=None):
         print(f"エラー：ポート番号が範囲外です：{args.port}", file=sys.stderr)
         return 2
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.home))
-    print(f"Agent Relay Dashboard Server listening on http://{args.host}:{args.port}/ (home={os.path.realpath(args.home)})", flush=True)
+    server = create_server(args.host, args.port, args.home)
+    host_disp = f"[{args.host}]" if ":" in args.host else args.host
+    print(f"Agent Relay Dashboard Server listening on http://{host_disp}:{server.server_address[1]}/ (home={os.path.realpath(args.home)})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

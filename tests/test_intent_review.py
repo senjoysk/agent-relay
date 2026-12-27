@@ -11,6 +11,10 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401
+import quiet_notify  # noqa: E402,F401
+
 ROOT = Path(__file__).resolve().parent.parent
 AGENT_RELAY = ROOT / "bin" / "agent-relay"
 RELAY_OPS = ROOT / "bin" / "relay-ops"

@@ -202,6 +202,82 @@ def cmd_intent(argv):
     print(f"不明な intent サブコマンド：{sub}", file=sys.stderr)
     return 2
 
+def _validate_browser_context_path(relay_dir):
+    root = pathlib.Path(relay_dir).resolve()
+    target = root / "browser-context.md"
+    if target.is_symlink():
+        return None, f"browser-context.md に symlink は使えない：{target}"
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None, f"browser-context.md のパスが許可範囲外：{target}"
+    return target, ""
+
+
+def cmd_browser_context(argv):
+    if len(argv) < 2:
+        print("使い方：relay-ops browser-context <DIR> <set|show|remove> [--file <path>]", file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    sub = argv[1]
+    rest = argv[2:]
+    target, err = _validate_browser_context_path(d)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    if sub == "set":
+        file_path = None
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--file" and i + 1 < len(rest):
+                file_path = rest[i + 1]
+                i += 2
+            else:
+                print(f"不明な引数：{rest[i]}", file=sys.stderr)
+                return 2
+        try:
+            if file_path is not None:
+                src = pathlib.Path(file_path)
+                if not src.is_file():
+                    print(f"ファイルが見つからない：{src}", file=sys.stderr)
+                    return 1
+                raw = src.read_bytes()
+            else:
+                raw = sys.stdin.buffer.read(INTENT_MAX_BYTES + 1)
+        except OSError as exc:
+            print(f"browser-context を読めない：{exc}", file=sys.stderr)
+            return 1
+        data_bytes, verr = _read_and_validate_intent_bytes(raw)
+        if verr:
+            print(verr.replace("意図メモ", "browser-context"), file=sys.stderr)
+            return 1
+        _durable_write_bytes(target, data_bytes, staging_dir=d / "intents" / ".staging")
+        print(f"browser-context.md を保存した（{len(data_bytes)} バイト・hash={hashlib.sha256(data_bytes).hexdigest()[:16]}）")
+        return 0
+    if sub == "show":
+        if rest:
+            print("使い方：relay-ops browser-context <DIR> show", file=sys.stderr)
+            return 2
+        if not target.is_file():
+            print("browser-context.md は未設定である", file=sys.stderr)
+            return 1
+        sys.stdout.write(target.read_text(encoding="utf-8", errors="replace"))
+        return 0
+    if sub == "remove":
+        if rest:
+            print("使い方：relay-ops browser-context <DIR> remove", file=sys.stderr)
+            return 2
+        if not target.is_file():
+            print("browser-context.md は未設定である", file=sys.stderr)
+            return 1
+        _trash_or_move(target, d / "intents" / ".trash", "browser-context.removed")
+        print("browser-context.md を削除した")
+        return 0
+    print(f"不明な browser-context サブコマンド：{sub}", file=sys.stderr)
+    return 2
+
+
 
 def cmd_snapshot_lane_intent(argv):
     """配布時に意図メモと設定スナップショット（dispatch_id, review_required 等）をレーンへ耐久固定する。"""
@@ -3611,6 +3687,7 @@ def main(argv):
         "merge-receipt": cmd_merge_receipt,
         "mark-done-recorded": cmd_mark_done_recorded,
         "intent": cmd_intent,
+        "browser-context": cmd_browser_context,
         "snapshot-lane-intent": cmd_snapshot_lane_intent,
         "archive-lane-intent": cmd_archive_lane_intent,
         "item-in-todo": cmd_item_in_todo,

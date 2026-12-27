@@ -1,0 +1,973 @@
+#!/usr/bin/env node
+/**
+ * agent-relay 実ブラウザ検証用 Playwright MCP サーバー（Streamable HTTP / loopback 専用）。
+ *
+ * 設計契約（plans/browser-check.md）：
+ * - 127.0.0.1:<ephemeral_port>/mcp で JSON-RPC 2.0 (MCP Streamable HTTP) を待ち受ける。
+ * - Authorization: Bearer <token> を定数時間比較で検証する。
+ * - 多層ネットワーク隔離：
+ *     Chrome フラグ + serviceWorkers:'block' + context.route + context.routeWebSocket
+ *     により --allowed-origins 外の通信（HTTP/HTTPS/WS/WSS/file 等）をすべて遮断する。
+ * - すべてのツール呼出し・pageerror・HTTP 5xx/4xx・console error・スクショ証跡を
+ *   --event-log（0600）へ機械記録する。
+ * - 削除禁止契約：本ファイル内ではファイル削除 API を一切使用しない。
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import path from "node:path";
+import process from "node:process";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_SCREENSHOTS = 6;
+const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
+const MAX_WAIT_MS = 5000;
+const NAV_TIMEOUT_MS = 20000;
+const ACTION_TIMEOUT_MS = 10000;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function parseArgs(argv) {
+  const opts = {
+    listenPort: 0,
+    portFile: "",
+    authTokenFile: "",
+    allowedOrigins: [],
+    shotDir: "",
+    eventLog: "",
+    chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    playwrightDir: "",
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const next = () => {
+      if (i + 1 >= argv.length) {
+        throw new Error(`missing value for ${a}`);
+      }
+      i += 1;
+      return argv[i];
+    };
+    if (a === "--listen-port") {
+      opts.listenPort = Number.parseInt(next(), 10);
+    } else if (a === "--port-file") {
+      opts.portFile = next();
+    } else if (a === "--auth-token-file") {
+      opts.authTokenFile = next();
+    } else if (a === "--allowed-origins") {
+      opts.allowedOrigins = next()
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (a === "--shot-dir") {
+      opts.shotDir = next();
+    } else if (a === "--event-log") {
+      opts.eventLog = next();
+    } else if (a === "--chrome-path") {
+      opts.chromePath = next();
+    } else if (a === "--playwright-dir") {
+      opts.playwrightDir = next();
+    } else {
+      throw new Error(`unknown argument: ${a}`);
+    }
+  }
+  if (!opts.authTokenFile) throw new Error("--auth-token-file is required");
+  if (!opts.allowedOrigins.length) throw new Error("--allowed-origins is required");
+  if (!opts.shotDir) throw new Error("--shot-dir is required");
+  if (!opts.eventLog) throw new Error("--event-log is required");
+  return opts;
+}
+
+function normalizeOrigin(raw) {
+  const u = new URL(raw);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`unsupported origin protocol: ${raw}`);
+  }
+  const host = u.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    throw new Error(`non-loopback origin rejected: ${raw}`);
+  }
+  return u.origin.toLowerCase();
+}
+
+function loadPlaywright(playwrightDir) {
+  const candidates = [];
+  if (playwrightDir) {
+    candidates.push(path.join(playwrightDir, "node_modules", "playwright-core"));
+    candidates.push(path.join(playwrightDir, "playwright-core"));
+  }
+  if (process.env.BROWSER_CHECK_PLAYWRIGHT_DIR) {
+    candidates.push(path.join(process.env.BROWSER_CHECK_PLAYWRIGHT_DIR, "node_modules", "playwright-core"));
+  }
+  if (process.env.NODE_PATH) {
+    for (const p of process.env.NODE_PATH.split(path.delimiter)) {
+      if (p) candidates.push(path.join(p, "playwright-core"));
+    }
+  }
+  const req = createRequire(import.meta.url);
+  for (const cand of candidates) {
+    try {
+      return req(cand);
+    } catch {
+      // try next candidate
+    }
+  }
+  return req("playwright-core");
+}
+
+function sanitizeText(s, maxLen = 300) {
+  const cleaned = String(s ?? "")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length > maxLen) return `${cleaned.slice(0, maxLen - 1)}…`;
+  return cleaned;
+}
+
+function sanitizeShotName(name) {
+  const base = String(name || "shot")
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40);
+  return base || "shot";
+}
+
+function clampInt(val, defVal, minVal, maxVal) {
+  if (val === undefined || val === null) return defVal;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return defVal;
+  return Math.max(minVal, Math.min(maxVal, Math.trunc(n)));
+}
+
+function timingSafeBearerMatch(headerValue, expectedToken) {
+  if (typeof headerValue !== "string") return false;
+  const prefix = "Bearer ";
+  if (!headerValue.startsWith(prefix)) return false;
+  const provided = Buffer.from(headerValue.slice(prefix.length), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
+const TOOL_DEFS = [
+  {
+    name: "open_tab",
+    description:
+      "指定した session（default または alt）と tab（A または B）を開いて URL へ遷移する。同一 session の A/B は Cookie・localStorage を共有し、alt は独立コンテキスト。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab", "url"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        url: { type: "string" },
+        width: { type: "integer", minimum: 320, maximum: 2560, default: 1280 },
+        height: { type: "integer", minimum: 320, maximum: 2560, default: 800 },
+      },
+    },
+  },
+  {
+    name: "set_viewport",
+    description: "指定タブのビューポート幅・高さを変更する。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab", "width", "height"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        width: { type: "integer", minimum: 320, maximum: 2560 },
+        height: { type: "integer", minimum: 320, maximum: 2560 },
+      },
+    },
+  },
+  {
+    name: "navigate",
+    description: "既存タブを指定 URL へ遷移させる。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab", "url"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        url: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "inspect_page",
+    description: "現在ページの URL・タイトル・横はみ出し・主要リンク/ボタン/入力欄・本文抜粋を取得する。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        selector: { type: "string" },
+        max_chars: { type: "integer", minimum: 200, maximum: 12000, default: 4000 },
+      },
+    },
+  },
+  {
+    name: "click",
+    description: "CSS セレクタまたは表示テキストで要素をクリックする。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        selector: { type: "string" },
+        text: { type: "string" },
+        nth: { type: "integer", minimum: 0, maximum: 50, default: 0 },
+      },
+    },
+  },
+  {
+    name: "hover",
+    description: "CSS セレクタまたは表示テキストの要素へマウスオーバーする。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        selector: { type: "string" },
+        text: { type: "string" },
+        nth: { type: "integer", minimum: 0, maximum: 50, default: 0 },
+      },
+    },
+  },
+  {
+    name: "fill_and_key",
+    description: "入力欄へ値を設定し、必要なら Enter や Tab 等のキーを送信する。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab", "selector"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        selector: { type: "string" },
+        value: { type: "string" },
+        key: { type: "string" },
+        clear: { type: "boolean", default: true },
+      },
+    },
+  },
+  {
+    name: "wait",
+    description: "短時間待機（最大 5000ms）または指定セレクタの表示・非表示を待つ。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        ms: { type: "integer", minimum: 50, maximum: 5000 },
+        selector: { type: "string" },
+        state: { type: "string", enum: ["visible", "hidden", "attached"], default: "visible" },
+      },
+    },
+  },
+  {
+    name: "screenshot",
+    description: "指定タブの PNG スクリーンショットを撮影し、Read ツールで視覚確認できるファイルパスを返す（最大 6 枚）。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tab", "name"],
+      properties: {
+        session: { type: "string", enum: ["default", "alt"], default: "default" },
+        tab: { type: "string", enum: ["A", "B"] },
+        name: { type: "string" },
+        full_page: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
+    name: "get_diagnostics",
+    description: "これまでに記録された pageerrors・http_5xx・http_4xx・console_errors・スクショ一覧を返す。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+  },
+];
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const allowedOriginSet = new Set(opts.allowedOrigins.map(normalizeOrigin));
+  const authToken = fs.readFileSync(opts.authTokenFile, "utf8").trim();
+  if (!authToken) {
+    throw new Error("auth token file is empty");
+  }
+  const realShotDir = fs.realpathSync(opts.shotDir);
+  const eventLogPath = path.resolve(opts.eventLog);
+  const pw = loadPlaywright(opts.playwrightDir);
+  const { chromium } = pw;
+
+  const events = {
+    schema_version: 1,
+    allowed_origins: Array.from(allowedOriginSet),
+    calls: [],
+    pageerrors: [],
+    http_5xx: [],
+    http_4xx: [],
+    console_errors: [],
+    screenshots: [],
+    blocked_requests: [],
+  };
+  let callSeq = 0;
+  let http4xxSeq = 0;
+
+  function flushEvents() {
+    const tmpPath = `${eventLogPath}.tmp`;
+    const payload = `${JSON.stringify(events, null, 2)}\n`;
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, eventLogPath);
+  }
+  flushEvents();
+
+  let browser = null;
+  const contexts = new Map(); // session -> BrowserContext
+  const pages = new Map(); // `${session}:${tab}` -> Page
+  const dialogs = new Map(); // `${session}:${tab}` -> string[]
+
+  function isUrlAllowed(rawUrl) {
+    if (rawUrl === "about:blank") return true;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        return allowedOriginSet.has(u.origin.toLowerCase());
+      }
+      if (u.protocol === "ws:" || u.protocol === "wss:") {
+        const mapped = `${u.protocol === "wss:" ? "https:" : "http:"}//${u.host}`.toLowerCase();
+        return allowedOriginSet.has(mapped);
+      }
+      if (u.protocol === "data:" || u.protocol === "blob:") {
+        // インライン画像・フォント等の data:/blob: は外部通信ではないが、明示遷移先には使わせない（route 側のみ判定）
+        return false;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function isSubresourceUrlAllowed(rawUrl) {
+    if (rawUrl === "about:blank") return true;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol === "data:" || u.protocol === "blob:") return true;
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        return allowedOriginSet.has(u.origin.toLowerCase());
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function ensureBrowser() {
+    if (browser) return browser;
+    browser = await chromium.launch({
+      executablePath: opts.chromePath,
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-crash-reporter",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      ],
+    });
+    return browser;
+  }
+
+  async function ensureContext(session) {
+    const s = session === "alt" ? "alt" : "default";
+    if (contexts.has(s)) return contexts.get(s);
+    const b = await ensureBrowser();
+    const ctx = await b.newContext({
+      viewport: { width: 1280, height: 800 },
+      serviceWorkers: "block",
+    });
+    await ctx.route("**/*", async (route) => {
+      const url = route.request().url();
+      if (isSubresourceUrlAllowed(url)) {
+        await route.continue();
+      } else {
+        if (events.blocked_requests.length < 50) {
+          events.blocked_requests.push({
+            seq: callSeq,
+            kind: "http",
+            url: sanitizeText(url, 180),
+          });
+        }
+        await route.abort("blockedbyclient");
+      }
+    });
+    if (typeof ctx.routeWebSocket === "function") {
+      await ctx.routeWebSocket("**/*", (ws) => {
+        const url = ws.url();
+        if (isUrlAllowed(url)) {
+          ws.connectToServer();
+        } else {
+          if (events.blocked_requests.length < 50) {
+            events.blocked_requests.push({
+              seq: callSeq,
+              kind: "ws",
+              url: sanitizeText(url, 180),
+            });
+          }
+          ws.close({ code: 1008, reason: "blocked by relay policy" });
+        }
+      });
+    }
+    contexts.set(s, ctx);
+    return ctx;
+  }
+
+  function tabKey(args) {
+    const session = args?.session === "alt" ? "alt" : "default";
+    const tab = args?.tab === "B" ? "B" : "A";
+    return { session, tab, key: `${session}:${tab}` };
+  }
+
+  function attachPageListeners(page, key) {
+    dialogs.set(key, []);
+    page.on("dialog", async (dialog) => {
+      const msg = sanitizeText(`${dialog.type()}: ${dialog.message()}`, 200);
+      const list = dialogs.get(key) || [];
+      if (list.length < 20) list.push(msg);
+      dialogs.set(key, list);
+      try {
+        await dialog.dismiss();
+      } catch {
+        // ignore
+      }
+    });
+    page.on("pageerror", (err) => {
+      events.pageerrors.push({
+        seq: callSeq,
+        tab: key,
+        message: sanitizeText(err?.message || String(err), 240),
+      });
+      flushEvents();
+    });
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        events.console_errors.push({
+          seq: callSeq,
+          tab: key,
+          text: sanitizeText(msg.text(), 240),
+        });
+        flushEvents();
+      }
+    });
+    page.on("response", (res) => {
+      const status = res.status();
+      if (status < 400) return;
+      let pathname = "/";
+      let method = "GET";
+      try {
+        pathname = new URL(res.url()).pathname || "/";
+      } catch {
+        pathname = sanitizeText(res.url(), 160);
+      }
+      try {
+        method = String(res.request().method() || "GET").toUpperCase();
+      } catch {
+        method = "GET";
+      }
+      if (status >= 500) {
+        events.http_5xx.push({
+          seq: callSeq,
+          tab: key,
+          method,
+          path: pathname,
+          status,
+        });
+        flushEvents();
+      } else if (status >= 400 && status <= 499) {
+        http4xxSeq += 1;
+        events.http_4xx.push({
+          seq: http4xxSeq,
+          call_seq: callSeq,
+          tab: key,
+          method,
+          path: pathname,
+          status,
+        });
+        flushEvents();
+      }
+    });
+  }
+
+  function requirePage(args) {
+    const { key } = tabKey(args);
+    const p = pages.get(key);
+    if (!p) {
+      throw new Error(`tab ${key} is not open; call open_tab first`);
+    }
+    return { page: p, key };
+  }
+
+  function resolveLocator(page, args) {
+    const nth = clampInt(args?.nth, 0, 0, 50);
+    if (args?.selector && args?.text) {
+      return page.locator(String(args.selector), { hasText: String(args.text) }).nth(nth);
+    }
+    if (args?.selector) {
+      return page.locator(String(args.selector)).nth(nth);
+    }
+    if (args?.text) {
+      return page.getByText(String(args.text)).nth(nth);
+    }
+    throw new Error("either selector or text is required");
+  }
+
+  async function executeTool(name, args) {
+    const a = args && typeof args === "object" ? args : {};
+    if (name === "open_tab") {
+      const url = String(a.url || "").trim();
+      if (!isUrlAllowed(url)) {
+        throw new Error(`URL origin not allowed: ${url}`);
+      }
+      const { session, key } = tabKey(a);
+      const width = clampInt(a.width, 1280, 320, 2560);
+      const height = clampInt(a.height, 800, 320, 2560);
+      const ctx = await ensureContext(session);
+      let page = pages.get(key);
+      if (!page || page.isClosed()) {
+        page = await ctx.newPage();
+        attachPageListeners(page, key);
+        pages.set(key, page);
+      }
+      await page.setViewportSize({ width, height });
+      const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(300);
+      return {
+        tab: key,
+        url: page.url(),
+        status: res ? res.status() : null,
+        title: await page.title(),
+        viewport: page.viewportSize(),
+      };
+    }
+
+    if (name === "set_viewport") {
+      const { page, key } = requirePage(a);
+      const width = clampInt(a.width, 1280, 320, 2560);
+      const height = clampInt(a.height, 800, 320, 2560);
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(150);
+      return { tab: key, viewport: page.viewportSize() };
+    }
+
+    if (name === "navigate") {
+      const { page, key } = requirePage(a);
+      const url = String(a.url || "").trim();
+      if (!isUrlAllowed(url)) {
+        throw new Error(`URL origin not allowed: ${url}`);
+      }
+      const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(300);
+      return {
+        tab: key,
+        url: page.url(),
+        status: res ? res.status() : null,
+        title: await page.title(),
+      };
+    }
+
+    if (name === "inspect_page") {
+      const { page, key } = requirePage(a);
+      const selector = a.selector ? String(a.selector) : "";
+      const maxChars = clampInt(a.max_chars, 4000, 200, 12000);
+      const info = await page.evaluate(
+        ({ sel, limit }) => {
+          const root = sel ? document.querySelector(sel) : document.body;
+          if (!root) {
+            return { found: false };
+          }
+          const isVis = (el) => {
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const headings = Array.from(root.querySelectorAll("h1,h2,h3,[role='heading']"))
+            .filter(isVis)
+            .slice(0, 20)
+            .map((el) => ({ tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 120) }));
+          const links = Array.from(root.querySelectorAll("a[href]"))
+            .filter(isVis)
+            .slice(0, 40)
+            .map((el) => ({
+              text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 80),
+              href: el.getAttribute("href") || "",
+            }));
+          const buttons = Array.from(root.querySelectorAll("button,[role='button'],input[type='submit']"))
+            .filter(isVis)
+            .slice(0, 40)
+            .map((el) => ({
+              text: (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().slice(0, 80),
+              disabled: Boolean(el.disabled),
+            }));
+          const inputs = Array.from(root.querySelectorAll("input,textarea,select"))
+            .filter(isVis)
+            .slice(0, 30)
+            .map((el) => ({
+              tag: el.tagName.toLowerCase(),
+              type: el.getAttribute("type") || "",
+              name: el.getAttribute("name") || "",
+              id: el.getAttribute("id") || "",
+              placeholder: el.getAttribute("placeholder") || "",
+              value: String(el.value ?? "").slice(0, 80),
+            }));
+          const modals = Array.from(document.querySelectorAll("dialog[open],[role='dialog'],[aria-modal='true']"))
+            .filter(isVis)
+            .slice(0, 5)
+            .map((el) => (el.innerText || "").trim().slice(0, 240));
+          const text = String(root.innerText || "").replace(/\s+/g, " ").trim().slice(0, limit);
+          return {
+            found: true,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+            headings,
+            links,
+            buttons,
+            inputs,
+            modals,
+            text,
+          };
+        },
+        { sel: selector, limit: maxChars }
+      );
+      return {
+        tab: key,
+        url: page.url(),
+        title: await page.title(),
+        viewport: page.viewportSize(),
+        dialogs: dialogs.get(key) || [],
+        ...info,
+      };
+    }
+
+    if (name === "click") {
+      const { page, key } = requirePage(a);
+      const loc = resolveLocator(page, a);
+      await loc.click({ timeout: ACTION_TIMEOUT_MS });
+      await page.waitForTimeout(250);
+      return { tab: key, url: page.url(), ok: true };
+    }
+
+    if (name === "hover") {
+      const { page, key } = requirePage(a);
+      const loc = resolveLocator(page, a);
+      await loc.hover({ timeout: ACTION_TIMEOUT_MS });
+      await page.waitForTimeout(150);
+      return { tab: key, url: page.url(), ok: true };
+    }
+
+    if (name === "fill_and_key") {
+      const { page, key } = requirePage(a);
+      const loc = page.locator(String(a.selector)).first();
+      if (a.value !== undefined) {
+        if (a.clear !== false) {
+          await loc.fill(String(a.value), { timeout: ACTION_TIMEOUT_MS });
+        } else {
+          await loc.click({ timeout: ACTION_TIMEOUT_MS });
+          await loc.type(String(a.value), { timeout: ACTION_TIMEOUT_MS });
+        }
+      }
+      if (a.key) {
+        await loc.press(String(a.key), { timeout: ACTION_TIMEOUT_MS });
+      }
+      await page.waitForTimeout(200);
+      return { tab: key, url: page.url(), ok: true };
+    }
+
+    if (name === "wait") {
+      const { page, key } = requirePage(a);
+      if (a.selector) {
+        const state = a.state === "hidden" || a.state === "attached" ? a.state : "visible";
+        const timeout = clampInt(a.ms, MAX_WAIT_MS, 100, MAX_WAIT_MS);
+        await page.locator(String(a.selector)).first().waitFor({ state, timeout });
+        return { tab: key, waited: "selector", selector: String(a.selector), state };
+      }
+      const ms = clampInt(a.ms, 500, 50, MAX_WAIT_MS);
+      await page.waitForTimeout(ms);
+      return { tab: key, waited: "ms", ms };
+    }
+
+    if (name === "screenshot") {
+      const { page, key } = requirePage(a);
+      if (events.screenshots.length >= MAX_SCREENSHOTS) {
+        throw new Error(`screenshot limit reached (${MAX_SCREENSHOTS})`);
+      }
+      const cleanName = sanitizeShotName(a.name);
+      const idx = String(events.screenshots.length + 1).padStart(2, "0");
+      const filename = `${idx}-${cleanName}.png`;
+      const fullPath = path.join(realShotDir, filename);
+      let buf = await page.screenshot({ type: "png", fullPage: Boolean(a.full_page) });
+      if (buf.length > MAX_SCREENSHOT_BYTES && a.full_page) {
+        buf = await page.screenshot({ type: "png", fullPage: false });
+      }
+      if (buf.length > MAX_SCREENSHOT_BYTES) {
+        throw new Error(`screenshot exceeds 2 MiB (${buf.length} bytes)`);
+      }
+      if (buf.length < PNG_MAGIC.length || !buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+        throw new Error("captured buffer is not a valid PNG");
+      }
+      fs.writeFileSync(fullPath, buf, { mode: 0o600 });
+      fs.chmodSync(fullPath, 0o600);
+      const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+      const rec = {
+        name: cleanName,
+        filename,
+        path: fullPath,
+        sha256,
+        bytes: buf.length,
+        after_seq: callSeq,
+      };
+      events.screenshots.push(rec);
+      return {
+        tab: key,
+        url: page.url(),
+        name: cleanName,
+        filename,
+        path: fullPath,
+        bytes: buf.length,
+        sha256,
+        hint: "Use Read tool on the returned path to visually inspect this screenshot.",
+      };
+    }
+
+    if (name === "get_diagnostics") {
+      return {
+        tabs: Array.from(pages.keys()),
+        pageerrors: events.pageerrors,
+        http_5xx: events.http_5xx,
+        http_4xx: events.http_4xx,
+        console_errors: events.console_errors,
+        screenshots: events.screenshots.map((s) => ({
+          name: s.name,
+          filename: s.filename,
+          path: s.path,
+          bytes: s.bytes,
+          after_seq: s.after_seq,
+        })),
+        blocked_requests_count: events.blocked_requests.length,
+      };
+    }
+
+    throw new Error(`unknown tool: ${name}`);
+  }
+
+  let toolQueue = Promise.resolve();
+  function runSerialized(fn) {
+    const p = toolQueue.then(fn, fn);
+    toolQueue = p.catch(() => {});
+    return p;
+  }
+
+  async function handleJsonRpc(msg) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
+      return {
+        jsonrpc: "2.0",
+        id: msg?.id ?? null,
+        error: { code: -32600, message: "Invalid JSON-RPC request" },
+      };
+    }
+    const { id, method, params } = msg;
+    if (method === "notifications/initialized" || method === "notifications/cancelled") {
+      return null;
+    }
+    if (method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+    if (method === "initialize") {
+      const clientProto = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-03-26";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: clientProto,
+          capabilities: { tools: {} },
+          serverInfo: { name: "relay_browser", version: "1.0.0" },
+        },
+      };
+    }
+    if (method === "tools/list") {
+      return { jsonrpc: "2.0", id, result: { tools: TOOL_DEFS } };
+    }
+    if (method === "tools/call") {
+      const toolName = String(params?.name || "");
+      const toolArgs = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+      return await runSerialized(async () => {
+        callSeq += 1;
+        const mySeq = callSeq;
+        const ts = new Date().toISOString();
+        const argsSummary = sanitizeText(JSON.stringify(toolArgs), 200);
+        try {
+          const out = await executeTool(toolName, toolArgs);
+          events.calls.push({ seq: mySeq, ts, tool: toolName, args_summary: argsSummary, ok: true, error: "" });
+          flushEvents();
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(out) }],
+              isError: false,
+            },
+          };
+        } catch (err) {
+          const errMsg = sanitizeText(err?.message || String(err), 240);
+          events.calls.push({ seq: mySeq, ts, tool: toolName, args_summary: argsSummary, ok: false, error: errMsg });
+          flushEvents();
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ error: errMsg }) }],
+              isError: true,
+            },
+          };
+        }
+      });
+    }
+    return {
+      jsonrpc: "2.0",
+      id: id ?? null,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      if (reqUrl.pathname !== "/mcp") {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("not found\n");
+        return;
+      }
+      if (!timingSafeBearerMatch(req.headers.authorization || "", authToken)) {
+        res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("unauthorized\n");
+        return;
+      }
+      if (req.method === "DELETE") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end("{}");
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", Allow: "POST, DELETE" });
+        res.end("method not allowed\n");
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) {
+          res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("payload too large\n");
+          return;
+        }
+        chunks.push(chunk);
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+        return;
+      }
+      if (Array.isArray(parsed)) {
+        const responses = [];
+        for (const item of parsed) {
+          const r = await handleJsonRpc(item);
+          if (r !== null) responses.push(r);
+        }
+        if (!responses.length) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(responses));
+        return;
+      }
+      const reply = await handleJsonRpc(parsed);
+      if (reply === null) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(reply));
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: sanitizeText(err?.message || String(err), 200) }));
+    }
+  });
+
+  async function shutdown() {
+    try {
+      flushEvents();
+    } catch {
+      // ignore
+    }
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {
+        // ignore
+      }
+      browser = null;
+    }
+    process.exit(0);
+  }
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(opts.listenPort, "127.0.0.1", resolve);
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : opts.listenPort;
+  if (opts.portFile) {
+    const tmp = `${opts.portFile}.tmp`;
+    fs.writeFileSync(tmp, `${actualPort}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, opts.portFile);
+  }
+  process.stderr.write(`relay-playwright-mcp listening on http://127.0.0.1:${actualPort}/mcp\n`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`relay-playwright-mcp fatal: ${err?.stack || err}\n`);
+  process.exit(1);
+});

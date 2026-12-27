@@ -3,6 +3,7 @@
 このモジュールは副作用・shell 実行・config の source を一切行わない（serve.py の GET/HEAD 契約を守る）。
 Python 3.9 互換。
 """
+import hashlib
 import html
 import json
 import os
@@ -42,6 +43,14 @@ INTENT_STATUS_BADGES = {
     'unclear': ('mid', '意図要確認'),
     'error': ('ng', '意図未完'),
 }
+BROWSER_VERDICT_BADGES = {
+    'ok': ('ok', 'ブラウザOK'),
+    'ok_unverified_rev': ('mid', 'ブラウザOK（版未証明）'),
+    'needs_fix': ('ng', '画面不具合'),
+    'unclear': ('mid', '画面要確認'),
+    'error': ('ng', 'ブラウザ検証エラー'),
+}
+RECENT_BROWSER_CHECKS_LIMIT = 10
 TASK_PREFIX_LABELS = {
     'PUBLISH': '公開・反映',
 }
@@ -67,6 +76,54 @@ def clean_text(text, max_len=TEXT_MAX_LEN):
     if len(s) > max_len:
         s = s[:max_len - 1] + '…'
     return s
+
+
+def compute_scenario_hash(
+    *,
+    check_id,
+    check_kind,
+    check_source,
+    check_fingerprint,
+    check_text,
+    item_head_oid,
+    commit_msg_bytes,
+    summary,
+    intent_bytes,
+    context_bytes,
+    app_revision,
+    app_build_fingerprint,
+):
+    """snapshot 時と apply-browser-check 時で完全に共有する単一シナリオハッシュ関数（32 hex）。
+    欠損（None）と空（b''）を長さ付きタグで厳密分離し、全 12 入力の曖昧性ゼロ直列化を行う。"""
+    def _to_opt_bytes(val):
+        if val is None:
+            return None
+        if isinstance(val, bytes):
+            return val
+        return str(val).encode('utf-8')
+
+    fields = (
+        ('check_id', _to_opt_bytes(check_id)),
+        ('check_kind', _to_opt_bytes(check_kind)),
+        ('check_source', _to_opt_bytes(check_source)),
+        ('check_fingerprint', _to_opt_bytes(check_fingerprint)),
+        ('check_text', _to_opt_bytes(check_text)),
+        ('item_head_oid', _to_opt_bytes(item_head_oid)),
+        ('commit_msg_bytes', _to_opt_bytes(commit_msg_bytes)),
+        ('summary', _to_opt_bytes(summary)),
+        ('intent_bytes', _to_opt_bytes(intent_bytes)),
+        ('context_bytes', _to_opt_bytes(context_bytes)),
+        ('app_revision', _to_opt_bytes(app_revision)),
+        ('app_build_fingerprint', _to_opt_bytes(app_build_fingerprint)),
+    )
+    h = hashlib.sha256()
+    for tag, bval in fields:
+        tb = tag.encode('ascii')
+        if bval is None:
+            h.update(tb + b':N\n')
+        else:
+            h.update(tb + b':B:' + str(len(bval)).encode('ascii') + b':' + bval + b'\n')
+    return h.hexdigest()[:32]
 
 
 def is_operational_task(check):
@@ -327,15 +384,25 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
     raw_ev = check.get('evidence')
     evidence = None
     if isinstance(raw_ev, dict):
+        ev_verdict = clean_text(raw_ev.get('verdict') or '', 40)
+        vb_cls, vb_label = BROWSER_VERDICT_BADGES.get(ev_verdict, ('out', ev_verdict))
         evidence = {
             'kind': clean_text(raw_ev.get('kind') or '', 40),
             'run_id': clean_text(raw_ev.get('run_id') or '', 64),
+            'verdict': ev_verdict,
+            'badge_cls': vb_cls,
+            'badge_label': vb_label,
+            'checked_at': clean_text(raw_ev.get('checked_at') or '', 32),
+            'item_head_oid': clean_text(raw_ev.get('item_head_oid') or '', 64) if raw_ev.get('item_head_oid') else None,
+            'app_revision': clean_text(raw_ev.get('app_revision') or '', 64) if raw_ev.get('app_revision') else None,
+            'app_build_fingerprint': clean_text(raw_ev.get('app_build_fingerprint') or '', 80) if raw_ev.get('app_build_fingerprint') else None,
+            'scenario_hash': clean_text(raw_ev.get('scenario_hash') or '', 64),
             'report_path': clean_text(raw_ev.get('report_path') or '', 200),
             'screenshots': [
                 clean_text(s, 200) for s in (raw_ev.get('screenshots') or [])
                 if isinstance(s, str) and s.strip()
             ][:10],
-            'summary': clean_text(raw_ev.get('summary') or '', 200),
+            'summary': clean_text(raw_ev.get('summary') or '', 240),
         }
     return {
         'id': check['id'],
@@ -452,6 +519,7 @@ def build_view(relay_dir):
             'items': [],
             'tasks': [],
             'all_items': [],
+            'recent_browser_checks': [],
             'summary_line': '',
             'related_by_hearing': {},
         }
@@ -465,6 +533,7 @@ def build_view(relay_dir):
             'items': [],
             'tasks': [],
             'all_items': [],
+            'recent_browser_checks': [],
             'summary_line': msg,
             'related_by_hearing': {},
         }
@@ -594,6 +663,27 @@ def build_view(relay_dir):
         t_tail = f'（{"・".join(t_sub)}）' if t_sub else ''
         parts.append(f'運用タスク {counts["tasks"]}件{t_tail}')
 
+    recent_browser_checks = []
+    for entry in all_items:
+        for c in entry.get('checks') or []:
+            ev = c.get('evidence')
+            if c.get('state') == 'resolved' and isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+                recent_browser_checks.append({
+                    'item_id': entry['id'],
+                    'full_line': entry.get('full_line') or entry['id'],
+                    'check_id': c['id'],
+                    'display_text': c.get('display_text') or '',
+                    'verdict': ev.get('verdict') or 'ok',
+                    'badge_cls': ev.get('badge_cls') or 'ok',
+                    'badge_label': ev.get('badge_label') or 'ブラウザOK',
+                    'checked_at': ev.get('checked_at') or c.get('resolved_at') or '',
+                    'resolved_by': c.get('resolved_by') or '',
+                    'summary': ev.get('summary') or c.get('note') or '',
+                    'screenshots': list(ev.get('screenshots') or []),
+                })
+    recent_browser_checks.sort(key=lambda r: (r.get('checked_at') or '', r.get('item_id') or '', r.get('check_id') or ''), reverse=True)
+    recent_browser_checks = recent_browser_checks[:RECENT_BROWSER_CHECKS_LIMIT]
+
     return {
         'state': 'ok',
         'error': '',
@@ -603,6 +693,7 @@ def build_view(relay_dir):
         'items': provisional_items,
         'tasks': grouped_tasks,
         'all_items': all_items,
+        'recent_browser_checks': recent_browser_checks,
         'summary_line': '／'.join(parts),
         'related_by_hearing': {str(k): sorted(v, key=_qid_sort_key) for k, v in related_by_hearing.items()},
     }
@@ -644,7 +735,58 @@ def _render_tasks_box(tasks):
     )
 
 
-def html_of(view):
+def _shot_link_html(rel_path, label, evidence_url_prefix=''):
+    e = html.escape
+    fname = os.path.basename(str(rel_path or ''))
+    if not fname:
+        return ''
+    href = f'{evidence_url_prefix}{fname}' if evidence_url_prefix else f'intents/browser-checks/{fname}'
+    return f'<a class="ds-shot-link" href="{e(href)}" data-shot-file="{e(fname)}" target="_blank" rel="noopener">{e(label)}</a>'
+
+
+def _render_evidence_html(ev, evidence_url_prefix=''):
+    if not isinstance(ev, dict) or ev.get('kind') != 'browser_check':
+        return ''
+    e = html.escape
+    b_cls = ev.get('badge_cls') or 'out'
+    b_lbl = ev.get('badge_label') or ev.get('verdict') or 'ブラウザ確認'
+    shots = ev.get('screenshots') or []
+    shot_links = ' '.join(
+        _shot_link_html(s, f'スクショ{i}', evidence_url_prefix=evidence_url_prefix)
+        for i, s in enumerate(shots, 1)
+    )
+    summary_s = f' <small>{e(ev["summary"])}</small>' if ev.get('summary') else ''
+    shots_s = f' <span class="ds-shots">{shot_links}</span>' if shot_links else ''
+    return f'<div class="ds-ev"><span class="t {e(b_cls)}">{e(b_lbl)}</span>{summary_s}{shots_s}</div>'
+
+
+def _render_browser_history_box(recent, evidence_url_prefix=''):
+    if not recent:
+        return ''
+    e = html.escape
+    lis = []
+    for r in recent:
+        qid_html = queue_view.render_qid_link(r['item_id'], r.get('full_line') or r['item_id'])
+        shots = r.get('screenshots') or []
+        shot_links = ' '.join(
+            _shot_link_html(s, f'スクショ{i}', evidence_url_prefix=evidence_url_prefix)
+            for i, s in enumerate(shots, 1)
+        )
+        shots_s = f' <span class="ds-shots">{shot_links}</span>' if shot_links else ''
+        at_s = f' <small>({e(r["checked_at"])})</small>' if r.get('checked_at') else ''
+        sum_s = f' <small>— {e(r["summary"])}</small>' if r.get('summary') else ''
+        lis.append(
+            f'<li>{qid_html} <code class="ds-cid">{e(r["check_id"])}</code> '
+            f'<span class="t {e(r.get("badge_cls") or "ok")}">{e(r.get("badge_label") or "ブラウザOK")}</span> '
+            f'<span class="ds-body">{e(r.get("display_text") or "")}</span>{sum_s}{shots_s}{at_s}</li>'
+        )
+    return (
+        f'<details class="ds-browser-history"><summary>直近のブラウザ確認済み証跡（{len(recent)}件）</summary>'
+        f'<ul>{"".join(lis)}</ul></details>'
+    )
+
+
+def html_of(view, evidence_url_prefix=''):
     """build.py・serve.py fallback 用の静的 HTML 描画（JS の renderDoneStatusPanel と同じ構造）。"""
     e = html.escape
     st = view.get('state')
@@ -652,14 +794,16 @@ def html_of(view):
         return f'<p><span class="t ng">⛔ {e(view.get("error") or "台帳エラー")}</span></p>'
     items = view.get('items') or []
     tasks = view.get('tasks') or []
+    recent_bc = view.get('recent_browser_checks') or []
     counts = view.get('counts') or {}
     tasks_html = _render_tasks_box(tasks)
+    history_html = _render_browser_history_box(recent_bc, evidence_url_prefix=evidence_url_prefix)
     if not items:
         if st == 'missing' and not tasks:
             note = 'まだ記録なし'
         else:
             note = f'仮完了・要確認なし（台帳上の正式完了 {counts.get("done", 0)}件）'
-        return f'{tasks_html}<p><small>{e(note)}</small></p>'
+        return f'{tasks_html}<p><small>{e(note)}</small></p>{history_html}'
 
     summary_bits = [f'仮完了 {counts.get("provisional", 0)}件']
     if counts.get('intent_mismatch'):
@@ -709,12 +853,13 @@ def html_of(view):
                 state_tag = f' <span class="t {e(c["badge_cls"])}">{e(c["badge_label"])}</span>'
             body = c.get('display_text') or display_check_text(c.get('text') or '')
             note_part = f' <small>— {e(c["note"])}</small>' if c.get('note') else ''
+            ev_part = _render_evidence_html(c.get('evidence'), evidence_url_prefix=evidence_url_prefix)
             cls_attr = ' class="ds-resolved"' if resolved else ''
             return (
                 f'<li{cls_attr}><span class="t out">{e(c["kind_label"])}</span>'
                 f'{state_tag}{h_tags} '
                 f'<span class="ds-body">{e(body)}</span>{note_part} '
-                f'<code class="ds-cid">{e(c["id"])}</code></li>'
+                f'<code class="ds-cid">{e(c["id"])}</code>{ev_part}</li>'
             )
 
         check_lis = [render_check_li(c, False) for c in open_checks]
@@ -756,4 +901,5 @@ def html_of(view):
         + filter_bar
         + f'<div class="ds-list">{"".join(head_cards)}</div>'
         + tail_html
+        + history_html
     )

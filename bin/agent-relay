@@ -74,6 +74,8 @@ QEV="$SCRIPT_DIR/relay-queue-events"
 DONE="$SCRIPT_DIR/relay-done"
 INTENT_REVIEW_BIN="$SCRIPT_DIR/relay-intent-review"
 INTENT_TEMPLATE="$SCRIPT_DIR/../templates/intent.md"
+BROWSER_CHECK_BIN="$SCRIPT_DIR/relay-browser-check"
+BROWSER_CONTEXT_TEMPLATE="$SCRIPT_DIR/../templates/browser-context.md"
 RUN_LOCK_FD=""
 
 now_epoch() {
@@ -291,6 +293,22 @@ HAS_ENV_INTENT_REVIEW_IDLE_TIMEOUT="${INTENT_REVIEW_IDLE_TIMEOUT+1}"; ENV_INTENT
 HAS_ENV_INTENT_REVIEW_MAX_WALL_SEC="${INTENT_REVIEW_MAX_WALL_SEC+1}"; ENV_INTENT_REVIEW_MAX_WALL_SEC="${INTENT_REVIEW_MAX_WALL_SEC:-}"
 HAS_ENV_DONE_CHECK_SUMMARY_REGEX="${DONE_CHECK_SUMMARY_REGEX+1}"; ENV_DONE_CHECK_SUMMARY_REGEX="${DONE_CHECK_SUMMARY_REGEX:-}"
 HAS_ENV_DONE_CHECK_IGNORE_REGEX="${DONE_CHECK_IGNORE_REGEX+1}"; ENV_DONE_CHECK_IGNORE_REGEX="${DONE_CHECK_IGNORE_REGEX:-}"
+HAS_ENV_BROWSER_CHECK="${BROWSER_CHECK+1}"; ENV_BROWSER_CHECK="${BROWSER_CHECK:-}"
+HAS_ENV_BROWSER_APP_URL="${BROWSER_APP_URL+1}"; ENV_BROWSER_APP_URL="${BROWSER_APP_URL:-}"
+HAS_ENV_BROWSER_APP_MANAGER_URL="${BROWSER_APP_MANAGER_URL+1}"; ENV_BROWSER_APP_MANAGER_URL="${BROWSER_APP_MANAGER_URL:-}"
+HAS_ENV_BROWSER_APP_BUILD_CMD="${BROWSER_APP_BUILD_CMD+1}"; ENV_BROWSER_APP_BUILD_CMD="${BROWSER_APP_BUILD_CMD:-}"
+HAS_ENV_BROWSER_APP_BUILD_TIMEOUT="${BROWSER_APP_BUILD_TIMEOUT+1}"; ENV_BROWSER_APP_BUILD_TIMEOUT="${BROWSER_APP_BUILD_TIMEOUT:-}"
+HAS_ENV_BROWSER_APP_FINGERPRINT_CMD="${BROWSER_APP_FINGERPRINT_CMD+1}"; ENV_BROWSER_APP_FINGERPRINT_CMD="${BROWSER_APP_FINGERPRINT_CMD:-}"
+HAS_ENV_BROWSER_APP_START_CMD="${BROWSER_APP_START_CMD+1}"; ENV_BROWSER_APP_START_CMD="${BROWSER_APP_START_CMD:-}"
+HAS_ENV_BROWSER_APP_READY_URL="${BROWSER_APP_READY_URL+1}"; ENV_BROWSER_APP_READY_URL="${BROWSER_APP_READY_URL:-}"
+HAS_ENV_BROWSER_APP_READY_TIMEOUT="${BROWSER_APP_READY_TIMEOUT+1}"; ENV_BROWSER_APP_READY_TIMEOUT="${BROWSER_APP_READY_TIMEOUT:-}"
+HAS_ENV_BROWSER_APP_STOP_CMD="${BROWSER_APP_STOP_CMD+1}"; ENV_BROWSER_APP_STOP_CMD="${BROWSER_APP_STOP_CMD:-}"
+HAS_ENV_BROWSER_CHECK_MODEL="${BROWSER_CHECK_MODEL+1}"; ENV_BROWSER_CHECK_MODEL="${BROWSER_CHECK_MODEL:-}"
+HAS_ENV_BROWSER_CHECK_EFFORT="${BROWSER_CHECK_EFFORT+1}"; ENV_BROWSER_CHECK_EFFORT="${BROWSER_CHECK_EFFORT:-}"
+HAS_ENV_BROWSER_CHECK_IDLE_TIMEOUT="${BROWSER_CHECK_IDLE_TIMEOUT+1}"; ENV_BROWSER_CHECK_IDLE_TIMEOUT="${BROWSER_CHECK_IDLE_TIMEOUT:-}"
+HAS_ENV_BROWSER_CHECK_MAX_WALL_SEC="${BROWSER_CHECK_MAX_WALL_SEC+1}"; ENV_BROWSER_CHECK_MAX_WALL_SEC="${BROWSER_CHECK_MAX_WALL_SEC:-}"
+HAS_ENV_BROWSER_CHECK_CHROME_PATH="${BROWSER_CHECK_CHROME_PATH+1}"; ENV_BROWSER_CHECK_CHROME_PATH="${BROWSER_CHECK_CHROME_PATH:-}"
+HAS_ENV_BROWSER_CHECK_PLAYWRIGHT_DIR="${BROWSER_CHECK_PLAYWRIGHT_DIR+1}"; ENV_BROWSER_CHECK_PLAYWRIGHT_DIR="${BROWSER_CHECK_PLAYWRIGHT_DIR:-}"
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 REVIEW_BACKEND="claude"; CODEX_MODEL="gpt-6.2-sol"; CODEX_EFFORT="medium"; REVIEW_MAX_FIX_CYCLES=2
@@ -300,6 +318,14 @@ INTENT_REVIEW=1; INTENT_REVIEW_FALLBACK_QUEUE=0; INTENT_REVIEW_BACKEND="codex"
 INTENT_REVIEW_MODEL=""; INTENT_REVIEW_EFFORT="medium"
 INTENT_REVIEW_IDLE_TIMEOUT=180; INTENT_REVIEW_MAX_WALL_SEC=600
 DONE_CHECK_SUMMARY_REGEX=""; DONE_CHECK_IGNORE_REGEX=""
+BROWSER_CHECK=0; BROWSER_APP_URL=""; BROWSER_APP_MANAGER_URL=""
+BROWSER_APP_BUILD_CMD=""; BROWSER_APP_BUILD_TIMEOUT=300
+BROWSER_APP_FINGERPRINT_CMD=""; BROWSER_APP_START_CMD=""
+BROWSER_APP_READY_URL=""; BROWSER_APP_READY_TIMEOUT=90; BROWSER_APP_STOP_CMD=""
+BROWSER_CHECK_MODEL=""; BROWSER_CHECK_EFFORT="medium"
+BROWSER_CHECK_IDLE_TIMEOUT=180; BROWSER_CHECK_MAX_WALL_SEC=600
+BROWSER_CHECK_CHROME_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+BROWSER_CHECK_PLAYWRIGHT_DIR=""
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy; VERIFY_ALWAYS=""
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
@@ -341,6 +367,68 @@ check_verify_always() {
 [ -n "$HAS_ENV_INTENT_REVIEW_MAX_WALL_SEC" ] && INTENT_REVIEW_MAX_WALL_SEC="$ENV_INTENT_REVIEW_MAX_WALL_SEC"
 [ -n "$HAS_ENV_DONE_CHECK_SUMMARY_REGEX" ] && DONE_CHECK_SUMMARY_REGEX="$ENV_DONE_CHECK_SUMMARY_REGEX"
 [ -n "$HAS_ENV_DONE_CHECK_IGNORE_REGEX" ] && DONE_CHECK_IGNORE_REGEX="$ENV_DONE_CHECK_IGNORE_REGEX"
+[ -n "$HAS_ENV_BROWSER_CHECK" ] && BROWSER_CHECK="$ENV_BROWSER_CHECK"
+[ -n "$HAS_ENV_BROWSER_APP_URL" ] && BROWSER_APP_URL="$ENV_BROWSER_APP_URL"
+[ -n "$HAS_ENV_BROWSER_APP_MANAGER_URL" ] && BROWSER_APP_MANAGER_URL="$ENV_BROWSER_APP_MANAGER_URL"
+[ -n "$HAS_ENV_BROWSER_APP_BUILD_CMD" ] && BROWSER_APP_BUILD_CMD="$ENV_BROWSER_APP_BUILD_CMD"
+[ -n "$HAS_ENV_BROWSER_APP_BUILD_TIMEOUT" ] && BROWSER_APP_BUILD_TIMEOUT="$ENV_BROWSER_APP_BUILD_TIMEOUT"
+[ -n "$HAS_ENV_BROWSER_APP_FINGERPRINT_CMD" ] && BROWSER_APP_FINGERPRINT_CMD="$ENV_BROWSER_APP_FINGERPRINT_CMD"
+[ -n "$HAS_ENV_BROWSER_APP_START_CMD" ] && BROWSER_APP_START_CMD="$ENV_BROWSER_APP_START_CMD"
+[ -n "$HAS_ENV_BROWSER_APP_READY_URL" ] && BROWSER_APP_READY_URL="$ENV_BROWSER_APP_READY_URL"
+[ -n "$HAS_ENV_BROWSER_APP_READY_TIMEOUT" ] && BROWSER_APP_READY_TIMEOUT="$ENV_BROWSER_APP_READY_TIMEOUT"
+[ -n "$HAS_ENV_BROWSER_APP_STOP_CMD" ] && BROWSER_APP_STOP_CMD="$ENV_BROWSER_APP_STOP_CMD"
+[ -n "$HAS_ENV_BROWSER_CHECK_MODEL" ] && BROWSER_CHECK_MODEL="$ENV_BROWSER_CHECK_MODEL"
+[ -n "$HAS_ENV_BROWSER_CHECK_EFFORT" ] && BROWSER_CHECK_EFFORT="$ENV_BROWSER_CHECK_EFFORT"
+[ -n "$HAS_ENV_BROWSER_CHECK_IDLE_TIMEOUT" ] && BROWSER_CHECK_IDLE_TIMEOUT="$ENV_BROWSER_CHECK_IDLE_TIMEOUT"
+[ -n "$HAS_ENV_BROWSER_CHECK_MAX_WALL_SEC" ] && BROWSER_CHECK_MAX_WALL_SEC="$ENV_BROWSER_CHECK_MAX_WALL_SEC"
+[ -n "$HAS_ENV_BROWSER_CHECK_CHROME_PATH" ] && BROWSER_CHECK_CHROME_PATH="$ENV_BROWSER_CHECK_CHROME_PATH"
+[ -n "$HAS_ENV_BROWSER_CHECK_PLAYWRIGHT_DIR" ] && BROWSER_CHECK_PLAYWRIGHT_DIR="$ENV_BROWSER_CHECK_PLAYWRIGHT_DIR"
+validate_loopback_http_url() {
+  local vname=$1 val=$2
+  [ -z "$val" ] && return 0
+  if [[ "$val" =~ ^http://(localhost|127\.0\.0\.1):([0-9]{1,5})(/.*)?$ ]]; then
+    local p=${match[2]}
+    if [ "$p" -ge 1 ] && [ "$p" -le 65535 ]; then
+      return 0
+    fi
+  fi
+  echo "${vname} は http://localhost:<port> または http://127.0.0.1:<port> を指定して：$val" >&2
+  return 1
+}
+case "$BROWSER_CHECK" in
+  0|1) ;;
+  *) echo "BROWSER_CHECK は 0 か 1 を指定して：$BROWSER_CHECK" >&2; exit 2 ;;
+esac
+validate_loopback_http_url BROWSER_APP_URL "$BROWSER_APP_URL" || exit 2
+validate_loopback_http_url BROWSER_APP_MANAGER_URL "$BROWSER_APP_MANAGER_URL" || exit 2
+validate_loopback_http_url BROWSER_APP_READY_URL "$BROWSER_APP_READY_URL" || exit 2
+if [ -n "$BROWSER_APP_URL" ] && [ -n "$BROWSER_APP_MANAGER_URL" ]; then
+  _bc_p1="" _bc_p2=""
+  [[ "$BROWSER_APP_URL" =~ :([0-9]{1,5})(/|$) ]] && _bc_p1=${match[1]}
+  [[ "$BROWSER_APP_MANAGER_URL" =~ :([0-9]{1,5})(/|$) ]] && _bc_p2=${match[1]}
+  if [ -n "$_bc_p1" ] && [ "$_bc_p1" = "$_bc_p2" ]; then
+    echo "BROWSER_APP_MANAGER_URL は BROWSER_APP_URL と別ポートを指定して（$_bc_p1）" >&2; exit 2
+  fi
+fi
+if [[ "$BROWSER_APP_BUILD_TIMEOUT" != <-> ]] || [ "$BROWSER_APP_BUILD_TIMEOUT" -le 0 ]; then
+  echo "BROWSER_APP_BUILD_TIMEOUT は正の整数を指定して：$BROWSER_APP_BUILD_TIMEOUT" >&2; exit 2
+fi
+if [[ "$BROWSER_APP_READY_TIMEOUT" != <-> ]] || [ "$BROWSER_APP_READY_TIMEOUT" -le 0 ]; then
+  echo "BROWSER_APP_READY_TIMEOUT は正の整数を指定して：$BROWSER_APP_READY_TIMEOUT" >&2; exit 2
+fi
+case "$BROWSER_CHECK_MODEL" in
+  *[[:space:]]*) echo "BROWSER_CHECK_MODEL に空白は使えない：$BROWSER_CHECK_MODEL" >&2; exit 2 ;;
+esac
+case "$BROWSER_CHECK_EFFORT" in
+  medium|high) ;;
+  *) echo "BROWSER_CHECK_EFFORT は medium か high を指定して：$BROWSER_CHECK_EFFORT" >&2; exit 2 ;;
+esac
+if [[ "$BROWSER_CHECK_IDLE_TIMEOUT" != <-> ]] || [ "$BROWSER_CHECK_IDLE_TIMEOUT" -le 0 ]; then
+  echo "BROWSER_CHECK_IDLE_TIMEOUT は正の整数を指定して：$BROWSER_CHECK_IDLE_TIMEOUT" >&2; exit 2
+fi
+if [[ "$BROWSER_CHECK_MAX_WALL_SEC" != <-> ]] || [ "$BROWSER_CHECK_MAX_WALL_SEC" -lt "$BROWSER_CHECK_IDLE_TIMEOUT" ]; then
+  echo "BROWSER_CHECK_MAX_WALL_SEC は BROWSER_CHECK_IDLE_TIMEOUT（$BROWSER_CHECK_IDLE_TIMEOUT）以上の整数を指定して：$BROWSER_CHECK_MAX_WALL_SEC" >&2; exit 2
+fi
 case "$INTENT_REVIEW" in
   0|1) ;;
   *) echo "INTENT_REVIEW は 0 か 1 を指定して：$INTENT_REVIEW" >&2; exit 2 ;;
@@ -578,6 +666,26 @@ case "${1:-}" in
         echo "使い方：agent-relay $NAME intent template | set <Qnn> [--file <path>] | show <Qnn> | remove <Qnn>" >&2
         exit 2 ;;
     esac ;;
+  browser-context)
+    shift
+    bc_sub="${1:-}"
+    case "$bc_sub" in
+      template)
+        [ -f "$BROWSER_CONTEXT_TEMPLATE" ] || { echo "browser-context テンプレートが見つからない：$BROWSER_CONTEXT_TEMPLATE" >&2; exit 1; }
+        cat "$BROWSER_CONTEXT_TEMPLATE"
+        exit 0 ;;
+      show)
+        shift
+        "$OPS" browser-context "$DIR" show "$@"
+        exit $? ;;
+      set|remove)
+        shift
+        with_lock "$DIR/lock" "$OPS" browser-context "$DIR" "$bc_sub" "$@"
+        exit $? ;;
+      *)
+        echo "使い方：agent-relay $NAME browser-context template | set [--file <path>] | show | remove" >&2
+        exit 2 ;;
+    esac ;;
   done-status)
     shift
     ds_sub="${1:-list}"
@@ -738,6 +846,69 @@ PY
           refresh_now
         fi
         exit "$rc" ;;
+      browser-check)
+        shift
+        if [ "$BROWSER_CHECK" != "1" ]; then
+          echo "エラー：BROWSER_CHECK=1 が設定されていないため実行しない（$DIR/config または環境変数 BROWSER_CHECK=1 を指定して）" >&2
+          exit 2
+        fi
+        bc_qid="" bc_all=0 bc_check="" bc_max=0 bc_no_build=0 bc_reuse=0 bc_force=0
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --all) bc_all=1; shift ;;
+            --check)
+              [ $# -ge 2 ] || { echo "--check には C番号を指定して" >&2; exit 2; }
+              bc_check=$2; shift 2 ;;
+            --check=*) bc_check=${1#--check=}; shift ;;
+            --max)
+              [ $# -ge 2 ] || { echo "--max には正の整数を指定して" >&2; exit 2; }
+              bc_max=$2; shift 2 ;;
+            --max=*) bc_max=${1#--max=}; shift ;;
+            --no-build) bc_no_build=1; shift ;;
+            --reuse-running) bc_reuse=1; shift ;;
+            --force) bc_force=1; shift ;;
+            -*)
+              echo "不明なオプション：$1" >&2; exit 2 ;;
+            *)
+              if [ -z "$bc_qid" ]; then bc_qid=$1; shift
+              else echo "不要な引数：$1" >&2; exit 2; fi ;;
+          esac
+        done
+        if [[ "$bc_max" != <-> ]]; then
+          echo "--max は 0 以上の整数を指定して：$bc_max" >&2; exit 2
+        fi
+        bc_args=(
+          run --dir "$DIR" --repo "$REPO"
+          --app-url "$BROWSER_APP_URL"
+          --manager-url "$BROWSER_APP_MANAGER_URL"
+          --build-cmd "$BROWSER_APP_BUILD_CMD"
+          --build-timeout "$BROWSER_APP_BUILD_TIMEOUT"
+          --fingerprint-cmd "$BROWSER_APP_FINGERPRINT_CMD"
+          --start-cmd "$BROWSER_APP_START_CMD"
+          --ready-url "$BROWSER_APP_READY_URL"
+          --ready-timeout "$BROWSER_APP_READY_TIMEOUT"
+          --stop-cmd "$BROWSER_APP_STOP_CMD"
+          --model "$BROWSER_CHECK_MODEL"
+          --effort "$BROWSER_CHECK_EFFORT"
+          --idle-timeout "$BROWSER_CHECK_IDLE_TIMEOUT"
+          --max-wall-sec "$BROWSER_CHECK_MAX_WALL_SEC"
+          --chrome-path "$BROWSER_CHECK_CHROME_PATH"
+          --playwright-dir "$BROWSER_CHECK_PLAYWRIGHT_DIR"
+        )
+        [ -n "$bc_qid" ] && bc_args+=(--item "$bc_qid")
+        [ "$bc_all" -eq 1 ] && bc_args+=(--all)
+        [ -n "$bc_check" ] && bc_args+=(--check "$bc_check")
+        [ "$bc_max" -gt 0 ] && bc_args+=(--max "$bc_max")
+        [ "$bc_no_build" -eq 1 ] && bc_args+=(--no-build)
+        [ "$bc_reuse" -eq 1 ] && bc_args+=(--reuse-running)
+        [ "$bc_force" -eq 1 ] && bc_args+=(--force)
+        "$BROWSER_CHECK_BIN" "${bc_args[@]}"
+        rc=$?
+        if [ "$rc" -ne 2 ]; then
+          refresh_dashboard
+          refresh_now
+        fi
+        exit "$rc" ;;
       repair)
         shift
         with_lock "$DIR/lock" "$DONE" repair "$DIR" "$REPO" "$@" \
@@ -751,7 +922,7 @@ PY
         fi
         exit "$rc" ;;
       *)
-        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
+        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | browser-check [Qnn|--all] [--check Cnn] [--max N] [--no-build] [--reuse-running] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
         exit 2 ;;
     esac ;;
   queue-edit)

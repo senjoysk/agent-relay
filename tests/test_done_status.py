@@ -8,6 +8,10 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clean_env  # noqa: E402,F401
+import quiet_notify  # noqa: E402,F401
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / 'bin'
 DASH_DIR = ROOT / 'dashboard'

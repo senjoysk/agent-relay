@@ -11,11 +11,14 @@ Python 3.9 互換（標準ライブラリのみ）。
 """
 import argparse
 import datetime
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,11 +38,21 @@ RESERVED_PREFIXES = ('PUBLISH', 'CHECK')
 RESERVED_LINE_RE = re.compile(r'^(PUBLISH|CHECK)\s*[:：]\s*(.+)$')
 OID_RE = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 REVIEW_ID_RE = re.compile(r'^[A-Za-z0-9._\-]{1,64}$')
+RUN_ID_RE = re.compile(r'^20\d{6}T\d{6}Z-[0-9a-f]{8}$')
 MAX_REPORT_BYTES = 128 * 1024
+MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
+MAX_CONTEXT_BYTES = 65_536
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 SEVERITY_LABELS = {
     'mismatch': '不一致',
     'missing': '未実装',
     'unintended': '意図外変更',
+    'note': '補足',
+}
+BROWSER_SEVERITY_LABELS = {
+    'bug': '不具合',
+    'layout_broken': '崩れ',
+    'mismatch': '不一致',
     'note': '補足',
 }
 
@@ -976,6 +989,17 @@ def cmd_show(args):
             print(f"    別対処：{c['linked_item']}（{dsv.LINK_TARGET_LABELS.get(c['linked_target_state'], c['linked_target_state'] or '-')}）")
         if c['note']:
             print(f"    メモ：{c['note']}")
+        ev = c.get('evidence')
+        if isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+            print(
+                f"    ブラウザ確認：{ev.get('verdict') or '-'}（{ev.get('checked_at') or '-'}・run={ev.get('run_id') or '-'}）"
+            )
+            if ev.get('summary'):
+                print(f"      結果：{ev['summary']}")
+            if ev.get('screenshots'):
+                print(f"      スクショ：{' '.join(ev['screenshots'])}")
+            if ev.get('report_path'):
+                print(f"      レポート：{ev['report_path']}")
         if c['resolved_at']:
             print(f"    解消：{c['resolved_at']}（by={c['resolved_by']}）")
     if target.get('tasks'):
@@ -1113,6 +1137,366 @@ def cmd_apply_review(args):
         msg += '／逆伝播：' + '・'.join(f'{o}:{cid}' for o, cid, _ in rev)
     print(msg)
     return 0
+
+
+def _open_dir_nofollow(path_or_name, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    if dir_fd is None:
+        return os.open(path_or_name, flags)
+    return os.open(path_or_name, flags, dir_fd=dir_fd)
+
+
+def _read_regular_at(dir_fd, filename, max_bytes):
+    flags = os.O_RDONLY
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(filename, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f'通常ファイルではない: {filename}')
+        if st.st_size > max_bytes:
+            raise ValueError(f'ファイルサイズ上限超過: {filename}')
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f'ファイルサイズ上限超過: {filename}')
+            chunks.append(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _retire_staged_run_dir(bc_fd, st_fd, run_id):
+    """処理済みまたは失敗した staging/<run_id> を dirfd 相対で .trash へ退避する（rm/unlink 不使用）。"""
+    try:
+        try:
+            os.mkdir('.trash', 0o700, dir_fd=bc_fd)
+        except FileExistsError:
+            pass
+        tr_fd = _open_dir_nofollow('.trash', dir_fd=bc_fd)
+        try:
+            dst_name = f'{run_id}.{secrets.token_hex(4)}'
+            os.replace(run_id, dst_name, src_dir_fd=st_fd, dst_dir_fd=tr_fd)
+            os.fsync(tr_fd)
+        finally:
+            os.close(tr_fd)
+    except OSError:
+        pass
+
+
+def _read_optional_file_bytes(path, max_bytes):
+    if not path.exists() and not path.is_symlink():
+        return None, ''
+    if path.is_symlink():
+        return None, f'symlink は許可されない：{path}'
+    if not path.is_file():
+        return None, ''
+    raw = path.read_bytes()
+    if len(raw) > max_bytes:
+        return None, f'サイズ上限超過：{path.name}'
+    return raw, ''
+
+
+def _get_commit_msg_bytes(repo, oid):
+    if not oid or not OID_RE.match(oid):
+        return None
+    r = subprocess.run(
+        ['git', '-C', str(repo), 'log', '-1', '--format=%B', oid],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def cmd_apply_browser_check(args):
+    """ロック外で .staging/<run_id>/ へ配置済みのブラウザ検証結果を、厳格 CAS＋完全 dirfd 相対 rename で台帳へ反映する。"""
+    relay_dir = Path(args.dir)
+    repo = Path(args.repo)
+    qid = args.item.strip()
+    check_id = args.check_id.strip()
+    run_id = args.run_id.strip()
+
+    if not dsv.QID_RE.match(qid) or not dsv.CID_RE.match(check_id):
+        print(f'エラー：不正な項目番号またはチェック番号：{qid} / {check_id}', file=sys.stderr)
+        return 2
+    if not RUN_ID_RE.match(run_id):
+        print(f'エラー：不正な run_id：{run_id}', file=sys.stderr)
+        return 2
+
+    # 全ファイル名の安全検査
+    shot_names = list(args.shot_filename or [])
+    report_name = str(args.report_filename or '').strip()
+    shot_re = re.compile(rf'^{re.escape(qid)}\.{re.escape(check_id)}\.{re.escape(run_id)}-\d+\.png$')
+    rep_expected = f'{qid}.{check_id}.{run_id}.json'
+    if report_name != rep_expected:
+        print(f'エラー：レポートファイル名が規約不一致：{report_name}', file=sys.stderr)
+        return 2
+    for sf in shot_names:
+        if not shot_re.match(sf):
+            print(f'エラー：スクショファイル名が規約不一致：{sf}', file=sys.stderr)
+            return 2
+
+    real_dir = os.path.realpath(str(relay_dir))
+    dir_fd = -1
+    intents_fd = -1
+    bc_fd = -1
+    st_fd = -1
+    run_fd = -1
+    try:
+        dir_fd = _open_dir_nofollow(real_dir)
+        intents_fd = _open_dir_nofollow('intents', dir_fd=dir_fd)
+        bc_fd = _open_dir_nofollow('browser-checks', dir_fd=intents_fd)
+        st_fd = _open_dir_nofollow('.staging', dir_fd=bc_fd)
+        run_fd = _open_dir_nofollow(run_id, dir_fd=st_fd)
+
+        # staging 内のレポート JSON とスクショ PNG を検証読取
+        try:
+            rep_raw = _read_regular_at(run_fd, report_name, MAX_REPORT_BYTES)
+            report_obj = json.loads(rep_raw.decode('utf-8'))
+        except (OSError, ValueError) as exc:
+            print(f'エラー：staged レポート JSON を読めない（{exc}）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+        if not isinstance(report_obj, dict):
+            print('エラー：staged レポートのルートがオブジェクトではない', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        staged_hashes = {report_name: hashlib.sha256(rep_raw).hexdigest()}
+        for sf in shot_names:
+            try:
+                sraw = _read_regular_at(run_fd, sf, MAX_SCREENSHOT_BYTES)
+            except (OSError, ValueError) as exc:
+                print(f'エラー：staged PNG を読めない（{sf}：{exc}）', file=sys.stderr)
+                _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                return 1
+            if not sraw.startswith(PNG_MAGIC):
+                print(f'エラー：staged ファイルが PNG ではない（{sf}）', file=sys.stderr)
+                _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                return 1
+            staged_hashes[sf] = hashlib.sha256(sraw).hexdigest()
+
+        # 台帳読取＋厳格 CAS 検証
+        data = _load_for_write(relay_dir)
+        if data is None:
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+        rec = data['items'].get(qid)
+        if not isinstance(rec, dict):
+            print(f'エラー：CAS 不一致（{qid} が台帳にない）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        cur_cid = str(rec.get('completion_id') or '')
+        if args.expected_completion_id and cur_cid != args.expected_completion_id:
+            print(f'エラー：CAS 不一致（completion_id 変化：{args.expected_completion_id} -> {cur_cid}）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        target_c = next((c for c in (rec.get('checks') or []) if c.get('id') == check_id), None)
+        if target_c is None:
+            print(f'エラー：CAS 不一致（{qid}.{check_id} が見つからない）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+        if target_c.get('state') != 'open':
+            print(f'エラー：CAS 不一致（{qid}.{check_id} は既に {target_c.get("state")} になっている）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+        if (
+            target_c.get('kind') != args.expected_check_kind
+            or target_c.get('source') != args.expected_check_source
+            or target_c.get('fingerprint') != args.expected_check_fingerprint
+        ):
+            print(f'エラー：CAS 不一致（{qid}.{check_id} の属性が変化した）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        # 非 reuse 時：clean HEAD == expected_app_revision を再検証
+        exp_app_rev = args.expected_app_revision or None
+        exp_app_fp = args.expected_app_build_fingerprint or None
+        if not args.reuse_running:
+            st_r = _run_git(repo, 'status', '--porcelain')
+            if st_r.returncode != 0 or st_r.stdout.strip():
+                print('エラー：CAS 不一致（反映時に REPO が dirty になっている）', file=sys.stderr)
+                _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                return 1
+            hd_r = _run_git(repo, 'rev-parse', 'HEAD')
+            cur_head = hd_r.stdout.strip() if hd_r.returncode == 0 else ''
+            if not exp_app_rev or cur_head != exp_app_rev:
+                print(f'エラー：CAS 不一致（REPO HEAD が変化した：{exp_app_rev} -> {cur_head}）', file=sys.stderr)
+                _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                return 1
+
+        # 共有 compute_scenario_hash() で 12 入力すべてを再計算して照合
+        item_head_oid = str(rec.get('head_oid') or '').strip() or None
+        commit_msg_bytes = _get_commit_msg_bytes(repo, item_head_oid)
+        intent_bytes, i_err = _read_optional_file_bytes(relay_dir / 'intents' / f'{qid}.md', MAX_CONTEXT_BYTES)
+        if i_err:
+            print(f'エラー：CAS 検証失敗（{i_err}）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+        context_bytes, c_err = _read_optional_file_bytes(relay_dir / 'browser-context.md', MAX_CONTEXT_BYTES)
+        if c_err:
+            print(f'エラー：CAS 検証失敗（{c_err}）', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        actual_scenario_hash = dsv.compute_scenario_hash(
+            check_id=check_id,
+            check_kind=str(target_c.get('kind') or ''),
+            check_source=str(target_c.get('source') or ''),
+            check_fingerprint=str(target_c.get('fingerprint') or ''),
+            check_text=str(target_c.get('text') or ''),
+            item_head_oid=item_head_oid.encode('utf-8') if item_head_oid else None,
+            commit_msg_bytes=commit_msg_bytes,
+            summary=str(rec.get('summary') or ''),
+            intent_bytes=intent_bytes,
+            context_bytes=context_bytes,
+            app_revision=exp_app_rev.encode('utf-8') if exp_app_rev else None,
+            app_build_fingerprint=exp_app_fp.encode('utf-8') if exp_app_fp else None,
+        )
+        if actual_scenario_hash != args.expected_scenario_hash:
+            print(
+                f'エラー：CAS 不一致（scenario_hash が変化した：{args.expected_scenario_hash} -> {actual_scenario_hash}）',
+                file=sys.stderr,
+            )
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
+
+        # 全ファイルを run_fd -> bc_fd へ完全 dirfd 相対で原子的配置
+        all_files = shot_names + [report_name]
+        for fname in all_files:
+            # 既存確認（O_RDONLY|O_NOFOLLOW）
+            max_b = MAX_REPORT_BYTES if fname == report_name else MAX_SCREENSHOT_BYTES
+            try:
+                existing_raw = _read_regular_at(bc_fd, fname, max_b)
+                if hashlib.sha256(existing_raw).hexdigest() != staged_hashes[fname]:
+                    print(f'エラー：同一ファイル名の別内容が既に存在するため上書きを拒否した：{fname}', file=sys.stderr)
+                    _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                    return 1
+            except FileNotFoundError:
+                os.replace(fname, fname, src_dir_fd=run_fd, dst_dir_fd=bc_fd)
+            except OSError as exc:
+                print(f'エラー：配置先の検証に失敗した（{fname}：{exc}）', file=sys.stderr)
+                _retire_staged_run_dir(bc_fd, st_fd, run_id)
+                return 1
+        os.fsync(bc_fd)
+        _retire_staged_run_dir(bc_fd, st_fd, run_id)
+
+        # 証跡構築・状態遷移
+        now_str = _now_str()
+        before_statuses = _snapshot_statuses(data)
+        raw_verdict = str(report_obj.get('verdict') or 'error')
+        allow_auto = bool(args.allow_auto_resolve and not args.reuse_running and exp_app_rev and exp_app_fp)
+        if raw_verdict == 'ok' and not allow_auto:
+            final_verdict = 'ok_unverified_rev'
+        elif raw_verdict in ('ok', 'ok_unverified_rev', 'needs_fix', 'unclear', 'error'):
+            final_verdict = raw_verdict
+        else:
+            final_verdict = 'error'
+
+        ev_summary = dsv.clean_text(report_obj.get('summary') or '', 240)
+        evidence_obj = {
+            'kind': 'browser_check',
+            'run_id': run_id,
+            'verdict': final_verdict,
+            'item_head_oid': item_head_oid,
+            'app_revision': exp_app_rev,
+            'app_build_fingerprint': exp_app_fp,
+            'scenario_hash': actual_scenario_hash,
+            'checked_at': dsv.clean_text(report_obj.get('checked_at') or now_str, 32),
+            'report_path': f'intents/browser-checks/{report_name}',
+            'screenshots': [f'intents/browser-checks/{sf}' for sf in shot_names],
+            'summary': ev_summary,
+        }
+        target_c['evidence'] = evidence_obj
+
+        checks = rec.setdefault('checks', [])
+        seq = int(rec.get('next_check_seq') or (len(checks) + 1))
+
+        if final_verdict == 'ok' and allow_auto:
+            target_c['state'] = 'resolved'
+            target_c['resolved_at'] = now_str
+            target_c['resolved_by'] = 'browser_check'
+            if ev_summary:
+                target_c['note'] = ev_summary
+            # 過去の同 Cnn 起因 open browser_bug も自動解消
+            bug_src = f'browser_check:{check_id}'
+            for c in checks:
+                if c.get('state') == 'open' and c.get('kind') == 'browser_bug' and c.get('source') == bug_src:
+                    c['state'] = 'resolved'
+                    c['resolved_at'] = now_str
+                    c['resolved_by'] = 'browser_check'
+                    if not c.get('note'):
+                        c['note'] = f'{check_id} のブラウザ再確認 OK'
+        elif final_verdict == 'needs_fix':
+            major_findings = [
+                f for f in (report_obj.get('findings') or [])
+                if isinstance(f, dict) and f.get('severity') in ('bug', 'layout_broken', 'mismatch')
+            ][:5]
+            known_fps = {c.get('fingerprint') for c in checks}
+            bug_src = f'browser_check:{check_id}'
+            for f in major_findings:
+                sev = str(f.get('severity') or 'bug')
+                sev_lbl = BROWSER_SEVERITY_LABELS.get(sev, sev)
+                title = dsv.clean_text(f.get('title') or '画面不具合', 120)
+                act = dsv.clean_text(f.get('actual') or '', 100)
+                repro = dsv.clean_text(f.get('repro') or '', 100)
+                fp = f'browser_bug:{cur_cid}:{check_id}:{_sha16(f"{sev}|{title}")}'
+                if fp in known_fps:
+                    continue
+                tail_bits = [x for x in (act, repro) if x]
+                tail = f'（{" / ".join(tail_bits)}）' if tail_bits else ''
+                checks.append({
+                    'id': f'C{seq}',
+                    'fingerprint': fp,
+                    'completion_id': cur_cid,
+                    'kind': 'browser_bug',
+                    'source': bug_src,
+                    'hearing_ids': [],
+                    'text': dsv.clean_text(f'[{sev_lbl}] {title}{tail}'),
+                    'state': 'open',
+                    'linked_item': None,
+                    'note': '',
+                    'evidence': evidence_obj,
+                    'created_at': now_str,
+                    'resolved_at': None,
+                    'resolved_by': None,
+                })
+                seq += 1
+                known_fps.add(fp)
+            rec['next_check_seq'] = seq
+
+        fwd, rev = _apply_transitions(data, before_statuses, now_str)
+        _save_ledger(relay_dir, data)
+        st_after = dsv.derive_status(rec)
+        msg = f'{qid}.{check_id}: ブラウザ確認反映（{final_verdict}／現在：{st_after}）'
+        if fwd:
+            msg += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+        if rev:
+            msg += '／逆伝播：' + '・'.join(f'{o}:{cid}' for o, cid, _ in rev)
+        print(msg)
+        return 0
+    except OSError as exc:
+        print(f'エラー：dirfd 操作に失敗した（symlink または権限異常の可能性）：{exc}', file=sys.stderr)
+        return 1
+    finally:
+        for fd in (run_fd, st_fd, bc_fd, intents_fd, dir_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def cmd_resolve_publish(args):
@@ -1492,6 +1876,25 @@ def build_parser():
     par.add_argument('--expected-base-oid', default='')
     par.add_argument('--expected-head-oid', default='')
     par.set_defaults(func=cmd_apply_review)
+
+    pbc = sub.add_parser('apply-browser-check')
+    pbc.add_argument('dir')
+    pbc.add_argument('repo')
+    pbc.add_argument('item')
+    pbc.add_argument('check_id')
+    pbc.add_argument('run_id')
+    pbc.add_argument('--expected-completion-id', default='')
+    pbc.add_argument('--expected-check-kind', required=True)
+    pbc.add_argument('--expected-check-source', required=True)
+    pbc.add_argument('--expected-check-fingerprint', required=True)
+    pbc.add_argument('--expected-scenario-hash', required=True)
+    pbc.add_argument('--expected-app-revision', default='')
+    pbc.add_argument('--expected-app-build-fingerprint', default='')
+    pbc.add_argument('--allow-auto-resolve', action='store_true')
+    pbc.add_argument('--reuse-running', action='store_true')
+    pbc.add_argument('--report-filename', required=True)
+    pbc.add_argument('--shot-filename', action='append', default=[])
+    pbc.set_defaults(func=cmd_apply_browser_check)
 
     pl = sub.add_parser('list')
     pl.add_argument('dir')

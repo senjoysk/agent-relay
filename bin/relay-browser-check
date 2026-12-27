@@ -1,0 +1,1948 @@
+#!/usr/bin/env python3
+"""agent-relay 実ブラウザ検証ワーカー（Step 2-B・Python 3.9 互換・標準ライブラリのみ）。
+
+設計契約（plans/browser-check.md）：
+- 独立した直列 1 本のバッチ実行ワーカー（<DIR>/browser-check.lock で排他）。
+- 所有境界：
+    バッチ単位：BUILD_CMD / START_CMD / STOP_CMD / app_revision / app_build_fingerprint
+    チェック単位：CLAUDE_TD / MCP_TD / SHOTS_TD・events.json・mcp.token・MCP/Chrome・Claude
+- 2 プロセス独立 Seatbelt（chrome.sb + claude.sb）＋ 3 ディレクトリ物理分離。
+- 事前宣言 EXPECT_4XX: に基づく順序・回数完全照合と、操作・順序・Read 機械証明。
+- 実アプリ版証明：BROWSER_APP_FINGERPRINT_CMD による実指紋取得時のみ自動解消を許可。
+- 削除禁止契約：本ファイル内ではファイル削除 API を一切使用しない。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+DASHBOARD_DIR = SCRIPT_DIR.parent / "dashboard"
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+
+import done_status_view as dsv  # noqa: E402
+
+SCHEMA_VERSION = 1
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
+MAX_REPORT_BYTES = 128 * 1024
+MAX_CONTEXT_BYTES = 65_536
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+TRASH_BIN = "/usr/bin/trash"
+DEFAULT_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+DEFAULT_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+RUN_ID_RE = re.compile(r"^20\d{6}T\d{6}Z-[0-9a-f]{8}$")
+OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+LOOPBACK_URL_RE = re.compile(r"^http://(localhost|127\.0\.0\.1):(\d{1,5})(/.*)?$", re.IGNORECASE)
+EXPECT_4XX_RE = re.compile(
+    r"(?:^|[\s`\-*・（(])EXPECT_4XX\s*[:：]\s*([A-Z]+|\*)\s+(/[^\s`）)]*|\*)\s+(4\d\d)(?:\s*[xX×](\d+))?"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{16,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
+)
+
+CLAUDE_REQUIRED_FLAGS = (
+    "--restricted",
+    "--add-dir",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "--disable-slash-commands",
+    "--tools",
+    "--allowedTools",
+    "--permission-mode",
+    "--permission-prompts",
+    "--no-session-persistence",
+    "--output-format",
+    "--json-schema",
+    "--effort",
+)
+
+ALLOWED_MCP_TOOLS = (
+    "Read",
+    "mcp__relay_browser__open_tab",
+    "mcp__relay_browser__set_viewport",
+    "mcp__relay_browser__navigate",
+    "mcp__relay_browser__inspect_page",
+    "mcp__relay_browser__click",
+    "mcp__relay_browser__hover",
+    "mcp__relay_browser__fill_and_key",
+    "mcp__relay_browser__wait",
+    "mcp__relay_browser__screenshot",
+    "mcp__relay_browser__get_diagnostics",
+)
+
+BROWSER_CHECK_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["schema_version", "verdict", "summary", "steps_executed", "screenshots", "findings"],
+    "properties": {
+        "schema_version": {"type": "integer", "enum": [SCHEMA_VERSION]},
+        "verdict": {"type": "string", "enum": ["ok", "needs_fix", "unclear"]},
+        "summary": {"type": "string", "maxLength": 400},
+        "steps_executed": {
+            "type": "array",
+            "maxItems": 30,
+            "items": {"type": "string", "maxLength": 200},
+        },
+        "screenshots": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "caption"],
+                "properties": {
+                    "name": {"type": "string", "maxLength": 64},
+                    "caption": {"type": "string", "maxLength": 200},
+                },
+            },
+        },
+        "findings": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "severity", "title", "expected", "actual", "repro", "screenshot"],
+                "properties": {
+                    "id": {"type": "string", "maxLength": 24},
+                    "severity": {"type": "string", "enum": ["bug", "layout_broken", "mismatch", "note"]},
+                    "title": {"type": "string", "maxLength": 120},
+                    "expected": {"type": "string", "maxLength": 300},
+                    "actual": {"type": "string", "maxLength": 300},
+                    "repro": {"type": "string", "maxLength": 300},
+                    "screenshot": {"type": "string", "maxLength": 64},
+                },
+            },
+        },
+    },
+}
+
+ACTION_TOOLS = frozenset({
+    "open_tab",
+    "navigate",
+    "set_viewport",
+    "inspect_page",
+    "click",
+    "hover",
+    "fill_and_key",
+    "wait",
+    "get_diagnostics",
+})
+
+NAV_TOOLS = frozenset({"open_tab", "navigate"})
+STATE_CHANGING_TOOLS = frozenset({"open_tab", "navigate", "set_viewport", "click", "hover", "fill_and_key", "wait"})
+
+
+def _now_str() -> str:
+    clock_file = os.environ.get("AGENT_RELAY_CLOCK_FILE", "").strip()
+    if clock_file:
+        try:
+            raw = pathlib.Path(clock_file).read_text(encoding="utf-8").strip()
+            if raw:
+                if raw.startswith("+") or raw.startswith("-"):
+                    ep = int(datetime.datetime.now().timestamp()) + int(raw)
+                else:
+                    ep = int(raw)
+                return datetime.datetime.fromtimestamp(ep).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, ValueError):
+            pass
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def new_run_id() -> str:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{secrets.token_hex(4)}"
+
+
+def sanitize_text(text: Any, max_len: int = 300) -> str:
+    s = str(text or "")
+    for pat in SECRET_PATTERNS:
+        s = pat.sub("[REDACTED]", s)
+    s = _CONTROL_RE.sub(" ", s)
+    s = " ".join(s.split())
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max_len - 1] + "…"
+    return s
+
+
+def _trash_or_move(target: pathlib.Path, fallback_dir: pathlib.Path, label: str) -> None:
+    if not target.exists() and not target.is_symlink():
+        return
+    if os.path.isfile(TRASH_BIN) and os.access(TRASH_BIN, os.X_OK):
+        r = subprocess.run([TRASH_BIN, str(target)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode == 0 and not target.exists():
+            return
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dst = fallback_dir / f"{label}.{ts}.{secrets.token_hex(4)}"
+    try:
+        os.replace(str(target), str(dst))
+    except OSError:
+        try:
+            shutil.move(str(target), str(dst))
+        except OSError:
+            pass
+
+
+def parse_loopback_url(raw: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    s = str(raw or "").strip()
+    if not s:
+        return None, "URL が空である"
+    m = LOOPBACK_URL_RE.match(s)
+    if not m:
+        return None, f"ループバック HTTP URL のみ許可される：{s}"
+    host = m.group(1).lower()
+    port = int(m.group(2))
+    if not (1 <= port <= 65535):
+        return None, f"ポート番号が範囲外：{port}"
+    origin = f"http://{host}:{port}"
+    return {"url": s, "host": host, "port": port, "origin": origin}, ""
+
+
+def build_allowed_origins(app_url: str, manager_url: str = "") -> Tuple[List[str], List[int], str]:
+    info1, err1 = parse_loopback_url(app_url)
+    if err1 or not info1:
+        return [], [], f"BROWSER_APP_URL 不正：{err1}"
+    origins = [info1["origin"]]
+    ports = [info1["port"]]
+    if manager_url and manager_url.strip():
+        info2, err2 = parse_loopback_url(manager_url)
+        if err2 or not info2:
+            return [], [], f"BROWSER_APP_MANAGER_URL 不正：{err2}"
+        if info2["port"] == info1["port"]:
+            return [], [], f"BROWSER_APP_MANAGER_URL のポートは BROWSER_APP_URL と別ポートにする必要がある（{info2['port']}）"
+        if info2["origin"] not in origins:
+            origins.append(info2["origin"])
+        ports.append(info2["port"])
+    return origins, ports, ""
+
+
+def is_port_open(host: str, port: int, timeout: float = 0.4) -> bool:
+    for h in (host, "127.0.0.1", "localhost"):
+        try:
+            with socket.create_connection((h, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def diagnose_port_owners(port: int) -> str:
+    try:
+        r = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f"port {port} still listening (lsof unavailable)"
+
+
+def _stop_pg(pgid: Optional[int], proc: Optional[subprocess.Popen] = None, timeout: float = 5.0) -> None:
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    elif proc is not None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout
+    if proc is not None:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+    else:
+        time.sleep(min(0.5, timeout))
+    if pgid is not None:
+        try:
+            os.killpg(pgid, 0)
+            still_alive = True
+        except ProcessLookupError:
+            still_alive = False
+        except OSError:
+            still_alive = False
+        if still_alive or (proc is not None and proc.poll() is None):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    if proc is not None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_shell_pg(
+    cmd: str,
+    cwd: pathlib.Path,
+    timeout: int,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str, bool]:
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", cmd],
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+            False,
+        )
+    except subprocess.TimeoutExpired:
+        _stop_pg(pgid, proc, timeout=3.0)
+        return 124, "", f"timeout after {timeout}s", True
+
+
+def run_git(repo: pathlib.Path, *args: str) -> Tuple[int, str, str]:
+    r = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return (
+        r.returncode,
+        r.stdout.decode("utf-8", errors="replace"),
+        r.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def get_clean_head(repo: pathlib.Path) -> Tuple[Optional[str], str]:
+    rc, st_out, st_err = run_git(repo, "status", "--porcelain")
+    if rc != 0:
+        return None, f"git status 失敗：{sanitize_text(st_err, 160)}"
+    if st_out.strip():
+        return None, "REPO に未コミット変更があるため実行を中止した（clean な HEAD が必要）"
+    rc2, head_out, head_err = run_git(repo, "rev-parse", "HEAD")
+    if rc2 != 0:
+        return None, f"git rev-parse HEAD 失敗：{sanitize_text(head_err, 160)}"
+    head = head_out.strip()
+    if not OID_RE.match(head):
+        return None, f"不正な HEAD OID：{head}"
+    return head, ""
+
+
+def get_commit_msg_bytes(repo: pathlib.Path, oid: Optional[str]) -> Optional[bytes]:
+    if not oid or not OID_RE.match(oid):
+        return None
+    r = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%B", oid],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def parse_declared_expected_4xx(*texts: Optional[str]) -> List[Tuple[str, str, int]]:
+    """信頼側シナリオ入力（CHECK 本文・intents/Qnn.md）のみから EXPECT_4XX 宣言を順序付きで抽出する。"""
+    out: List[Tuple[str, str, int]] = []
+    for raw in texts:
+        if not raw:
+            continue
+        for line in str(raw).splitlines():
+            for m in EXPECT_4XX_RE.finditer(line):
+                method = m.group(1).upper()
+                path_pat = m.group(2)
+                status = int(m.group(3))
+                cnt = int(m.group(4)) if m.group(4) else 1
+                cnt = max(1, min(20, cnt))
+                for _ in range(cnt):
+                    out.append((method, path_pat, status))
+    return out
+
+
+def _one_4xx_matches(obs: Tuple[str, str, int], exp: Tuple[str, str, int]) -> bool:
+    om, op, os_code = obs
+    em, ep, es_code = exp
+    if os_code != es_code:
+        return False
+    if em != "*" and om != em:
+        return False
+    if ep != "*" and not (op == ep or op.startswith(ep)):
+        return False
+    return True
+
+
+def match_expected_4xx(
+    observed_events: Sequence[Dict[str, Any]],
+    declared: Sequence[Tuple[str, str, int]],
+) -> Tuple[str, str]:
+    """観測 HTTP 4xx 列と事前宣言列を順序・回数込みで完全照合する。
+    返り値: ('ok' | 'needs_fix' | 'unclear', detail_msg)
+    """
+    ordered = sorted(
+        [e for e in (observed_events or []) if isinstance(e, dict)],
+        key=lambda e: int(e.get("seq") or 0),
+    )
+    obs_list: List[Tuple[str, str, int]] = [
+        (
+            str(e.get("method") or "GET").upper(),
+            str(e.get("path") or "/"),
+            int(e.get("status") or 0),
+        )
+        for e in ordered
+    ]
+    if len(obs_list) == len(declared) and all(
+        _one_4xx_matches(obs_list[i], declared[i]) for i in range(len(obs_list))
+    ):
+        return "ok", ""
+
+    # 不一致箇所・余剰に 401/403 が含まれていれば認証/権限不具合として needs_fix
+    has_unmatched_auth = False
+    for idx, obs in enumerate(obs_list):
+        matched_same_pos = idx < len(declared) and _one_4xx_matches(obs, declared[idx])
+        if not matched_same_pos and obs[2] in (401, 403):
+            has_unmatched_auth = True
+            break
+
+    obs_desc = ", ".join(f"{m} {p} {st}" for m, p, st in obs_list[:8]) or "なし"
+    exp_desc = ", ".join(f"{m} {p} {st}" for m, p, st in declared[:8]) or "なし"
+    detail = f"HTTP 4xx 照合不一致（期待：[{exp_desc}] ／ 観測：[{obs_desc}]）"
+    if has_unmatched_auth:
+        return "needs_fix", f"未宣言の認証・権限エラー（401/403）：{detail}"
+    return "unclear", detail
+
+
+def extract_successful_read_paths(stream_log_text: str) -> set:
+    """Claude stream-json ログから成功した Read ツール呼出しの realpath 集合を抽出する。"""
+    read_calls: Dict[str, str] = {}
+    read_results: Dict[str, bool] = {}
+    for line in (stream_log_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "assistant":
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                for block in msg["content"]:
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "tool_use"
+                        and block.get("name") == "Read"
+                    ):
+                        tid = str(block.get("id") or "")
+                        inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        fp = str(inp.get("file_path") or inp.get("path") or "").strip()
+                        if tid and fp:
+                            read_calls[tid] = fp
+        elif ev_type == "user":
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                for block in msg["content"]:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        tid = str(block.get("tool_use_id") or "")
+                        if tid:
+                            read_results[tid] = not bool(block.get("is_error"))
+
+    verified = set()
+    for tid, fp in read_calls.items():
+        if read_results.get(tid) is True:
+            try:
+                verified.add(os.path.realpath(fp))
+            except OSError:
+                verified.add(fp)
+    return verified
+
+
+def validate_instance(value: Any, schema: Dict[str, Any], loc: str = "$") -> List[str]:
+    errs: List[str] = []
+    expected = schema.get("type")
+    if expected is not None:
+        types = expected if isinstance(expected, list) else [expected]
+        ok = False
+        for t in types:
+            if t == "object" and isinstance(value, dict):
+                ok = True
+            elif t == "array" and isinstance(value, list):
+                ok = True
+            elif t == "string" and isinstance(value, str):
+                ok = True
+            elif t == "integer" and isinstance(value, int) and not isinstance(value, bool):
+                ok = True
+            elif t == "boolean" and isinstance(value, bool):
+                ok = True
+        if not ok:
+            return [f"{loc}: expected {types}, got {type(value).__name__}"]
+    if "enum" in schema and value not in schema["enum"]:
+        errs.append(f"{loc}: value {value!r} not in enum")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            if req not in value:
+                errs.append(f"{loc}: missing {req}")
+        if schema.get("additionalProperties") is False:
+            for k in value:
+                if k not in props:
+                    errs.append(f"{loc}: unexpected key {k}")
+        for k, sub in props.items():
+            if k in value:
+                errs.extend(validate_instance(value[k], sub, f"{loc}.{k}"))
+    elif isinstance(value, list):
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errs.append(f"{loc}: len > maxItems")
+        if "items" in schema:
+            for idx, it in enumerate(value):
+                errs.extend(validate_instance(it, schema["items"], f"{loc}[{idx}]"))
+    elif isinstance(value, str):
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errs.append(f"{loc}: len > maxLength")
+    return errs
+
+
+def verify_and_collect_screenshots(
+    events_obj: Dict[str, Any],
+    real_shots_td: pathlib.Path,
+) -> List[Dict[str, Any]]:
+    """events.json 記載かつ <REAL_SHOTS_TD> 内の非 symlink 通常 PNG（<=2MiB・SHA一致）のみ採用する。"""
+    adopted: List[Dict[str, Any]] = []
+    shots_dir_real = os.path.realpath(str(real_shots_td))
+    for item in (events_obj.get("screenshots") or [])[:6]:
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("filename") or "").strip()
+        exp_sha = str(item.get("sha256") or "").strip().lower()
+        if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+            continue
+        cand = pathlib.Path(shots_dir_real) / fname
+        try:
+            st = os.lstat(str(cand))
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue
+        if st.st_size <= 0 or st.st_size > MAX_SCREENSHOT_BYTES:
+            continue
+        if os.path.realpath(str(cand)) != str(cand):
+            continue
+        try:
+            raw = cand.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > MAX_SCREENSHOT_BYTES or not raw.startswith(PNG_MAGIC):
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if exp_sha and actual_sha != exp_sha:
+            continue
+        adopted.append({
+            "name": sanitize_text(item.get("name") or fname, 64),
+            "filename": fname,
+            "path": str(cand),
+            "sha256": actual_sha,
+            "bytes": len(raw),
+            "after_seq": int(item.get("after_seq") or 0),
+        })
+    return adopted
+
+
+def normalize_browser_result(
+    model_obj: Optional[Dict[str, Any]],
+    events_obj: Optional[Dict[str, Any]],
+    real_shots_td: pathlib.Path,
+    stream_log_text: str,
+    declared_expected_4xx: Sequence[Tuple[str, str, int]],
+    claude_error: str = "",
+) -> Dict[str, Any]:
+    """信頼側（events.json + stream-json + 事前宣言 4xx + 実 PNG）により最終判定を安全側へ正規化する。"""
+    if events_obj is None or not isinstance(events_obj, dict) or events_obj.get("schema_version") != 1:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "verdict": "error",
+            "summary": sanitize_text(claude_error or "events.json が欠損または破損しているため検証不能", 400),
+            "steps_executed": [],
+            "screenshots": [],
+            "findings": [],
+            "adopted_shots": [],
+            "error": sanitize_text(claude_error or "events.json missing or invalid", 300),
+        }
+
+    adopted_shots = verify_and_collect_screenshots(events_obj, real_shots_td)
+    read_paths = extract_successful_read_paths(stream_log_text)
+
+    if model_obj is None:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "verdict": "error",
+            "summary": sanitize_text(claude_error or "Claude からの構造化応答を取得できなかった", 400),
+            "steps_executed": [],
+            "screenshots": [],
+            "findings": [],
+            "adopted_shots": adopted_shots,
+            "error": sanitize_text(claude_error or "model output missing or invalid", 300),
+        }
+
+    verdict = str(model_obj.get("verdict") or "unclear")
+    if verdict not in ("ok", "needs_fix", "unclear"):
+        verdict = "unclear"
+    summary = sanitize_text(model_obj.get("summary") or "", 400)
+    steps = [sanitize_text(s, 200) for s in (model_obj.get("steps_executed") or []) if str(s).strip()][:30]
+    findings: List[Dict[str, str]] = []
+    for f in (model_obj.get("findings") or [])[:20]:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity") or "note")
+        if sev not in ("bug", "layout_broken", "mismatch", "note"):
+            sev = "note"
+        findings.append({
+            "id": sanitize_text(f.get("id") or f"F{len(findings)+1}", 24),
+            "severity": sev,
+            "title": sanitize_text(f.get("title") or "画面確認指摘", 120),
+            "expected": sanitize_text(f.get("expected") or "", 300),
+            "actual": sanitize_text(f.get("actual") or "", 300),
+            "repro": sanitize_text(f.get("repro") or "", 300),
+            "screenshot": sanitize_text(f.get("screenshot") or "", 64),
+        })
+
+    auto_findings: List[Dict[str, str]] = []
+    pageerrors = [e for e in (events_obj.get("pageerrors") or []) if isinstance(e, dict)]
+    http_5xx = [e for e in (events_obj.get("http_5xx") or []) if isinstance(e, dict)]
+    http_4xx = [e for e in (events_obj.get("http_4xx") or []) if isinstance(e, dict)]
+
+    # 3. pageerrors / http_5xx -> 強制 needs_fix
+    for idx, pe in enumerate(pageerrors[:3], 1):
+        auto_findings.append({
+            "id": f"AUTO-PE{idx}",
+            "severity": "bug",
+            "title": sanitize_text(f"JavaScript pageerror が発生：{pe.get('message') or ''}", 120),
+            "expected": "画面操作中に未処理の JS 例外が発生しないこと",
+            "actual": sanitize_text(pe.get("message") or "pageerror", 300),
+            "repro": sanitize_text(f"tab={pe.get('tab') or ''} seq={pe.get('seq') or ''}", 200),
+            "screenshot": adopted_shots[-1]["name"] if adopted_shots else "",
+        })
+    for idx, h5 in enumerate(http_5xx[:3], 1):
+        auto_findings.append({
+            "id": f"AUTO-5XX{idx}",
+            "severity": "bug",
+            "title": sanitize_text(f"HTTP {h5.get('status')} エラー：{h5.get('method')} {h5.get('path')}", 120),
+            "expected": "HTTP 5xx エラーが発生しないこと",
+            "actual": sanitize_text(f"{h5.get('method')} {h5.get('path')} -> {h5.get('status')}", 300),
+            "repro": sanitize_text(f"tab={h5.get('tab') or ''} seq={h5.get('seq') or ''}", 200),
+            "screenshot": adopted_shots[-1]["name"] if adopted_shots else "",
+        })
+    if auto_findings:
+        findings = auto_findings + findings
+        verdict = "needs_fix"
+        if not summary:
+            summary = auto_findings[0]["title"]
+
+    # 4. HTTP 4xx の事前宣言との順序・回数完全照合
+    m4_status, m4_detail = match_expected_4xx(http_4xx, declared_expected_4xx)
+    if m4_status == "needs_fix":
+        findings.insert(0, {
+            "id": "AUTO-4XX",
+            "severity": "bug",
+            "title": sanitize_text("未宣言の認証・権限エラー（401/403）を検出", 120),
+            "expected": "事前宣言された HTTP 4xx 以外の 401/403 が発生しないこと",
+            "actual": sanitize_text(m4_detail, 300),
+            "repro": "ブラウザ操作時のネットワーク観測",
+            "screenshot": adopted_shots[-1]["name"] if adopted_shots else "",
+        })
+        verdict = "needs_fix"
+        summary = sanitize_text(m4_detail, 400)
+    elif m4_status == "unclear" and verdict == "ok":
+        verdict = "unclear"
+        summary = sanitize_text(f"{m4_detail}（{summary}）" if summary else m4_detail, 400)
+
+    # 5. 操作・順序・Read 機械証明（ok の場合のみ厳格検査）
+    if verdict == "ok":
+        calls = [c for c in (events_obj.get("calls") or []) if isinstance(c, dict) and c.get("ok") is True]
+        nav_seqs = [int(c.get("seq") or 0) for c in calls if c.get("tool") in NAV_TOOLS]
+        first_nav_seq = min(nav_seqs) if nav_seqs else 0
+        post_nav_actions = [
+            int(c.get("seq") or 0)
+            for c in calls
+            if int(c.get("seq") or 0) > first_nav_seq and c.get("tool") in ACTION_TOOLS
+        ]
+        state_change_seqs = [int(c.get("seq") or 0) for c in calls if c.get("tool") in STATE_CHANGING_TOOLS]
+        last_action_seq = max(state_change_seqs) if state_change_seqs else 0
+        has_post_action_shot = any(int(s["after_seq"]) >= last_action_seq for s in adopted_shots) if adopted_shots else False
+        has_read_shot = any(os.path.realpath(s["path"]) in read_paths for s in adopted_shots)
+
+        reasons = []
+        if not nav_seqs:
+            reasons.append("画面遷移（open_tab/navigate）の成功記録がない")
+        if not post_nav_actions:
+            reasons.append("初期表示後の操作・検証ツール実行記録がない")
+        if not adopted_shots or not has_post_action_shot:
+            reasons.append("操作完了後の実在スクリーンショット証跡がない")
+        if not has_read_shot:
+            reasons.append("スクリーンショットを Read ツールで視覚確認した記録がない")
+        if not steps:
+            reasons.append("steps_executed が空である")
+        if reasons:
+            verdict = "unclear"
+            reason_s = "／".join(reasons)
+            summary = sanitize_text(f"機械証明未達のため自動OK不可（{reason_s}）", 400)
+
+    # 6. findings に重大指摘があれば強制 needs_fix
+    if any(f.get("severity") in ("bug", "layout_broken", "mismatch") for f in findings):
+        verdict = "needs_fix"
+
+    model_shots = []
+    for s in (model_obj.get("screenshots") or [])[:6]:
+        if isinstance(s, dict):
+            model_shots.append({
+                "name": sanitize_text(s.get("name") or "", 64),
+                "caption": sanitize_text(s.get("caption") or "", 200),
+            })
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "verdict": verdict,
+        "summary": summary or ("画面確認 OK" if verdict == "ok" else "画面確認要確認"),
+        "steps_executed": steps,
+        "screenshots": model_shots,
+        "findings": findings,
+        "adopted_shots": adopted_shots,
+        "error": "",
+    }
+
+
+def _darwin_user_temp_dir() -> str:
+    try:
+        r = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.realpath(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.realpath(tempfile.gettempdir())
+
+
+def _sb_escape(path_str: str) -> str:
+    return path_str.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_chrome_seatbelt(
+    real_mcp_td: str,
+    real_shots_td: str,
+    real_darwin_tmp: str,
+    real_repo: str,
+    real_dir: str,
+) -> str:
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write*)",
+        f'(allow file-write* (subpath "{_sb_escape(real_mcp_td)}") (subpath "{_sb_escape(real_shots_td)}") (subpath "{_sb_escape(real_darwin_tmp)}") (literal "/dev/null"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_repo)}"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_dir)}"))',
+        f'(deny file-read* (subpath "{_sb_escape(real_repo)}"))',
+        '(deny network-outbound (remote ip "*:*"))',
+        '(allow network-outbound (remote ip "localhost:*"))',
+        "",
+    ])
+
+
+def build_claude_seatbelt(
+    real_claude_td: str,
+    real_mcp_td: str,
+    real_shots_td: str,
+    real_repo: str,
+    real_dir: str,
+) -> str:
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write*)",
+        f'(allow file-write* (subpath "{_sb_escape(real_claude_td)}") (literal "/dev/null"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_repo)}"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_dir)}"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_mcp_td)}"))',
+        f'(deny file-write* (subpath "{_sb_escape(real_shots_td)}"))',
+        f'(deny file-read* (subpath "{_sb_escape(real_repo)}"))',
+        f'(deny file-read* (subpath "{_sb_escape(real_mcp_td)}"))',
+        "",
+    ])
+
+
+def _mcp_rpc_call(port: int, token: str, method: str, params: Optional[Dict[str, Any]] = None, req_id: int = 1) -> Tuple[bool, Any]:
+    url = f"http://127.0.0.1:{port}/mcp"
+    body = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                return False, f"HTTP {resp.status}"
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and "result" in data:
+                return True, data["result"]
+            return False, f"unexpected JSON-RPC response: {data}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, str(exc)
+
+
+def _wait_http_200(url: str, timeout: int, start_proc: Optional[subprocess.Popen] = None) -> Tuple[bool, str]:
+    deadline = time.monotonic() + timeout
+    last_err = "no response"
+    while time.monotonic() < deadline:
+        if start_proc is not None and start_proc.poll() is not None:
+            return False, f"START_CMD が起動待ち中に終了した（rc={start_proc.returncode}）"
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if 200 <= resp.status < 300:
+                    return True, ""
+                last_err = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+        except (urllib.error.URLError, OSError) as exc:
+            last_err = str(exc)
+        time.sleep(0.5)
+    return False, f"READY_URL が {timeout} 秒以内に 200 にならなかった（最後：{last_err}）"
+
+
+def check_capabilities(
+    sandbox_exec: str,
+    claude_bin: str,
+    node_bin: str,
+    chrome_path: str,
+    playwright_dir: str,
+) -> Tuple[bool, str]:
+    if not sandbox_exec or not os.path.isfile(sandbox_exec) or not os.access(sandbox_exec, os.X_OK):
+        return False, f"sandbox-exec が見つからないか実行不可：{sandbox_exec}"
+    if not os.path.isfile(chrome_path) or not os.access(chrome_path, os.X_OK):
+        return False, f"Chrome 実行ファイルが見つからない：{chrome_path}"
+    try:
+        r_c = subprocess.run([claude_bin, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"claude --help 実行失敗：{exc}"
+    help_txt = r_c.stdout + "\n" + r_c.stderr
+    missing = [fl for fl in CLAUDE_REQUIRED_FLAGS if fl not in help_txt]
+    if missing:
+        return False, f"claude CLI に必須フラグが不足：{', '.join(missing)}"
+
+    pw_probe = (
+        "const path = require('node:path');"
+        "const d = process.argv[1];"
+        "const cands = [d && path.join(d, 'node_modules', 'playwright-core'), d && path.join(d, 'playwright-core'), 'playwright-core'].filter(Boolean);"
+        "let pw = null;"
+        "for (const c of cands) { try { pw = require(c); break; } catch {} }"
+        "if (!pw || !pw.chromium) { console.error('playwright-core missing'); process.exit(2); }"
+        "console.log('ok');"
+    )
+    try:
+        r_n = subprocess.run([node_bin, "-e", pw_probe, playwright_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"node 実行失敗：{exc}"
+    if r_n.returncode != 0:
+        return False, f"playwright-core が利用できない（{playwright_dir}）：{sanitize_text(r_n.stderr, 160)}"
+    return True, ""
+
+
+def _create_isolated_dir(prefix: str) -> pathlib.Path:
+    raw = tempfile.mkdtemp(prefix=prefix)
+    p = pathlib.Path(os.path.realpath(raw))
+    os.chmod(str(p), 0o700)
+    st = os.lstat(str(p))
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"一時ディレクトリの所有権検証失敗：{p}")
+    return p
+
+
+def _write_exclusive_0600(path: pathlib.Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def build_prompt(
+    qid: str,
+    check_rec: Dict[str, Any],
+    summary: str,
+    commit_msg: str,
+    intent_text: str,
+    context_text: str,
+    app_url: str,
+    manager_url: str,
+    declared_expected_4xx: Sequence[Tuple[str, str, int]],
+) -> str:
+    parts = [
+        "あなたは agent-relay の実ブラウザ検証担当です。",
+        "MCP ツール（relay_browser）を使ってローカル起動中の実アプリを実際に操作し、スクリーンショットを撮影し、必ず Read ツールでその PNG 画像を目視確認してから判定してください。",
+        "",
+        "## 厳守ルール",
+        "1. 推測で ok を返さない。必ず open_tab で対象画面を開き、確認内容に沿った操作・検証を実行し、操作完了後の状態で screenshot を撮影し、返却された PNG パスを Read ツールで開いて視覚確認すること。",
+        "2. 許可された URL（下記）以外へアクセスしないこと。",
+        "3. レイアウト崩れ・文字はみ出し・ボタン重なり・操作不能・期待遷移と異なる挙動・JS pageerror・HTTP 5xx があれば verdict='needs_fix' にし、具体的な再現手順とスクショ名を findings に記録すること。",
+        "4. 見本データ不足や前提不足で確かめ切れない場合は verdict='unclear' にすること（無理に ok にしない）。",
+        "5. 最終出力は指定の JSON スキーマに厳密に従うこと。",
+        "",
+        f"## 対象項目：{qid} / チェック {check_rec['id']}",
+        f"- 確認内容：{check_rec.get('text') or ''}",
+        f"- 項目要約：{summary or '（なし）'}",
+        f"- 対象 URL（主ロール）：{app_url}",
+    ]
+    if manager_url:
+        parts.append(f"- 別ロール URL（session='alt' で利用可）：{manager_url}")
+    if declared_expected_4xx:
+        exp_lines = ", ".join(f"{m} {p} {st}" for m, p, st in declared_expected_4xx)
+        parts.append(f"- 事前宣言された期待 HTTP 4xx（順序・回数通り発生すること）：{exp_lines}")
+    else:
+        parts.append("- 事前宣言された期待 HTTP 4xx：なし（HTTP 4xx は 0 件であること）")
+    if commit_msg.strip():
+        parts.extend(["", "## コミットメッセージ抜粋", commit_msg.strip()[:2000]])
+    if intent_text.strip():
+        parts.extend(["", "## 意図メモ（intents/Qnn.md）", intent_text.strip()[:8000]])
+    if context_text.strip():
+        parts.extend(["", "## 案件共通ブラウザ確認ガイド（browser-context.md）", context_text.strip()[:8000]])
+    return "\n".join(parts) + "\n"
+
+
+def run_claude_with_timeouts(
+    cmd: List[str],
+    cwd: pathlib.Path,
+    prompt_text: str,
+    idle_timeout: int,
+    max_wall_sec: int,
+) -> Tuple[int, str, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(prompt_text.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    start_t = time.monotonic()
+    last_activity = start_t
+    abort_reason = ""
+
+    try:
+        while sel.get_map():
+            now = time.monotonic()
+            wall_left = max_wall_sec - (now - start_t)
+            idle_left = idle_timeout - (now - last_activity)
+            if wall_left <= 0:
+                abort_reason = f"wall timeout ({max_wall_sec}s)"
+                _stop_pg(pgid, proc, timeout=3.0)
+                break
+            if idle_left <= 0:
+                abort_reason = f"idle timeout ({idle_timeout}s)"
+                _stop_pg(pgid, proc, timeout=3.0)
+                break
+            wait_s = max(0.05, min(1.0, wall_left, idle_left))
+            events = sel.select(timeout=wait_s)
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                last_activity = time.monotonic()
+                if key.data == "stdout":
+                    if len(out_buf) < MAX_CAPTURE_BYTES:
+                        out_buf.extend(chunk[: MAX_CAPTURE_BYTES - len(out_buf)])
+                else:
+                    if len(err_buf) < MAX_CAPTURE_BYTES:
+                        err_buf.extend(chunk[: MAX_CAPTURE_BYTES - len(err_buf)])
+    finally:
+        sel.close()
+        if proc.poll() is None:
+            _stop_pg(pgid, proc, timeout=3.0)
+        rc = proc.wait()
+
+    return (
+        rc,
+        out_buf.decode("utf-8", errors="replace"),
+        err_buf.decode("utf-8", errors="replace"),
+        abort_reason,
+    )
+
+
+def parse_claude_stream_result(stream_text: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], str]:
+    """stream-json から構造化出力と使用量メタを抽出する。"""
+    structured: Optional[Dict[str, Any]] = None
+    result_text = ""
+    usage_meta: Dict[str, Any] = {
+        "duration_ms": 0,
+        "total_cost_usd": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "num_turns": 0,
+    }
+    for line in (stream_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            if isinstance(ev.get("structured_output"), dict):
+                structured = ev["structured_output"]
+            elif isinstance(ev.get("result"), str) and ev["result"].strip():
+                result_text = ev["result"].strip()
+            usage_meta["duration_ms"] = int(ev.get("duration_ms") or usage_meta["duration_ms"])
+            usage_meta["total_cost_usd"] = max(float(ev.get("total_cost_usd") or 0.0), usage_meta["total_cost_usd"])
+            usage_meta["num_turns"] = int(ev.get("num_turns") or usage_meta["num_turns"])
+            u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            usage_meta["input_tokens"] += (
+                int(u.get("input_tokens") or 0)
+                + int(u.get("cache_creation_input_tokens") or 0)
+                + int(u.get("cache_read_input_tokens") or 0)
+            )
+            usage_meta["output_tokens"] += int(u.get("output_tokens") or 0)
+
+    if structured is None and result_text:
+        cand = result_text
+        if cand.startswith("```"):
+            cand = re.sub(r"^```[a-zA-Z]*\s*", "", cand)
+            cand = re.sub(r"\s*```$", "", cand)
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                structured = parsed
+        except ValueError:
+            pass
+
+    if structured is None:
+        return None, usage_meta, "Claude 出力に構造化 JSON が含まれていない"
+    errs = validate_instance(structured, BROWSER_CHECK_SCHEMA)
+    if errs:
+        return None, usage_meta, f"構造化 JSON スキーマ不一致：{errs[0]}"
+    return structured, usage_meta, ""
+
+
+def append_usage_tsv(
+    relay_dir: pathlib.Path,
+    qid: str,
+    check_id: str,
+    run_id: str,
+    verdict: str,
+    model: str,
+    usage_meta: Dict[str, Any],
+) -> None:
+    tsv_path = relay_dir / "browser-check-usage.tsv"
+    header = "at\tq_id\tcheck_id\trun_id\tverdict\tmodel\tduration_ms\tcost_usd\tinput_tokens\toutput_tokens\tturns\n"
+    line = (
+        f"{_now_str()}\t{qid}\t{check_id}\t{run_id}\t{verdict}\t{model or 'default'}\t"
+        f"{int(usage_meta.get('duration_ms') or 0)}\t{float(usage_meta.get('total_cost_usd') or 0.0):.4f}\t"
+        f"{int(usage_meta.get('input_tokens') or 0)}\t{int(usage_meta.get('output_tokens') or 0)}\t"
+        f"{int(usage_meta.get('num_turns') or 0)}\n"
+    )
+    need_header = not tsv_path.exists() or tsv_path.stat().st_size == 0
+    with tsv_path.open("a", encoding="utf-8") as fh:
+        if need_header:
+            fh.write(header)
+        fh.write(line)
+
+
+def _open_dir_nofollow(path_or_name: str, dir_fd: Optional[int] = None) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if dir_fd is None:
+        return os.open(path_or_name, flags)
+    return os.open(path_or_name, flags, dir_fd=dir_fd)
+
+
+def open_browser_checks_dirfd(relay_dir: pathlib.Path) -> int:
+    """<DIR> -> intents -> browser-checks を O_DIRECTORY|O_NOFOLLOW で順次開き bc_fd を返す。"""
+    real_dir = os.path.realpath(str(relay_dir))
+    dir_fd = _open_dir_nofollow(real_dir)
+    try:
+        try:
+            os.mkdir("intents", 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+        intents_fd = _open_dir_nofollow("intents", dir_fd=dir_fd)
+        try:
+            try:
+                os.mkdir("browser-checks", 0o700, dir_fd=intents_fd)
+            except FileExistsError:
+                pass
+            bc_fd = _open_dir_nofollow("browser-checks", dir_fd=intents_fd)
+            return bc_fd
+        finally:
+            os.close(intents_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def stage_artifacts_lock_free(
+    relay_dir: pathlib.Path,
+    qid: str,
+    check_id: str,
+    run_id: str,
+    report_obj: Dict[str, Any],
+    adopted_shots: Sequence[Dict[str, Any]],
+) -> Tuple[List[str], str, str]:
+    """ロック外で完全に dirfd 相対の .staging/<run_id>/ へ PNG とレポート JSON を耐久配置する。
+    返り値: (shot_filenames, report_filename, error_msg)
+    """
+    if not RUN_ID_RE.match(run_id):
+        return [], "", f"不正な run_id：{run_id}"
+    bc_fd = open_browser_checks_dirfd(relay_dir)
+    try:
+        try:
+            os.mkdir(".staging", 0o700, dir_fd=bc_fd)
+        except FileExistsError:
+            pass
+        st_fd = _open_dir_nofollow(".staging", dir_fd=bc_fd)
+        try:
+            os.mkdir(run_id, 0o700, dir_fd=st_fd)
+            run_fd = _open_dir_nofollow(run_id, dir_fd=st_fd)
+            try:
+                shot_filenames: List[str] = []
+                for idx, shot in enumerate(adopted_shots[:6], 1):
+                    src_path = pathlib.Path(shot["path"])
+                    raw_png = src_path.read_bytes()
+                    if len(raw_png) > MAX_SCREENSHOT_BYTES or not raw_png.startswith(PNG_MAGIC):
+                        continue
+                    fname = f"{qid}.{check_id}.{run_id}-{idx}.png"
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    ffd = os.open(fname, flags, 0o600, dir_fd=run_fd)
+                    try:
+                        os.fchmod(ffd, 0o600)
+                        with os.fdopen(ffd, "wb") as fh:
+                            fh.write(raw_png)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                    except Exception:
+                        try:
+                            os.close(ffd)
+                        except OSError:
+                            pass
+                        raise
+                    shot_filenames.append(fname)
+
+                report_filename = f"{qid}.{check_id}.{run_id}.json"
+                rep_to_save = dict(report_obj)
+                rep_to_save["staged_screenshots"] = shot_filenames
+                raw_rep = (json.dumps(rep_to_save, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                if len(raw_rep) > MAX_REPORT_BYTES:
+                    rep_to_save["findings"] = list(rep_to_save.get("findings") or [])[:5]
+                    raw_rep = (json.dumps(rep_to_save, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                rfd = os.open(report_filename, flags, 0o600, dir_fd=run_fd)
+                try:
+                    os.fchmod(rfd, 0o600)
+                    with os.fdopen(rfd, "wb") as fh:
+                        fh.write(raw_rep)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+                    raise
+                os.fsync(run_fd)
+                return shot_filenames, report_filename, ""
+            finally:
+                os.close(run_fd)
+        finally:
+            os.close(st_fd)
+    except OSError as exc:
+        return [], "", f"staging 失敗（{exc}）"
+    finally:
+        os.close(bc_fd)
+
+
+def _read_optional_utf8(path: pathlib.Path, max_bytes: int) -> Tuple[Optional[bytes], str]:
+    if not path.exists() and not path.is_symlink():
+        return None, ""
+    if path.is_symlink():
+        return None, f"symlink は許可されない：{path}"
+    if not path.is_file():
+        return None, ""
+    raw = path.read_bytes()
+    if len(raw) > max_bytes:
+        return None, f"ファイルサイズ上限超過（{len(raw)} > {max_bytes}）：{path.name}"
+    return raw, ""
+
+
+def run_single_check(
+    *,
+    relay_dir: pathlib.Path,
+    repo: pathlib.Path,
+    qid: str,
+    item_rec: Dict[str, Any],
+    check_rec: Dict[str, Any],
+    app_url: str,
+    manager_url: str,
+    allowed_origins: Sequence[str],
+    app_revision: Optional[str],
+    app_build_fingerprint: Optional[str],
+    allow_auto_resolve: bool,
+    reuse_running: bool,
+    force: bool,
+    sandbox_exec: str,
+    claude_bin: str,
+    node_bin: str,
+    chrome_path: str,
+    playwright_dir: str,
+    model: str,
+    effort: str,
+    idle_timeout: int,
+    max_wall_sec: int,
+) -> Tuple[int, str]:
+    """単一 (Qnn, Cnn) について完全独立 3 ディレクトリ・MCP・Claude で検証し短時間ロック反映する。"""
+    check_id = str(check_rec["id"])
+    item_head_oid = str(item_rec.get("head_oid") or "").strip() or None
+    commit_msg_bytes = get_commit_msg_bytes(repo, item_head_oid)
+    intent_bytes, i_err = _read_optional_utf8(relay_dir / "intents" / f"{qid}.md", MAX_CONTEXT_BYTES)
+    if i_err:
+        print(f"エラー（{qid}.{check_id}）：{i_err}", file=sys.stderr)
+        return 1, "error"
+    context_bytes, c_err = _read_optional_utf8(relay_dir / "browser-context.md", MAX_CONTEXT_BYTES)
+    if c_err:
+        print(f"エラー（{qid}.{check_id}）：{c_err}", file=sys.stderr)
+        return 1, "error"
+
+    scenario_hash = dsv.compute_scenario_hash(
+        check_id=check_id,
+        check_kind=str(check_rec.get("kind") or ""),
+        check_source=str(check_rec.get("source") or ""),
+        check_fingerprint=str(check_rec.get("fingerprint") or ""),
+        check_text=str(check_rec.get("text") or ""),
+        item_head_oid=item_head_oid.encode("utf-8") if item_head_oid else None,
+        commit_msg_bytes=commit_msg_bytes,
+        summary=str(item_rec.get("summary") or ""),
+        intent_bytes=intent_bytes,
+        context_bytes=context_bytes,
+        app_revision=app_revision.encode("utf-8") if app_revision else None,
+        app_build_fingerprint=app_build_fingerprint.encode("utf-8") if app_build_fingerprint else None,
+    )
+
+    # 再実行スキップ判定（--force なし & allow_auto_resolve & 直近 needs_fix が全条件一致）
+    prev_ev = check_rec.get("evidence")
+    if (
+        not force
+        and allow_auto_resolve
+        and isinstance(prev_ev, dict)
+        and prev_ev.get("kind") == "browser_check"
+        and prev_ev.get("verdict") == "needs_fix"
+        and prev_ev.get("app_revision") == app_revision
+        and prev_ev.get("app_build_fingerprint") == app_build_fingerprint
+        and prev_ev.get("scenario_hash") == scenario_hash
+    ):
+        print(f"{qid}.{check_id}: 同一リビジョン・同一シナリオで前回 needs_fix のためスキップ（再実行は --force）")
+        return 0, "skipped"
+
+    intent_text = intent_bytes.decode("utf-8", errors="replace") if intent_bytes else ""
+    context_text = context_bytes.decode("utf-8", errors="replace") if context_bytes else ""
+    commit_msg_text = commit_msg_bytes.decode("utf-8", errors="replace") if commit_msg_bytes else ""
+    declared_4xx = parse_declared_expected_4xx(str(check_rec.get("text") or ""), intent_text)
+
+    run_id = new_run_id()
+    fallback_trash = relay_dir / "intents" / ".trash"
+    claude_td: Optional[pathlib.Path] = None
+    mcp_td: Optional[pathlib.Path] = None
+    shots_td: Optional[pathlib.Path] = None
+    mcp_proc: Optional[subprocess.Popen] = None
+    mcp_pgid: Optional[int] = None
+
+    try:
+        claude_td = _create_isolated_dir("relay-bc-claude-")
+        mcp_td = _create_isolated_dir("relay-bc-mcp-")
+        shots_td = _create_isolated_dir("relay-bc-shots-")
+        claude_cwd = claude_td / "cwd"
+        claude_cwd.mkdir(mode=0o700)
+
+        # 親が 32 バイトランダムトークンを O_EXCL|O_NOFOLLOW (0600) で生成
+        token = secrets.token_hex(32)
+        token_path = mcp_td / "mcp.token"
+        _write_exclusive_0600(token_path, (token + "\n").encode("utf-8"))
+
+        # MCP サーバー本体を MCP_TD へコピー（REPO 非依存・Seatbelt で REPO 読取拒否でも実行可）
+        mcp_src = SCRIPT_DIR / "relay-playwright-mcp"
+        if not mcp_src.is_file():
+            raise RuntimeError(f"relay-playwright-mcp が見つからない：{mcp_src}")
+        mcp_copy = mcp_td / "relay-playwright-mcp.mjs"
+        _write_exclusive_0600(mcp_copy, mcp_src.read_bytes())
+
+        real_repo = os.path.realpath(str(repo))
+        real_dir = os.path.realpath(str(relay_dir))
+        real_darwin_tmp = _darwin_user_temp_dir()
+
+        chrome_sb_path = mcp_td / "chrome.sb"
+        _write_exclusive_0600(
+            chrome_sb_path,
+            build_chrome_seatbelt(str(mcp_td), str(shots_td), real_darwin_tmp, real_repo, real_dir).encode("utf-8"),
+        )
+        claude_sb_path = claude_td / "claude.sb"
+        _write_exclusive_0600(
+            claude_sb_path,
+            build_claude_seatbelt(str(claude_td), str(mcp_td), str(shots_td), real_repo, real_dir).encode("utf-8"),
+        )
+
+        port_file = mcp_td / "mcp.port"
+        events_file = mcp_td / "events.json"
+
+        mcp_cmd = [
+            sandbox_exec,
+            "-f",
+            str(chrome_sb_path),
+            node_bin,
+            str(mcp_copy),
+            "--listen-port",
+            "0",
+            "--port-file",
+            str(port_file),
+            "--auth-token-file",
+            str(token_path),
+            "--allowed-origins",
+            ",".join(allowed_origins),
+            "--shot-dir",
+            str(shots_td),
+            "--event-log",
+            str(events_file),
+            "--chrome-path",
+            chrome_path,
+        ]
+        if playwright_dir:
+            mcp_cmd.extend(["--playwright-dir", playwright_dir])
+
+        mcp_stderr_path = mcp_td / "mcp.stderr.log"
+        mcp_stderr_fh = open(str(mcp_stderr_path), "wb")
+        try:
+            mcp_proc = subprocess.Popen(
+                mcp_cmd,
+                cwd=str(mcp_td),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=mcp_stderr_fh,
+                start_new_session=True,
+            )
+            mcp_pgid = mcp_proc.pid
+        finally:
+            mcp_stderr_fh.close()
+
+        # mcp.port 出現待ち（最大 15 秒）
+        mcp_port = 0
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if mcp_proc.poll() is not None:
+                err_txt = mcp_stderr_path.read_text(encoding="utf-8", errors="replace") if mcp_stderr_path.is_file() else ""
+                raise RuntimeError(f"MCP サーバーが起動直後に終了した（rc={mcp_proc.returncode}）：{sanitize_text(err_txt, 240)}")
+            if port_file.is_file():
+                raw_p = port_file.read_text(encoding="utf-8").strip()
+                if raw_p.isdigit() and 1 <= int(raw_p) <= 65535:
+                    mcp_port = int(raw_p)
+                    break
+            time.sleep(0.1)
+        if not mcp_port:
+            raise RuntimeError("MCP サーバーのポート確定がタイムアウトした")
+
+        # 親から initialize + tools/list ヘルスチェック
+        ok_init, init_res = _mcp_rpc_call(mcp_port, token, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "relay-browser-check", "version": "1.0"}}, req_id=1)
+        if not ok_init:
+            raise RuntimeError(f"MCP initialize ヘルスチェック失敗：{init_res}")
+        ok_list, list_res = _mcp_rpc_call(mcp_port, token, "tools/list", {}, req_id=2)
+        if not ok_list or not isinstance(list_res, dict) or not list_res.get("tools"):
+            raise RuntimeError(f"MCP tools/list ヘルスチェック失敗：{list_res}")
+
+        # Claude 用 mcp.json（0600）
+        mcp_cfg = {
+            "mcpServers": {
+                "relay_browser": {
+                    "type": "http",
+                    "url": f"http://127.0.0.1:{mcp_port}/mcp",
+                    "headers": {
+                        "Authorization": f"Bearer {token}",
+                    },
+                }
+            }
+        }
+        mcp_json_path = claude_td / "mcp.json"
+        _write_exclusive_0600(mcp_json_path, (json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+        schema_str = json.dumps(BROWSER_CHECK_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+        claude_cmd = [
+            sandbox_exec,
+            "-f",
+            str(claude_sb_path),
+            claude_bin,
+            "-p",
+            "--restricted",
+            "--add-dir",
+            str(shots_td),
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(mcp_json_path),
+            "--disable-slash-commands",
+            "--tools",
+            "Read",
+            "--allowedTools",
+            ",".join(ALLOWED_MCP_TOOLS),
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--no-session-persistence",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--json-schema",
+            schema_str,
+            "--effort",
+            effort,
+        ]
+        if model:
+            claude_cmd.extend(["--model", model])
+
+        prompt_text = build_prompt(
+            qid=qid,
+            check_rec=check_rec,
+            summary=str(item_rec.get("summary") or ""),
+            commit_msg=commit_msg_text,
+            intent_text=intent_text,
+            context_text=context_text,
+            app_url=app_url,
+            manager_url=manager_url,
+            declared_expected_4xx=declared_4xx,
+        )
+
+        c_rc, c_out, c_err_txt, abort_reason = run_claude_with_timeouts(
+            claude_cmd, claude_cwd, prompt_text, idle_timeout, max_wall_sec
+        )
+
+        # MCP/Chrome を確実に停止してから events.json を読み取る
+        _stop_pg(mcp_pgid, mcp_proc, timeout=5.0)
+        mcp_proc = None
+        mcp_pgid = None
+
+        events_obj = None
+        if events_file.is_file() and not events_file.is_symlink():
+            try:
+                events_obj = json.loads(events_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                events_obj = None
+
+        model_obj, usage_meta, parse_err = parse_claude_stream_result(c_out)
+        claude_err = abort_reason or parse_err
+        if not claude_err and c_rc != 0 and model_obj is None:
+            claude_err = f"claude 終了コード {c_rc}：{sanitize_text(c_err_txt, 200)}"
+
+        norm = normalize_browser_result(
+            model_obj=model_obj,
+            events_obj=events_obj,
+            real_shots_td=shots_td,
+            stream_log_text=c_out,
+            declared_expected_4xx=declared_4xx,
+            claude_error=claude_err,
+        )
+
+        effective_verdict = norm["verdict"]
+        if effective_verdict == "ok" and not allow_auto_resolve:
+            effective_verdict = "ok_unverified_rev"
+
+        append_usage_tsv(relay_dir, qid, check_id, run_id, effective_verdict, model, usage_meta)
+
+        report_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "browser_check",
+            "run_id": run_id,
+            "item": qid,
+            "check_id": check_id,
+            "verdict": effective_verdict,
+            "raw_verdict": norm["verdict"],
+            "allow_auto_resolve": allow_auto_resolve,
+            "reuse_running": reuse_running,
+            "item_head_oid": item_head_oid,
+            "app_revision": app_revision,
+            "app_build_fingerprint": app_build_fingerprint,
+            "scenario_hash": scenario_hash,
+            "checked_at": _now_str(),
+            "summary": norm["summary"],
+            "steps_executed": norm["steps_executed"],
+            "screenshots": norm["screenshots"],
+            "findings": norm["findings"],
+            "error": norm.get("error") or "",
+            "declared_expected_4xx": [
+                {"method": m, "path": p, "status": st} for m, p, st in declared_4xx
+            ],
+            "events_summary": {
+                "calls": len(events_obj.get("calls") or []) if isinstance(events_obj, dict) else 0,
+                "pageerrors": len(events_obj.get("pageerrors") or []) if isinstance(events_obj, dict) else 0,
+                "http_5xx": len(events_obj.get("http_5xx") or []) if isinstance(events_obj, dict) else 0,
+                "http_4xx": len(events_obj.get("http_4xx") or []) if isinstance(events_obj, dict) else 0,
+                "console_errors": len(events_obj.get("console_errors") or []) if isinstance(events_obj, dict) else 0,
+            },
+        }
+
+        # 1) ロック外で完全 dirfd 相対 staging（PNG コピー + fsync）
+        staged_shots, staged_rep, st_err = stage_artifacts_lock_free(
+            relay_dir=relay_dir,
+            qid=qid,
+            check_id=check_id,
+            run_id=run_id,
+            report_obj=report_payload,
+            adopted_shots=norm["adopted_shots"],
+        )
+        if st_err:
+            print(f"エラー（{qid}.{check_id}）：{st_err}", file=sys.stderr)
+            return 1, "error"
+
+        # 2) 短時間ロック（<DIR>/lock）で relay-done apply-browser-check を呼ぶ
+        lock_path = relay_dir / "lock"
+        done_bin = SCRIPT_DIR / "relay-done"
+        apply_cmd = [
+            str(done_bin),
+            "apply-browser-check",
+            str(relay_dir),
+            str(repo),
+            qid,
+            check_id,
+            run_id,
+            "--expected-completion-id",
+            str(item_rec.get("completion_id") or ""),
+            "--expected-check-kind",
+            str(check_rec.get("kind") or ""),
+            "--expected-check-source",
+            str(check_rec.get("source") or ""),
+            "--expected-check-fingerprint",
+            str(check_rec.get("fingerprint") or ""),
+            "--expected-scenario-hash",
+            scenario_hash,
+            "--report-filename",
+            staged_rep,
+        ]
+        for sf in staged_shots:
+            apply_cmd.extend(["--shot-filename", sf])
+        if app_revision:
+            apply_cmd.extend(["--expected-app-revision", app_revision])
+        if app_build_fingerprint:
+            apply_cmd.extend(["--expected-app-build-fingerprint", app_build_fingerprint])
+        if allow_auto_resolve:
+            apply_cmd.append("--allow-auto-resolve")
+        if reuse_running:
+            apply_cmd.append("--reuse-running")
+
+        with open(str(lock_path), "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                res = subprocess.run(apply_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+        if res.stdout.strip():
+            print(res.stdout.strip())
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode, effective_verdict
+    except Exception as exc:
+        print(f"エラー（{qid}.{check_id}）：{sanitize_text(str(exc), 260)}", file=sys.stderr)
+        return 1, "error"
+    finally:
+        if mcp_proc is not None or mcp_pgid is not None:
+            _stop_pg(mcp_pgid, mcp_proc, timeout=5.0)
+        for td, lbl in ((claude_td, "bc-claude"), (mcp_td, "bc-mcp"), (shots_td, "bc-shots")):
+            if td is not None:
+                _trash_or_move(td, fallback_trash, lbl)
+
+
+def select_targets(
+    relay_dir: pathlib.Path,
+    item_filter: Optional[str],
+    check_filter: Optional[str],
+    all_flag: bool,
+    max_count: int,
+) -> Tuple[List[Tuple[str, Dict[str, Any], Dict[str, Any]]], str]:
+    st, data, err = dsv.load_ledger(relay_dir)
+    if st == "missing":
+        return [], ""
+    if st != "ok" or not isinstance(data, dict):
+        return [], f"完了ステータス台帳を読めない（{st}：{err}）"
+    items = data.get("items") or {}
+    qids: List[str]
+    if item_filter:
+        if item_filter not in items:
+            return [], f"{item_filter} は完了ステータス台帳にない"
+        qids = [item_filter]
+    elif all_flag:
+        qids = sorted(items.keys(), key=dsv._qid_sort_key)
+    else:
+        return [], "対象項目（Qnn）または --all を指定してください"
+
+    targets: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    for qid in qids:
+        rec = items[qid]
+        for c in rec.get("checks") or []:
+            if c.get("state") != "open":
+                continue
+            if c.get("kind") != "manual_check":
+                continue
+            if check_filter and c.get("id") != check_filter:
+                continue
+            targets.append((qid, rec, c))
+            if max_count > 0 and len(targets) >= max_count:
+                return targets, ""
+    return targets, ""
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    relay_dir = pathlib.Path(args.dir)
+    repo = pathlib.Path(args.repo)
+
+    if args.item and args.all:
+        print("エラー：Qnn と --all は同時に指定できない", file=sys.stderr)
+        return 2
+    if not args.item and not args.all:
+        print("エラー：Qnn または --all を指定してください", file=sys.stderr)
+        return 2
+    if args.item and not dsv.QID_RE.match(args.item):
+        print(f"エラー：不正な項目番号：{args.item}", file=sys.stderr)
+        return 2
+    if args.check and not dsv.CID_RE.match(args.check):
+        print(f"エラー：不正なチェック番号：{args.check}", file=sys.stderr)
+        return 2
+
+    # 1) 排他ロック（バッチ直列化）
+    bc_lock_path = relay_dir / "browser-check.lock"
+    bc_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(str(bc_lock_path), "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_fh.close()
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            print("エラー：別の browser-check バッチが実行中のため開始できない（排他ロック中）", file=sys.stderr)
+            return 1
+        print(f"エラー：排他ロック取得失敗：{exc}", file=sys.stderr)
+        return 1
+
+    start_proc: Optional[subprocess.Popen] = None
+    start_pgid: Optional[int] = None
+    start_spawned_by_us = False
+    target_ports: List[int] = []
+    exit_code = 0
+    port_leak_error = False
+
+    try:
+        # 2) Preflight: URL・ポート検証
+        origins, target_ports, url_err = build_allowed_origins(args.app_url, args.manager_url)
+        if url_err:
+            print(f"エラー：{url_err}", file=sys.stderr)
+            exit_code = 2
+            return exit_code
+
+        ready_url = args.ready_url.strip() if args.ready_url else args.app_url.strip()
+        r_info, r_err = parse_loopback_url(ready_url)
+        if r_err or not r_info:
+            print(f"エラー：BROWSER_APP_READY_URL 不正：{r_err}", file=sys.stderr)
+            exit_code = 2
+            return exit_code
+
+        # 3) 対象選定（0 件ならビルド・起動せず終了）
+        targets, sel_err = select_targets(relay_dir, args.item, args.check, args.all, args.max)
+        if sel_err:
+            print(f"エラー：{sel_err}", file=sys.stderr)
+            exit_code = 1
+            return exit_code
+        if not targets:
+            print("対象の未解消 CHECK 項目はない")
+            exit_code = 0
+            return exit_code
+
+        # 4) Capability check
+        sandbox_exec = os.environ.get("AGENT_RELAY_SANDBOX_EXEC", DEFAULT_SANDBOX_EXEC).strip() or DEFAULT_SANDBOX_EXEC
+        claude_bin = os.environ.get("CLAUDE_BIN", "claude").strip() or "claude"
+        node_bin = os.environ.get("NODE_BIN", "node").strip() or "node"
+        playwright_dir = args.playwright_dir.strip() if args.playwright_dir else str(
+            pathlib.Path(os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay"))) / ".browser-check"
+        )
+        ok_cap, cap_err = check_capabilities(sandbox_exec, claude_bin, node_bin, args.chrome_path, playwright_dir)
+        if not ok_cap:
+            print(f"エラー：実行環境要件未達：{cap_err}", file=sys.stderr)
+            exit_code = 1
+            return exit_code
+
+        # 5) アプリ起動・版証明
+        app_revision: Optional[str] = None
+        app_build_fingerprint: Optional[str] = None
+        allow_auto_resolve = False
+
+        if args.reuse_running:
+            # --reuse-running: BUILD / START / STOP 不干渉・自動解消抑止
+            ok_r, r_msg = _wait_http_200(ready_url, min(15, args.ready_timeout))
+            if not ok_r:
+                print(f"エラー：--reuse-running 先のアプリへ到達できない：{r_msg}", file=sys.stderr)
+                exit_code = 1
+                return exit_code
+        else:
+            if not args.start_cmd.strip():
+                print("エラー：BROWSER_APP_START_CMD が設定されていない（--reuse-running 以外は必須）", file=sys.stderr)
+                exit_code = 2
+                return exit_code
+            # 対象ポートの事前空き確認（使用中なら即中止・既存プロセス不干渉）
+            for p in target_ports:
+                if is_port_open("127.0.0.1", p):
+                    print(f"エラー：対象ポート {p} が既に使用中のため中止した（既存プロセスへ干渉しない）", file=sys.stderr)
+                    exit_code = 1
+                    return exit_code
+            # clean HEAD 確認
+            head, h_err = get_clean_head(repo)
+            if h_err or not head:
+                print(f"エラー：{h_err}", file=sys.stderr)
+                exit_code = 1
+                return exit_code
+            app_revision = head
+
+            # BUILD_CMD（バッチ単位 1 回）
+            if not args.no_build and args.build_cmd.strip():
+                b_rc, _, b_err, b_to = run_shell_pg(
+                    args.build_cmd, repo, args.build_timeout, extra_env={"APP_REVISION": app_revision}
+                )
+                if b_rc != 0:
+                    print(
+                        f"エラー：BROWSER_APP_BUILD_CMD が失敗した（rc={b_rc}{'・timeout' if b_to else ''}）：{sanitize_text(b_err, 240)}",
+                        file=sys.stderr,
+                    )
+                    exit_code = 1
+                    return exit_code
+
+            # START_CMD（foreground・PGID 追跡）
+            start_env = dict(os.environ)
+            start_env["APP_URL"] = args.app_url
+            start_env["APP_REVISION"] = app_revision
+            start_proc = subprocess.Popen(
+                ["/bin/sh", "-c", args.start_cmd],
+                cwd=str(repo),
+                env=start_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            start_pgid = start_proc.pid
+            start_spawned_by_us = True
+
+            ok_r, r_msg = _wait_http_200(ready_url, args.ready_timeout, start_proc=start_proc)
+            if not ok_r:
+                err_tail = ""
+                if start_proc.poll() is not None and start_proc.stderr is not None:
+                    err_tail = sanitize_text(start_proc.stderr.read().decode("utf-8", errors="replace"), 240)
+                print(f"エラー：アプリ起動待ち失敗：{r_msg}{(' / ' + err_tail) if err_tail else ''}", file=sys.stderr)
+                exit_code = 1
+                return exit_code
+
+            # 実アプリ版証明（合成 fallback なし：BROWSER_APP_FINGERPRINT_CMD 出力時のみ確立）
+            if args.fingerprint_cmd.strip():
+                fp_rc, fp_out, fp_err, fp_to = run_shell_pg(
+                    args.fingerprint_cmd,
+                    repo,
+                    30,
+                    extra_env={"APP_URL": args.app_url, "APP_REVISION": app_revision},
+                )
+                fp_clean = fp_out.strip()
+                if fp_rc != 0 or not fp_clean:
+                    print(
+                        f"エラー：BROWSER_APP_FINGERPRINT_CMD が失敗または空出力（rc={fp_rc}{'・timeout' if fp_to else ''}）：{sanitize_text(fp_err, 200)}",
+                        file=sys.stderr,
+                    )
+                    exit_code = 1
+                    return exit_code
+                fp_sha = hashlib.sha256(fp_clean.encode("utf-8")).hexdigest()[:16]
+                app_build_fingerprint = f"fp:{fp_sha}"
+                allow_auto_resolve = True
+            else:
+                app_build_fingerprint = None
+                allow_auto_resolve = False
+
+        # 6) 各チェックを完全独立で直列実行
+        had_error = False
+        for qid, item_rec, check_rec in targets:
+            rc, _ = run_single_check(
+                relay_dir=relay_dir,
+                repo=repo,
+                qid=qid,
+                item_rec=item_rec,
+                check_rec=check_rec,
+                app_url=args.app_url,
+                manager_url=args.manager_url,
+                allowed_origins=origins,
+                app_revision=app_revision,
+                app_build_fingerprint=app_build_fingerprint,
+                allow_auto_resolve=allow_auto_resolve,
+                reuse_running=args.reuse_running,
+                force=args.force,
+                sandbox_exec=sandbox_exec,
+                claude_bin=claude_bin,
+                node_bin=node_bin,
+                chrome_path=args.chrome_path,
+                playwright_dir=playwright_dir,
+                model=args.model,
+                effort=args.effort,
+                idle_timeout=args.idle_timeout,
+                max_wall_sec=args.max_wall_sec,
+            )
+            if rc != 0:
+                had_error = True
+        if had_error:
+            exit_code = 1
+    finally:
+        # 7) 停止・掃除・ポート解放検査（start_spawned_by_us のときのみ）
+        if start_spawned_by_us:
+            _stop_pg(start_pgid, start_proc, timeout=5.0)
+            if args.stop_cmd.strip():
+                s_rc, _, s_err, s_to = run_shell_pg(args.stop_cmd, repo, 60)
+                if s_rc != 0:
+                    print(
+                        f"警告：BROWSER_APP_STOP_CMD が失敗（rc={s_rc}{'・timeout' if s_to else ''}）：{sanitize_text(s_err, 200)}",
+                        file=sys.stderr,
+                    )
+            # 対象ポートの解放確認（最大 5 秒待ち）
+            for p in target_ports:
+                wait_end = time.monotonic() + 5.0
+                while time.monotonic() < wait_end and is_port_open("127.0.0.1", p):
+                    time.sleep(0.2)
+                if is_port_open("127.0.0.1", p):
+                    print(
+                        f"警告：終了後も対象ポート {p} が解放されていない：\n{diagnose_port_owners(p)}",
+                        file=sys.stderr,
+                    )
+                    port_leak_error = True
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+    if port_leak_error and exit_code == 0:
+        return 1
+    return exit_code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="agent-relay 実ブラウザ検証ワーカー")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    pr = sub.add_parser("run")
+    pr.add_argument("--dir", required=True)
+    pr.add_argument("--repo", required=True)
+    pr.add_argument("--item", default="")
+    pr.add_argument("--all", action="store_true")
+    pr.add_argument("--check", default="")
+    pr.add_argument("--max", type=int, default=0)
+    pr.add_argument("--no-build", action="store_true")
+    pr.add_argument("--reuse-running", action="store_true")
+    pr.add_argument("--force", action="store_true")
+    pr.add_argument("--app-url", default="")
+    pr.add_argument("--manager-url", default="")
+    pr.add_argument("--build-cmd", default="")
+    pr.add_argument("--build-timeout", type=int, default=300)
+    pr.add_argument("--fingerprint-cmd", default="")
+    pr.add_argument("--start-cmd", default="")
+    pr.add_argument("--ready-url", default="")
+    pr.add_argument("--ready-timeout", type=int, default=90)
+    pr.add_argument("--stop-cmd", default="")
+    pr.add_argument("--model", default="")
+    pr.add_argument("--effort", default="medium")
+    pr.add_argument("--idle-timeout", type=int, default=180)
+    pr.add_argument("--max-wall-sec", type=int, default=600)
+    pr.add_argument("--chrome-path", default=DEFAULT_CHROME_PATH)
+    pr.add_argument("--playwright-dir", default="")
+    pr.set_defaults(func=cmd_run)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -546,6 +546,27 @@ agent-relay notifier uninstall
 - 節目の数字は `~/.agent-relay/<案件>/devlog.md` の表に1行ずつ書き足す（数え方は `dashboard/cost.py` の冒頭）
 - ほかの案件では `~/.agent-relay/<見本案件>/dashboard.json` を `~/.agent-relay/<案件>/` に写して直すだけで、スクリプトは直さない
 
+### 実ブラウザ検証ワーカー（`done-status browser-check`・opt-in）
+
+未解消の `CHECK:` 項目に対し、専用ループバックポートで起動した実アプリをヘッドレス Chrome（`playwright-core`）＋ Claude（MCP + `Read`）で自律操作・スクリーンショット確認し、機械証明と実アプリ版証明を満たした `ok` のみ自動で `resolved`（`resolved_by=browser_check`）へ進める直列バッチワーカー（詳細設計は `plans/browser-check.md`）。
+
+```bash
+# 案件共通の実ブラウザ確認ガイドを設定（任意）
+agent-relay <案件> browser-context template > /path/to/context.md
+agent-relay <案件> browser-context set --file /path/to/context.md
+
+# 指定項目または全未解消 CHECK を直列検証（config または環境変数で BROWSER_CHECK=1 が必要）
+agent-relay <案件> done-status browser-check Q12
+agent-relay <案件> done-status browser-check --all --max 5
+
+# 起動済みローカル環境で診断・スクショ保存のみ行う（自動解消は抑止）
+agent-relay <案件> done-status browser-check Q12 --reuse-running
+```
+
+- **安全境界**：2 プロセス独立 macOS `sandbox-exec`（ブラウザ層はループバック限定・`REPO` 読取不可、Claude 層は空 `cwd` ＋ `--add-dir` スクショ専用ディレクトリのみ `Read` 可・トークン領域は読取不可）と 3 ディレクトリ物理分離で実行する。
+- **自動解消条件**：`BROWSER_APP_FINGERPRINT_CMD` で起動後アプリ／成果物の版指紋が確定し、`pageerrors`・`http_5xx` が 0 件、事前宣言 `EXPECT_4XX:` と HTTP 4xx の順序・回数が完全一致し、操作後の実 PNG と `Read` 視覚確認が機械証明された `ok` のみ自動で `resolved` にする（版未証明時は `ok_unverified_rev` として証跡保存のみ）。
+- **ダッシュボード連携**：未解決チェックの証跡と解決済みの直近 10 件（`recent_browser_checks`）にスクショリンクを表示し、`dashboard/serve.py` が `Host` ヘッダ検証と単一 `fd`（`O_NOFOLLOW`）で `/project/<案件>/evidence/<filename>` を読み取り専用配信する。
+
 ## ほかの案件で使う
 
 案件ごとに `~/.agent-relay/<名前>/` を作れば、別々に回せる（`agent-relay` だけで案件の一覧と状態が出る）。
