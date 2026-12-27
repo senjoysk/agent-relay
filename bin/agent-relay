@@ -691,7 +691,7 @@ case "${1:-}" in
     ds_sub="${1:-list}"
     case "$ds_sub" in
       list|--all|--json)
-        [ "$ds_sub" = "list" ] && shift
+        [ "${1:-}" = "list" ] && shift
         "$DONE" list "$DIR" --repo "$REPO" "$@"
         exit $? ;;
       show)

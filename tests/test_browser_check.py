@@ -426,6 +426,34 @@ class BrowserCheckUnitTests(unittest.TestCase):
             res_no_act = BC_MOD.normalize_browser_result(base_model, ev_only_open, shots_td, good_stream, [])
             self.assertEqual(res_no_act["verdict"], "unclear")
 
+            # 3b) 操作前にしか撮影していない（open_tab -> screenshot -> click） -> unclear
+            ev_pre_shot = dict(
+                good_events,
+                calls=[
+                    {"seq": 1, "tool": "open_tab", "ok": True},
+                    {"seq": 2, "tool": "screenshot", "ok": True},
+                    {"seq": 3, "tool": "click", "ok": True},
+                ],
+                screenshots=[{"name": "after", "filename": "01-after.png", "path": str(shot_file), "sha256": sha, "bytes": len(png_bytes), "after_seq": 2}],
+            )
+            res_pre = BC_MOD.normalize_browser_result(base_model, ev_pre_shot, shots_td, good_stream, [])
+            self.assertEqual(res_pre["verdict"], "unclear")
+
+            # 3c) 操作後スクショ＋Read 後に追加の補助 navigate 確認を実施 -> 正当に ok
+            ev_follow_nav = dict(
+                good_events,
+                calls=[
+                    {"seq": 1, "tool": "open_tab", "ok": True},
+                    {"seq": 2, "tool": "click", "ok": True},
+                    {"seq": 3, "tool": "screenshot", "ok": True},
+                    {"seq": 4, "tool": "navigate", "ok": True},
+                    {"seq": 5, "tool": "get_diagnostics", "ok": True},
+                ],
+                screenshots=[{"name": "after", "filename": "01-after.png", "path": str(shot_file), "sha256": sha, "bytes": len(png_bytes), "after_seq": 3}],
+            )
+            res_follow = BC_MOD.normalize_browser_result(base_model, ev_follow_nav, shots_td, good_stream, [])
+            self.assertEqual(res_follow["verdict"], "ok")
+
             # 4) pageerror あり -> 強制 needs_fix
             ev_pe = dict(good_events, pageerrors=[{"seq": 2, "tab": "default:A", "message": "ReferenceError: x is not defined"}])
             res_pe = BC_MOD.normalize_browser_result(base_model, ev_pe, shots_td, good_stream, [])
@@ -1034,6 +1062,65 @@ class BrowserCheckIntegrationTests(unittest.TestCase):
             r_rm = subprocess.run([str(RELAY), "demo", "browser-context", "remove"], env=env, capture_output=True, text=True)
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
             self.assertFalse((pdir / "browser-context.md").exists())
+
+            # 引数なし done-status で shift 警告が出ないこと
+            r_ds = subprocess.run([str(RELAY), "demo", "done-status"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_ds.returncode, 0)
+            self.assertNotIn("shift", r_ds.stderr)
+
+    def test_legacy_publish_manual_check_is_excluded_from_targets_and_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(os.path.realpath(td))
+            home, pdir, repo, head = self._setup_project(base, include_publish=False)
+            ledger = json.loads((pdir / "done-status.json").read_text(encoding="utf-8"))
+            # Step 1 互換形式：kind="manual_check" だが source="state:PUBLISH"
+            ledger["items"]["Q01"]["checks"].insert(0, {
+                "id": "C0",
+                "fingerprint": "state_prefix:PUBLISH:legacy",
+                "completion_id": "cid-1",
+                "kind": "manual_check",
+                "source": "state:PUBLISH",
+                "hearing_ids": [],
+                "text": "PUBLISH: viewer",
+                "state": "open",
+                "linked_item": None,
+                "note": "",
+                "created_at": "2026-12-27 09:00:00",
+                "resolved_at": None,
+                "resolved_by": None,
+            })
+            (pdir / "done-status.json").write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            targets, err = BC_MOD.select_targets(pdir, "Q01", "", False, 0)
+            self.assertEqual(err, "")
+            self.assertEqual([c["id"] for _, _, c in targets], ["C1"])
+
+            # apply-browser-check 直接呼出しでも運用タスクを拒否
+            run_id = "20261227T111500Z-11223344"
+            _, rep_name, st_err = BC_MOD.stage_artifacts_lock_free(
+                pdir, "Q01", "C0", run_id,
+                {"verdict": "ok", "summary": "ok", "findings": []},
+                [],
+            )
+            self.assertEqual(st_err, "")
+            r_rej = subprocess.run(
+                [
+                    str(DONE_BIN), "apply-browser-check", str(pdir), str(repo), "Q01", "C0", run_id,
+                    "--expected-completion-id", "cid-1",
+                    "--expected-check-kind", "manual_check",
+                    "--expected-check-source", "state:PUBLISH",
+                    "--expected-check-fingerprint", "state_prefix:PUBLISH:legacy",
+                    "--expected-scenario-hash", "0" * 32,
+                    "--expected-app-revision", head,
+                    "--expected-app-build-fingerprint", "fp:1234",
+                    "--allow-auto-resolve",
+                    "--report-filename", rep_name,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_rej.returncode, 0)
+            self.assertIn("運用タスク", r_rej.stderr)
 
     def test_serve_host_validation_and_single_fd_png_endpoint(self):
         # 1) Host テーブルテスト（IPv4 & IPv6）

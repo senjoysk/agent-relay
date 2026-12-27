@@ -717,10 +717,16 @@ def normalize_browser_result(
             for c in calls
             if int(c.get("seq") or 0) > first_nav_seq and c.get("tool") in ACTION_TOOLS
         ]
-        state_change_seqs = [int(c.get("seq") or 0) for c in calls if c.get("tool") in STATE_CHANGING_TOOLS]
-        last_action_seq = max(state_change_seqs) if state_change_seqs else 0
-        has_post_action_shot = any(int(s["after_seq"]) >= last_action_seq for s in adopted_shots) if adopted_shots else False
-        has_read_shot = any(os.path.realpath(s["path"]) in read_paths for s in adopted_shots)
+        first_post_nav_action_seq = min(post_nav_actions) if post_nav_actions else 0
+        post_action_shots = [
+            s
+            for s in adopted_shots
+            if first_post_nav_action_seq > 0
+            and int(s["after_seq"]) > first_nav_seq
+            and int(s["after_seq"]) >= first_post_nav_action_seq
+        ]
+        has_post_action_shot = bool(post_action_shots)
+        has_read_shot = any(os.path.realpath(s["path"]) in read_paths for s in post_action_shots)
 
         reasons = []
         if not nav_seqs:
@@ -1665,6 +1671,8 @@ def select_targets(
         rec = items[qid]
         for c in rec.get("checks") or []:
             if c.get("state") != "open":
+                continue
+            if dsv.is_operational_task(c):
                 continue
             if c.get("kind") != "manual_check":
                 continue

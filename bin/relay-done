@@ -1312,6 +1312,10 @@ def cmd_apply_browser_check(args):
             print(f'エラー：CAS 不一致（{qid}.{check_id} は既に {target_c.get("state")} になっている）', file=sys.stderr)
             _retire_staged_run_dir(bc_fd, st_fd, run_id)
             return 1
+        if dsv.is_operational_task(target_c):
+            print(f'エラー：運用タスク（{qid}.{check_id}）は browser-check の更新対象外である', file=sys.stderr)
+            _retire_staged_run_dir(bc_fd, st_fd, run_id)
+            return 1
         if (
             target_c.get('kind') != args.expected_check_kind
             or target_c.get('source') != args.expected_check_source
