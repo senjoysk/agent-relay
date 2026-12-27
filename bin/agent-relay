@@ -686,6 +686,27 @@ case "${1:-}" in
         echo "使い方：agent-relay $NAME browser-context template | set [--file <path>] | show | remove" >&2
         exit 2 ;;
     esac ;;
+  requester)
+    shift
+    rq_sub="${1:-show}"
+    case "$rq_sub" in
+      show)
+        [ "${1:-}" = "show" ] && shift
+        "$OPS" requester "$DIR" show "$@"
+        exit $? ;;
+      set|remove)
+        shift
+        with_lock "$DIR/lock" "$OPS" requester "$DIR" "$rq_sub" "$@"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          refresh_dashboard
+          refresh_now
+        fi
+        exit "$rc" ;;
+      *)
+        echo "使い方：agent-relay $NAME requester set <Qnn> <tool>:<session_id> [--label <名前>] | show [Qnn] | remove <Qnn>" >&2
+        exit 2 ;;
+    esac ;;
   done-status)
     shift
     ds_sub="${1:-list}"
@@ -697,6 +718,10 @@ case "${1:-}" in
       show)
         shift
         "$DONE" show "$DIR" "$@" --repo "$REPO"
+        exit $? ;;
+      handoff)
+        shift
+        "$DONE" handoff "$DIR" "$@" --repo "$REPO"
         exit $? ;;
       resolve|resolve-tasks|resolve-publish|link|unlink|reopen)
         shift
@@ -922,7 +947,7 @@ PY
         fi
         exit "$rc" ;;
       *)
-        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | browser-check [Qnn|--all] [--check Cnn] [--max N] [--no-build] [--reuse-running] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
+        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | handoff [Qnn] [--requester <id>] [--json] | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | browser-check [Qnn|--all] [--check Cnn] [--max N] [--no-build] [--reuse-running] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
         exit 2 ;;
     esac ;;
   queue-edit)

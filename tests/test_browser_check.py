@@ -650,7 +650,7 @@ class BrowserCheckIntegrationTests(unittest.TestCase):
             self.assertTrue(stop_marker.is_file())
             self.assertFalse(BC_MOD.is_port_open("127.0.0.1", port))
 
-            # 2) FINGERPRINT_CMD を設定（環境変数上書き）-> 自動 resolved & PUBLISH publish_ready 昇格
+            # 2) FINGERPRINT_CMD を設定（環境変数上書き）-> 自動 resolved（PUBLISH 残りのため publish_pending）& PUBLISH publish_ready 昇格
             env_fp = dict(env, BROWSER_APP_FINGERPRINT_CMD="echo build-v1-$APP_REVISION")
             r2 = subprocess.run(
                 [str(RELAY), "demo", "done-status", "browser-check", "Q01"],
@@ -660,7 +660,7 @@ class BrowserCheckIntegrationTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("現在：done", r2.stdout)
+            self.assertIn("現在：publish_pending", r2.stdout)
             ledger2 = json.loads((pdir / "done-status.json").read_text(encoding="utf-8"))
             c1_after = ledger2["items"]["Q01"]["checks"][0]
             self.assertEqual(c1_after["state"], "resolved")
@@ -668,7 +668,7 @@ class BrowserCheckIntegrationTests(unittest.TestCase):
             self.assertEqual(c1_after["evidence"]["verdict"], "ok")
             self.assertTrue(c1_after["evidence"]["app_build_fingerprint"].startswith("fp:"))
 
-            # PUBLISH: viewer が publish_ready になっている
+            # PUBLISH: viewer が publish_ready になっており、消化すると完全 done へ昇格
             r_pub = subprocess.run(
                 [str(RELAY), "demo", "done-status", "resolve-publish", "viewer", "--dry-run"],
                 env=env,
@@ -678,6 +678,16 @@ class BrowserCheckIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(r_pub.returncode, 0, r_pub.stderr)
             self.assertIn("公開可能（対象 1件）：Q01", r_pub.stdout)
+            r_pub_do = subprocess.run(
+                [str(RELAY), "demo", "done-status", "resolve-publish", "viewer", "--note", "公開済"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(r_pub_do.returncode, 0, r_pub_do.stderr)
+            ledger3 = json.loads((pdir / "done-status.json").read_text(encoding="utf-8"))
+            self.assertEqual(dsv.derive_status(ledger3["items"]["Q01"]), "done")
 
             # browser-check-usage.tsv が記録されている
             self.assertTrue((pdir / "browser-check-usage.tsv").is_file())

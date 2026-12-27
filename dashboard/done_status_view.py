@@ -15,9 +15,12 @@ import queue_view
 
 LEDGER_SCHEMA_VERSION = 1
 LEDGER_FILENAME = 'done-status.json'
+REQUESTERS_FILENAME = 'requesters.json'
 TEXT_MAX_LEN = 160
 QID_RE = re.compile(r'^Q\d+$')
 CID_RE = re.compile(r'^C\d+$')
+VALID_REQUESTER_TOOLS = ('claude', 'codex', 'gemini', 'agy')
+REQUESTER_SESSION_RE = re.compile(r'^[A-Za-z0-9._:@/\-]{1,128}$')
 VALID_KINDS = (
     'provisional_decision',
     'hearing_added',
@@ -61,11 +64,17 @@ LINK_TARGET_LABELS = {
     'running': '実行中',
     'todo': '次にやる',
     'provisional': '仮完了',
-    'done': '正式完了',
+    'publish_pending': '公開待ち',
+    'done': '完全完了',
     'stopped': '止めたもの',
     'canceled': '取り消し',
     'missing': '不在',
     'legacy_done': '台帳外で済み',
+}
+STATUS_DISPLAY_LABELS = {
+    'provisional': '仮完了（要確認）',
+    'publish_pending': 'チェック済・公開待ち',
+    'done': '完全完了',
 }
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
 
@@ -169,16 +178,100 @@ def display_summary(qid, summary):
     return s
 
 
-def derive_status(item_rec):
-    """items[Qnn] から status（'done' または 'provisional'）を導出する唯一の規則。
-    運用タスク（operational_task / state:PUBLISH）は明確な ToDo であり要修正ではないため、
-    仮完了判定に含めない。"""
+def parse_requester_spec(spec):
+    """'<tool>:<session_id>' を検証して (tool, session_id, err) を返す。"""
+    raw = str(spec or '').strip()
+    if ':' not in raw:
+        return '', '', '依頼主は <tool>:<session_id> 形式で指定してください（例：claude:<id>, codex:<id>, gemini:<id>, agy:<id>）'
+    tool_raw, sid_raw = raw.split(':', 1)
+    tool = tool_raw.strip().lower()
+    sid = sid_raw.strip()
+    if tool not in VALID_REQUESTER_TOOLS:
+        return '', '', f'未対応の依頼主ツール：{tool!r}（許可：{", ".join(VALID_REQUESTER_TOOLS)}）'
+    if not REQUESTER_SESSION_RE.match(sid):
+        return '', '', f'不正な session_id：{sid!r}（英数字と . _ : @ / - のみ 128 文字以内）'
+    return tool, sid, ''
+
+
+def resume_command_for(tool, session_id):
+    if not tool or not session_id:
+        return ''
+    if tool == 'claude':
+        return f'claude --resume {session_id}'
+    if tool == 'codex':
+        return f'codex resume {session_id}'
+    if tool == 'gemini':
+        return f'gemini --resume {session_id}'
+    if tool == 'agy':
+        return f'agy --resume {session_id}'
+    return f'{tool} {session_id}'
+
+
+def normalize_requester(raw):
+    """台帳・requesters.json の依頼主辞書を安全な表示用辞書へ正規化する（不正なら None）。"""
+    if not isinstance(raw, dict):
+        return None
+    tool = str(raw.get('tool') or '').strip().lower()
+    sid = str(raw.get('session_id') or '').strip()
+    if tool not in VALID_REQUESTER_TOOLS or not REQUESTER_SESSION_RE.match(sid):
+        return None
+    label = clean_text(raw.get('label') or '', 80)
+    short_id = sid if len(sid) <= 12 else (sid[:8] + '…')
+    key = f'{tool}:{sid}'
+    return {
+        'tool': tool,
+        'session_id': sid,
+        'short_id': short_id,
+        'label': label,
+        'key': key,
+        'resume_cmd': resume_command_for(tool, sid),
+        'recorded_at': clean_text(raw.get('recorded_at') or '', 32),
+    }
+
+
+def load_requesters(relay_dir):
+    """<DIR>/requesters.json を純粋に読み取り {Qnn: normalized_requester} を返す。"""
+    path = Path(relay_dir) / REQUESTERS_FILENAME
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or not isinstance(raw.get('items'), dict):
+        return {}
+    out = {}
+    for qid, rec in raw['items'].items():
+        if not isinstance(qid, str) or not QID_RE.match(qid):
+            continue
+        norm = normalize_requester(rec)
+        if norm:
+            out[qid] = norm
+    return out
+
+
+def is_checks_cleared(item_rec):
+    """運用タスク（PUBLISH 等）以外の要確認チェックがすべて解消済みか。"""
     checks = item_rec.get('checks') or []
     for c in checks:
         if is_operational_task(c):
             continue
         if c.get('state') != 'resolved':
-            return 'provisional'
+            return False
+    return True
+
+
+def derive_status(item_rec):
+    """items[Qnn] から 3 段階ステータスを導出する唯一の規則。
+    - provisional: 要確認チェック（非運用タスク）が 1 件以上未解消
+    - publish_pending: 要確認チェックはすべて解消済みだが、PUBLISH 等の運用タスクが未消化
+    - done: 要確認チェックも運用タスク（PUBLISH 等）もすべて解消済み（完全完了）"""
+    if not is_checks_cleared(item_rec):
+        return 'provisional'
+    checks = item_rec.get('checks') or []
+    for c in checks:
+        if is_operational_task(c) and c.get('state') != 'resolved':
+            return 'publish_pending'
     return 'done'
 
 
@@ -335,7 +428,7 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
     elif state == 'linked':
         target_state = classify_target_item(linked, ledger_items, todo_lines, done_lines, stopped_lines, running_set)
         t_label = LINK_TARGET_LABELS.get(target_state, target_state)
-        if target_state in ('running', 'todo', 'provisional'):
+        if target_state in ('running', 'todo', 'provisional', 'publish_pending'):
             category = 'linked_waiting'
             badge_label = f'別対処待ち（{linked}：{t_label}）'
             badge_cls = 'dep'
@@ -491,6 +584,7 @@ def related_provisional_by_hearing(relay_dir):
 def _empty_counts():
     return {
         'provisional': 0,
+        'publish_pending': 0,
         'done': 0,
         'answered_ready': 0,
         'hearing_waiting': 0,
@@ -507,6 +601,71 @@ def _empty_counts():
     }
 
 
+def build_handoff_text(view, project_name='<案件>', *, qid=None, requester_key=None):
+    """依頼主セッションへそのまま貼り付けて伝達できる報告テキストを生成する。"""
+    all_items = view.get('all_items') or []
+    selected = []
+    for it in all_items:
+        if qid and it['id'] != qid:
+            continue
+        req = it.get('requester')
+        if requester_key and (not isinstance(req, dict) or req.get('key') != requester_key):
+            continue
+        if not qid and it.get('status') == 'done':
+            continue
+        selected.append(it)
+
+    if not selected:
+        return '該当する未完了・公開待ち項目はありません。'
+
+    prov = [it for it in selected if it['status'] == 'provisional']
+    pub = [it for it in selected if it['status'] == 'publish_pending']
+    done_sel = [it for it in selected if it['status'] == 'done']
+
+    lines = [f'【agent-relay {project_name} 完了・確認レポート】']
+    if requester_key:
+        req_obj = next((it.get('requester') for it in selected if isinstance(it.get('requester'), dict)), None)
+        if req_obj:
+            lbl = f'（{req_obj["label"]}）' if req_obj.get('label') else ''
+            lines.append(f'依頼主：{req_obj["tool"]}:{req_obj["session_id"]}{lbl}')
+            if req_obj.get('resume_cmd'):
+                lines.append(f'再開コマンド：{req_obj["resume_cmd"]}')
+
+    if pub:
+        pub_ids = '・'.join(it['id'] for it in pub)
+        lines.append('')
+        lines.append(f'■ チェック済・公開待ち（公開後に完全完了）：{len(pub)}件（{pub_ids}）')
+        for it in pub:
+            t_labels = ', '.join(
+                parse_task_display(t.get('text') or '', t.get('source') or '')[2]
+                for t in (it.get('tasks') or [])
+                if t.get('state') != 'resolved'
+            )
+            lines.append(f'- {it["id"]} [{t_labels or "PUBLISH"}] {it.get("summary_short") or it.get("summary") or ""}')
+        lines.append(f'公開後の消化コマンド：agent-relay {project_name} done-status resolve-publish --note "公開済"')
+
+    if prov:
+        lines.append('')
+        lines.append(f'■ 仮完了・要確認（先に確認／修正が必要）：{len(prov)}件')
+        for it in prov:
+            lines.append(f'- {it["id"]} {it.get("summary_short") or it.get("summary") or ""}')
+            for c in it.get('checks') or []:
+                if c.get('state') == 'resolved':
+                    continue
+                lines.append(f'  - {c["id"]} [{c["kind_label"]}/{c["badge_label"]}] {c.get("display_text") or c.get("text") or ""}')
+                ev = c.get('evidence')
+                if isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+                    lines.append(f'    ブラウザ確認({ev.get("verdict")})：{ev.get("summary") or ""}')
+                    if ev.get('screenshots'):
+                        lines.append(f'    スクショ：{", ".join(ev["screenshots"][:3])}')
+
+    if done_sel:
+        lines.append('')
+        lines.append(f'■ 完全完了：{len(done_sel)}件（{"・".join(it["id"] for it in done_sel)}）')
+
+    return '\n'.join(lines)
+
+
 def build_view(relay_dir):
     """dashboard（build.py / now.py / serve.py）と CLI 共通の view model を返す（純粋読取）。"""
     st, data, err = load_ledger(relay_dir)
@@ -517,7 +676,9 @@ def build_view(relay_dir):
             'counts': _empty_counts(),
             'cache_status': 'missing',
             'items': [],
+            'publish_pending_items': [],
             'tasks': [],
+            'requesters': [],
             'all_items': [],
             'recent_browser_checks': [],
             'summary_line': '',
@@ -531,7 +692,9 @@ def build_view(relay_dir):
             'counts': _empty_counts(),
             'cache_status': 'missing',
             'items': [],
+            'publish_pending_items': [],
             'tasks': [],
+            'requesters': [],
             'all_items': [],
             'recent_browser_checks': [],
             'summary_line': msg,
@@ -542,18 +705,24 @@ def build_view(relay_dir):
     todo_lines, done_lines, stopped_lines = queue_view.parse_sections(relay_dir)
     running_set = queue_view.running_items(relay_dir)
     ledger_items = data.get('items') or {}
+    requesters_map = load_requesters(relay_dir)
     item_full_map = queue_view.item_lines_by_id(todo_lines, done_lines, stopped_lines)
+    project_name = Path(relay_dir).name or '<案件>'
 
     provisional_items = []
+    publish_pending_items = []
     all_items = []
     related_by_hearing = {}
     task_groups = {}
+    req_groups = {}
     counts = _empty_counts()
 
     for qid in sorted(ledger_items.keys(), key=_qid_sort_key):
         rec = ledger_items[qid]
         status = derive_status(rec)
+        checks_cleared = is_checks_cleared(rec)
         ir_summary = summarize_intent_review(rec)
+        req_info = normalize_requester(rec.get('requester')) or requesters_map.get(qid)
         all_eval = [
             evaluate_check(c, ledger_items, cache, todo_lines, done_lines, stopped_lines, running_set)
             for c in (rec.get('checks') or [])
@@ -584,6 +753,7 @@ def build_view(relay_dir):
             'full_line': full_line,
             'commits': rec.get('commits') or [],
             'intent_review': ir_summary,
+            'requester': req_info,
             'open_count': len(open_checks),
             'total_checks': len(eval_checks),
             'open_task_count': len(open_tasks),
@@ -592,7 +762,7 @@ def build_view(relay_dir):
             'tasks': eval_tasks,
         }
         all_items.append(entry)
-        item_ready = (status == 'done')
+        item_ready = checks_cleared
         for t in open_tasks:
             prefix, prefix_label, body, key = parse_task_display(t['text'], t['source'])
             grp = task_groups.setdefault(key, {
@@ -602,20 +772,26 @@ def build_view(relay_dir):
                 'label': body,
                 'text': t['text'],
                 'items': [],
+                'ready_items': [],
+                'blocked_items': [],
                 'ready_count': 0,
                 'blocked_count': 0,
             })
-            grp['items'].append({
+            t_entry = {
                 'id': qid,
                 'check_id': t['id'],
                 'full_line': full_line,
                 'summary': summary_short,
                 'ready': item_ready,
-            })
+                'requester_key': req_info['key'] if req_info else '',
+            }
+            grp['items'].append(t_entry)
             if item_ready:
+                grp['ready_items'].append(t_entry)
                 grp['ready_count'] += 1
                 counts['tasks_ready'] += 1
             else:
+                grp['blocked_items'].append(t_entry)
                 grp['blocked_count'] += 1
                 counts['tasks_blocked'] += 1
         if status == 'provisional':
@@ -627,8 +803,27 @@ def build_view(relay_dir):
             for c in open_checks:
                 for h in c['hearings']:
                     related_by_hearing.setdefault(h['number'], set()).add(qid)
+        elif status == 'publish_pending':
+            publish_pending_items.append(entry)
+            counts['publish_pending'] += 1
         else:
             counts['done'] += 1
+
+        if req_info and status != 'done':
+            rg = req_groups.setdefault(req_info['key'], {
+                'key': req_info['key'],
+                'tool': req_info['tool'],
+                'session_id': req_info['session_id'],
+                'short_id': req_info['short_id'],
+                'label': req_info['label'],
+                'resume_cmd': req_info['resume_cmd'],
+                'provisional_ids': [],
+                'publish_pending_ids': [],
+            })
+            if status == 'provisional':
+                rg['provisional_ids'].append(qid)
+            elif status == 'publish_pending':
+                rg['publish_pending_ids'].append(qid)
 
     grouped_tasks = []
     for grp in sorted(task_groups.values(), key=lambda g: (-len(g['items']), g['key'])):
@@ -654,6 +849,8 @@ def build_view(relay_dir):
             sub.append(f'確認待ち {counts["manual_waiting"]}')
         tail = f'（{"・".join(sub)}）' if sub else ''
         parts.append(f'仮完了 {counts["provisional"]}件{tail}')
+    if counts['publish_pending']:
+        parts.append(f'公開待ち {counts["publish_pending"]}件')
     if counts['tasks']:
         t_sub = []
         if counts['tasks_ready']:
@@ -684,54 +881,104 @@ def build_view(relay_dir):
     recent_browser_checks.sort(key=lambda r: (r.get('checked_at') or '', r.get('item_id') or '', r.get('check_id') or ''), reverse=True)
     recent_browser_checks = recent_browser_checks[:RECENT_BROWSER_CHECKS_LIMIT]
 
-    return {
+    view_out = {
         'state': 'ok',
         'error': '',
         'counts': counts,
         'cache_status': cache.get('status') or 'missing',
         'cache_generated_at': cache.get('generated_at') or '',
         'items': provisional_items,
+        'publish_pending_items': publish_pending_items,
         'tasks': grouped_tasks,
+        'requesters': [],
         'all_items': all_items,
         'recent_browser_checks': recent_browser_checks,
         'summary_line': '／'.join(parts),
         'related_by_hearing': {str(k): sorted(v, key=_qid_sort_key) for k, v in related_by_hearing.items()},
     }
+    req_list = []
+    for rg in sorted(req_groups.values(), key=lambda r: (-(len(r['provisional_ids']) + len(r['publish_pending_ids'])), r['key'])):
+        rg['handoff_text'] = build_handoff_text(view_out, project_name, requester_key=rg['key'])
+        req_list.append(rg)
+    view_out['requesters'] = req_list
+    for it in all_items:
+        if it.get('status') != 'done':
+            it['handoff_text'] = build_handoff_text(view_out, project_name, qid=it['id'])
+    return view_out
+
+
+def _render_qid_list_with_more(items):
+    head = [queue_view.render_qid_link(x['id'], x.get('full_line') or x['id']) for x in items[:TASK_IDS_PREVIEW]]
+    rest = items[TASK_IDS_PREVIEW:]
+    out = '・'.join(head)
+    if rest:
+        rest_links = '・'.join(queue_view.render_qid_link(x['id'], x.get('full_line') or x['id']) for x in rest)
+        out += f' <details class="ds-more-ids"><summary>ほか{len(rest)}件</summary><span>{rest_links}</span></details>'
+    return out
 
 
 def _render_tasks_box(tasks):
-    """明確な運用タスク（PUBLISH 等）を内容ごとにまとめた ToDo ボックス HTML を返す。"""
+    """明確な運用タスク（PUBLISH 等）を内容ごとにまとめ、公開可能な Q と未チェックの Q を別行で明示する。"""
     if not tasks:
         return ''
     e = html.escape
     lis = []
     for t in tasks:
         t_items = t.get('items') or []
-        head = [queue_view.render_qid_link(x['id'], x.get('full_line') or x['id']) for x in t_items[:TASK_IDS_PREVIEW]]
-        rest = t_items[TASK_IDS_PREVIEW:]
-        ids_html = '・'.join(head)
-        if rest:
-            rest_links = '・'.join(queue_view.render_qid_link(x['id'], x.get('full_line') or x['id']) for x in rest)
-            ids_html += f' <details class="ds-more-ids"><summary>ほか{len(rest)}件</summary><span>{rest_links}</span></details>'
-        gate_bits = []
-        r_cnt = int(t.get('ready_count') or 0)
-        b_cnt = int(t.get('blocked_count') or 0)
-        if r_cnt:
-            gate_bits.append(f'<span class="t ok">チェック済・公開可能 {r_cnt}件</span>')
-        if b_cnt:
-            gate_bits.append(f'<span class="t mid">先にチェック {b_cnt}件</span>')
-        gate_html = (' ' + ' '.join(gate_bits)) if gate_bits else ''
+        ready_items = t.get('ready_items') if isinstance(t.get('ready_items'), list) else [x for x in t_items if x.get('ready')]
+        blocked_items = t.get('blocked_items') if isinstance(t.get('blocked_items'), list) else [x for x in t_items if not x.get('ready')]
+        rows = []
+        if ready_items:
+            rows.append(
+                f'<div class="ds-task-row"><span class="t ok">チェック済・公開可能 {len(ready_items)}件</span> '
+                f'{_render_qid_list_with_more(ready_items)} <small>（公開→<code>resolve-publish</code> で完全完了）</small></div>'
+            )
+        if blocked_items:
+            rows.append(
+                f'<div class="ds-task-row"><span class="t mid">先にチェック {len(blocked_items)}件</span> '
+                f'{_render_qid_list_with_more(blocked_items)}</div>'
+            )
         lis.append(
             f'<li><span class="t excl">{e(t.get("prefix_label") or "運用タスク")}</span> '
-            f'<b>{e(t.get("label") or t.get("text") or "")}</b>{gate_html} '
-            f'<small>（対象 {len(t_items)}件：{ids_html}）</small></li>'
+            f'<b>{e(t.get("label") or t.get("text") or "")}</b> '
+            f'<small>（計 {len(t_items)}件）</small>{"".join(rows)}</li>'
         )
     return (
         '<div class="ds-tasks">'
         '<div class="ds-tasks-head"><b>運用タスク（要修正ではない ToDo）</b>'
-        '<small>チェック済のみ一括消化：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div>'
+        '<small>公開後に完全完了へ：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div>'
         f'<ul>{"".join(lis)}</ul>'
         '</div>'
+    )
+
+
+def _render_requesters_box(requesters):
+    if not requesters:
+        return ''
+    e = html.escape
+    lis = []
+    for rg in requesters:
+        lbl = f' {e(rg["label"])}' if rg.get('label') else ''
+        bits = []
+        if rg.get('publish_pending_ids'):
+            bits.append(f'<span class="t ok">公開待ち {len(rg["publish_pending_ids"])}件</span> {"・".join(e(x) for x in rg["publish_pending_ids"])}')
+        if rg.get('provisional_ids'):
+            bits.append(f'<span class="t mid">要確認 {len(rg["provisional_ids"])}件</span> {"・".join(e(x) for x in rg["provisional_ids"])}')
+        copy_resume = (
+            f' <button type="button" class="ds-copy-btn" data-copy="{e(rg["resume_cmd"])}">再開コマンドをコピー</button>'
+            if rg.get('resume_cmd') else ''
+        )
+        copy_report = (
+            f' <button type="button" class="ds-copy-btn" data-copy="{e(rg["handoff_text"])}">報告文をコピー</button>'
+            if rg.get('handoff_text') else ''
+        )
+        lis.append(
+            f'<li><span class="t out">{e(rg["tool"])}</span> <code>{e(rg["short_id"])}</code>{lbl} '
+            f'{" ／ ".join(bits)}{copy_resume}{copy_report}</li>'
+        )
+    return (
+        f'<details class="ds-requesters"><summary>依頼主セッション別の伝達（{len(requesters)}件）</summary>'
+        f'<ul>{"".join(lis)}</ul></details>'
     )
 
 
@@ -794,16 +1041,19 @@ def html_of(view, evidence_url_prefix=''):
         return f'<p><span class="t ng">⛔ {e(view.get("error") or "台帳エラー")}</span></p>'
     items = view.get('items') or []
     tasks = view.get('tasks') or []
+    requesters = view.get('requesters') or []
     recent_bc = view.get('recent_browser_checks') or []
     counts = view.get('counts') or {}
     tasks_html = _render_tasks_box(tasks)
+    req_box_html = _render_requesters_box(requesters)
     history_html = _render_browser_history_box(recent_bc, evidence_url_prefix=evidence_url_prefix)
     if not items:
         if st == 'missing' and not tasks:
             note = 'まだ記録なし'
         else:
-            note = f'仮完了・要確認なし（台帳上の正式完了 {counts.get("done", 0)}件）'
-        return f'{tasks_html}<p><small>{e(note)}</small></p>{history_html}'
+            pub_note = f'・公開待ち {counts.get("publish_pending", 0)}件' if counts.get('publish_pending') else ''
+            note = f'仮完了・要確認なし（完全完了 {counts.get("done", 0)}件{pub_note}）'
+        return f'{tasks_html}{req_box_html}<p><small>{e(note)}</small></p>{history_html}'
 
     summary_bits = [f'仮完了 {counts.get("provisional", 0)}件']
     if counts.get('intent_mismatch'):
@@ -818,8 +1068,10 @@ def html_of(view, evidence_url_prefix=''):
         summary_bits.append(f'別対処待ち {counts["linked_waiting"]}件')
     if counts.get('manual_waiting'):
         summary_bits.append(f'確認待ち {counts["manual_waiting"]}件')
+    if counts.get('publish_pending'):
+        summary_bits.append(f'公開待ち {counts["publish_pending"]}件')
     if counts.get('done'):
-        summary_bits.append(f'正式完了 {counts["done"]}件')
+        summary_bits.append(f'完全完了 {counts["done"]}件')
 
     cards = []
     for idx, it in enumerate(items):
@@ -867,9 +1119,23 @@ def html_of(view, evidence_url_prefix=''):
         qid_html = queue_view.render_qid_link(qid, full)
         summary_short = it.get('summary_short') or display_summary(qid, it.get('summary') or '')
         summary_html = f'<span class="ds-summary">{e(summary_short)}</span>' if summary_short else ''
+        req = it.get('requester')
+        req_key = req['key'] if isinstance(req, dict) else ''
+        req_tag = ''
+        if isinstance(req, dict):
+            r_lbl = f' {req["label"]}' if req.get('label') else ''
+            req_tag = (
+                f' <span class="t out ds-req-tag" title="{e(req["resume_cmd"])}">'
+                f'依頼主:{e(req["tool"])}:{e(req["short_id"])}{e(r_lbl)}</span>'
+                f' <button type="button" class="ds-copy-btn" data-copy="{e(req["resume_cmd"])}">再開</button>'
+            )
+        copy_handoff = (
+            f' <button type="button" class="ds-copy-btn" data-copy="{e(it["handoff_text"])}">報告コピー</button>'
+            if it.get('handoff_text') else ''
+        )
         cards.append(
-            f'<div class="ds-card" data-key="{e(qid)}" data-cats="{e(cats)}">'
-            f'<div class="ds-card-head">{qid_html} {" ".join(badges)} {summary_html}</div>'
+            f'<div class="ds-card" data-key="{e(qid)}" data-cats="{e(cats)}" data-req="{e(req_key)}">'
+            f'<div class="ds-card-head">{qid_html} {" ".join(badges)}{req_tag}{copy_handoff} {summary_html}</div>'
             f'<ul class="ds-checks">{"".join(check_lis)}</ul>'
             f'</div>'
         )
@@ -882,6 +1148,17 @@ def html_of(view, evidence_url_prefix=''):
         if rest_cards else ''
     )
 
+    req_opts = ''.join(
+        f'<option value="{e(rg["key"])}">{e(rg["tool"])}:{e(rg["short_id"])}'
+        + (f'（{e(rg["label"])}）' if rg.get('label') else '')
+        + '</option>'
+        for rg in requesters
+    )
+    req_filter = (
+        f' <select data-ds-req-filter aria-label="依頼主で絞り込み">'
+        f'<option value="">すべての依頼主</option>{req_opts}</select>'
+        if req_opts else ''
+    )
     filter_bar = (
         '<div class="ds-filters">'
         '<select data-ds-filter aria-label="仮完了の絞り込み">'
@@ -893,10 +1170,12 @@ def html_of(view, evidence_url_prefix=''):
         '<option value="linked_waiting">別対処待ち</option>'
         '<option value="manual_waiting">確認待ち</option>'
         '</select>'
+        f'{req_filter}'
         '</div>'
     )
     return (
         tasks_html
+        + req_box_html
         + f'<p><small>{" ／ ".join(e(x) for x in summary_bits)}</small></p>'
         + filter_bar
         + f'<div class="ds-list">{"".join(head_cards)}</div>'

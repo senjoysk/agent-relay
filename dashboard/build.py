@@ -214,6 +214,11 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
 .ds-tasks{{border:1px solid #9cd0ff;background:#f0f7ff;border-radius:8px;padding:10px 14px;margin:10px 0 14px}}
 .ds-tasks-head{{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;font-size:13px;margin-bottom:4px}}
 .ds-tasks ul{{margin:4px 0 0;padding-left:18px}} .ds-tasks li{{margin:4px 0;line-height:1.55}}
+.ds-task-row{{margin:4px 0 2px 6px;font-size:12px;line-height:1.6}}
+.ds-requesters{{margin:8px 0 12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
+.ds-requesters ul{{margin:6px 0 0;padding-left:18px}} .ds-requesters li{{margin:4px 0;font-size:12px;line-height:1.6}}
+.ds-copy-btn{{font:inherit;font-size:11px;padding:1px 6px;border:1px solid #afb8c1;border-radius:4px;background:#fff;color:#1f2328;cursor:pointer;margin-left:4px}}
+.ds-copy-btn:hover{{background:#eaeef2}} .ds-req-tag{{font-size:11px}}
 .ds-more-ids{{display:inline;margin:0}} .ds-more-ids>summary{{display:inline;cursor:pointer;color:#0969da;font-size:12px}} .ds-more-ids[open]>summary{{margin-right:4px}}
 .ds-list{{display:flex;flex-direction:column;gap:8px;margin-top:8px}}
 .ds-card{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;background:#fff;overflow-wrap:anywhere}}
@@ -469,13 +474,18 @@ function applyDoneStatusFilter(el){{
   if(!el) return;
   const sel=el.querySelector('select[data-ds-filter]');
   const val=sel?sel.value:'';
+  const rsel=el.querySelector('select[data-ds-req-filter]');
+  const rval=rsel?rsel.value:'';
   el.querySelectorAll('.ds-card[data-cats]').forEach(card=>{{
     const cats=(card.dataset.cats||'').split(/\\s+/).filter(Boolean);
-    card.hidden=!!val&&!cats.includes(val);
+    const req=card.dataset.req||'';
+    const hideCat=!!val&&!cats.includes(val);
+    const hideReq=!!rval&&req!==rval;
+    card.hidden=hideCat||hideReq;
   }});
   const fold=el.querySelector('details.fold-more');
   if(fold){{
-    if(val){{
+    if(val||rval){{
       const vis=[...fold.querySelectorAll('.ds-card[data-cats]')].some(c=>!c.hidden);
       fold.hidden=!vis;
       if(vis) fold.open=true;
@@ -484,22 +494,48 @@ function applyDoneStatusFilter(el){{
     }}
   }}
 }}
-function renderDoneTasksBox(tasks){{
-  if(!Array.isArray(tasks)||!tasks.length) return '';
+function renderQidListWithMore(arr,tkey){{
   const preview={done_status_view.TASK_IDS_PREVIEW};
   const qlink=x=>'<a href="#" class="qid" data-full="'+esc(x.full_line||x.id)+'">'+esc(x.id)+'</a>';
+  const head=arr.slice(0,preview).map(qlink).join('・');
+  const rest=arr.slice(preview);
+  const more=rest.length?' <details class="ds-more-ids" data-tkey="'+esc(tkey)+'"><summary>ほか'+rest.length+'件</summary><span>'+rest.map(qlink).join('・')+'</span></details>':'';
+  return head+more;
+}}
+function renderDoneTasksBox(tasks){{
+  if(!Array.isArray(tasks)||!tasks.length) return '';
   const lis=tasks.map(t=>{{
     const arr=Array.isArray(t.items)?t.items:[];
-    const head=arr.slice(0,preview).map(qlink).join('・');
-    const rest=arr.slice(preview);
-    const more=rest.length?' <details class="ds-more-ids" data-tkey="'+esc(t.key||t.text||'')+'"><summary>ほか'+rest.length+'件</summary><span>'+rest.map(qlink).join('・')+'</span></details>':'';
-    const gBits=[];
-    if(t.ready_count) gBits.push('<span class="t ok">チェック済・公開可能 '+t.ready_count+'件</span>');
-    if(t.blocked_count) gBits.push('<span class="t mid">先にチェック '+t.blocked_count+'件</span>');
-    const gHtml=gBits.length?' '+gBits.join(' '):'';
-    return '<li><span class="t excl">'+esc(t.prefix_label||'運用タスク')+'</span> <b>'+esc(t.label||t.text||'')+'</b>'+gHtml+' <small>（対象 '+arr.length+'件：'+head+more+'）</small></li>';
+    const readyArr=Array.isArray(t.ready_items)?t.ready_items:arr.filter(x=>x.ready);
+    const blockedArr=Array.isArray(t.blocked_items)?t.blocked_items:arr.filter(x=>!x.ready);
+    const baseKey=t.key||t.text||'';
+    const rows=[];
+    if(readyArr.length){{
+      rows.push('<div class="ds-task-row"><span class="t ok">チェック済・公開可能 '+readyArr.length+'件</span> '+renderQidListWithMore(readyArr,baseKey+':ready')+' <small>（公開→<code>resolve-publish</code> で完全完了）</small></div>');
+    }}
+    if(blockedArr.length){{
+      rows.push('<div class="ds-task-row"><span class="t mid">先にチェック '+blockedArr.length+'件</span> '+renderQidListWithMore(blockedArr,baseKey+':blocked')+'</div>');
+    }}
+    return '<li><span class="t excl">'+esc(t.prefix_label||'運用タスク')+'</span> <b>'+esc(t.label||t.text||'')+'</b> <small>（計 '+arr.length+'件）</small>'+rows.join('')+'</li>';
   }}).join('');
-  return '<div class="ds-tasks"><div class="ds-tasks-head"><b>運用タスク（要修正ではない ToDo）</b><small>チェック済のみ一括消化：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div><ul>'+lis+'</ul></div>';
+  return '<div class="ds-tasks"><div class="ds-tasks-head"><b>運用タスク（要修正ではない ToDo）</b><small>公開後に完全完了へ：<code>agent-relay &lt;案件&gt; done-status resolve-publish</code></small></div><ul>'+lis+'</ul></div>';
+}}
+function renderRequestersBox(requesters){{
+  if(!Array.isArray(requesters)||!requesters.length) return '';
+  const lis=requesters.map(rg=>{{
+    const lbl=rg.label?' '+esc(rg.label):'';
+    const bits=[];
+    if(Array.isArray(rg.publish_pending_ids)&&rg.publish_pending_ids.length){{
+      bits.push('<span class="t ok">公開待ち '+rg.publish_pending_ids.length+'件</span> '+rg.publish_pending_ids.map(esc).join('・'));
+    }}
+    if(Array.isArray(rg.provisional_ids)&&rg.provisional_ids.length){{
+      bits.push('<span class="t mid">要確認 '+rg.provisional_ids.length+'件</span> '+rg.provisional_ids.map(esc).join('・'));
+    }}
+    const b1=rg.resume_cmd?' <button type="button" class="ds-copy-btn" data-copy="'+esc(rg.resume_cmd)+'">再開コマンドをコピー</button>':'';
+    const b2=rg.handoff_text?' <button type="button" class="ds-copy-btn" data-copy="'+esc(rg.handoff_text)+'">報告文をコピー</button>':'';
+    return '<li><span class="t out">'+esc(rg.tool)+'</span> <code>'+esc(rg.short_id)+'</code>'+lbl+' '+bits.join(' ／ ')+b1+b2+'</li>';
+  }}).join('');
+  return '<details class="ds-requesters"><summary>依頼主セッション別の伝達（'+requesters.length+'件）</summary><ul>'+lis+'</ul></details>';
 }}
 function renderShotLink(relPath,label){{
   const fname=String(relPath||'').split('/').pop();
@@ -540,7 +576,7 @@ function rewriteEvidenceLinks(root){{
 function renderDoneStatusPanel(v){{
   const el=document.getElementById('done-status-panel');
   if(!el||!v) return;
-  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[],r:v.recent_browser_checks||[]}});
+  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[],rq:v.requesters||[],r:v.recent_browser_checks||[]}});
   if(sig===_doneSig) return;
   _doneSig=sig;
   const openTasks=new Set([...el.querySelectorAll('details.ds-more-ids')].filter(x=>x.open).map(x=>x.dataset.tkey));
@@ -548,19 +584,26 @@ function renderDoneStatusPanel(v){{
   const wasFoldOpen=!!(prevFold&&prevFold.open);
   const prevHist=el.querySelector('details.ds-browser-history');
   const wasHistOpen=!!(prevHist&&prevHist.open);
+  const prevReqBox=el.querySelector('details.ds-requesters');
+  const wasReqBoxOpen=!!(prevReqBox&&prevReqBox.open);
   const prevSel=el.querySelector('select[data-ds-filter]');
   const prevVal=prevSel?prevSel.value:'';
+  const prevReqSel=el.querySelector('select[data-ds-req-filter]');
+  const prevReqVal=prevReqSel?prevReqSel.value:'';
   if(v.state==='invalid'||v.state==='unsupported_schema'){{
     el.innerHTML='<p><span class="t ng">⛔ '+esc(v.error||'台帳エラー')+'</span></p>';
     return;
   }}
-  const items=v.items||[], tasks=v.tasks||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
+  const items=v.items||[], tasks=v.tasks||[], requesters=v.requesters||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
   const tasksHtml=renderDoneTasksBox(tasks);
+  const reqBoxHtml=renderRequestersBox(requesters);
   const histHtml=renderBrowserHistoryBox(recentBc);
   if(!items.length){{
-    const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（台帳上の正式完了 '+(c.done||0)+'件）';
-    el.innerHTML=tasksHtml+'<p><small>'+esc(note)+'</small></p>'+histHtml;
+    const pubNote=c.publish_pending?'・公開待ち '+c.publish_pending+'件':'';
+    const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（完全完了 '+(c.done||0)+'件'+pubNote+'）';
+    el.innerHTML=tasksHtml+reqBoxHtml+'<p><small>'+esc(note)+'</small></p>'+histHtml;
     el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
+    if(wasReqBoxOpen){{const rq=el.querySelector('details.ds-requesters'); if(rq) rq.open=true;}}
     if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
     rewriteEvidenceLinks(el);
     return;
@@ -572,7 +615,8 @@ function renderDoneStatusPanel(v){{
   if(c.hearing_waiting) bits.push('ヒアリング待ち '+c.hearing_waiting+'件');
   if(c.linked_waiting) bits.push('別対処待ち '+c.linked_waiting+'件');
   if(c.manual_waiting) bits.push('確認待ち '+c.manual_waiting+'件');
-  if(c.done) bits.push('正式完了 '+c.done+'件');
+  if(c.publish_pending) bits.push('公開待ち '+c.publish_pending+'件');
+  if(c.done) bits.push('完全完了 '+c.done+'件');
   const visible={done_status_view.VISIBLE_ITEMS};
   const cards=items.map((it,idx)=>{{
     const allCh=it.checks||[];
@@ -603,11 +647,19 @@ function renderDoneStatusPanel(v){{
     const qlink='<a href="#" class="qid" data-full="'+esc(it.full_line||it.id)+'">'+esc(it.id)+'</a>';
     const sum=it.summary_short!=null?it.summary_short:shortDoneSummary(it.id,it.summary);
     const sumHtml=sum?'<span class="ds-summary">'+esc(sum)+'</span>':'';
-    return '<div class="ds-card" data-key="'+esc(it.id)+'" data-cats="'+esc((it.categories||[]).join(' '))+'"><div class="ds-card-head">'+qlink+' '+badges.join(' ')+' '+sumHtml+'</div><ul class="ds-checks">'+lis+'</ul></div>';
+    const req=it.requester;
+    const reqKey=req&&req.key?req.key:'';
+    const reqTag=req&&req.key
+      ?' <span class="t out ds-req-tag" title="'+esc(req.resume_cmd||'')+'">依頼主:'+esc(req.tool)+':'+esc(req.short_id)+(req.label?' '+esc(req.label):'')+'</span> <button type="button" class="ds-copy-btn" data-copy="'+esc(req.resume_cmd||'')+'">再開</button>'
+      :'';
+    const copyHo=it.handoff_text?' <button type="button" class="ds-copy-btn" data-copy="'+esc(it.handoff_text)+'">報告コピー</button>':'';
+    return '<div class="ds-card" data-key="'+esc(it.id)+'" data-cats="'+esc((it.categories||[]).join(' '))+'\" data-req="'+esc(reqKey)+'"><div class="ds-card-head">'+qlink+' '+badges.join(' ')+reqTag+copyHo+' '+sumHtml+'</div><ul class="ds-checks">'+lis+'</ul></div>';
   }});
   const headCards=cards.slice(0,visible), restCards=cards.slice(visible);
   const tailHtml=restCards.length?'<details class="fold-more"><summary>前の'+restCards.length+'件</summary><div class="ds-list">'+restCards.join('')+'</div></details>':'';
-  el.innerHTML=tasksHtml+'<p><small>'+esc(bits.join(' ／ '))+'</small></p>'
+  const reqOpts=requesters.map(rg=>'<option value="'+esc(rg.key)+'">'+esc(rg.tool)+':'+esc(rg.short_id)+(rg.label?'（'+esc(rg.label)+'）':'')+'</option>').join('');
+  const reqSelHtml=reqOpts?' <select data-ds-req-filter aria-label="依頼主で絞り込み"><option value="">すべての依頼主</option>'+reqOpts+'</select>':'';
+  el.innerHTML=tasksHtml+reqBoxHtml+'<p><small>'+esc(bits.join(' ／ '))+'</small></p>'
     +'<div class="ds-filters"><select data-ds-filter aria-label="仮完了の絞り込み">'
     +'<option value="">すべて表示</option>'
     +'<option value="intent_mismatch">意図ズレ</option>'
@@ -616,18 +668,40 @@ function renderDoneStatusPanel(v){{
     +'<option value="hearing_waiting">ヒアリング待ち</option>'
     +'<option value="linked_waiting">別対処待ち</option>'
     +'<option value="manual_waiting">確認待ち</option>'
-    +'</select></div>'
+    +'</select>'+reqSelHtml+'</div>'
     +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml+histHtml;
   el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
   if(wasFoldOpen){{const d=el.querySelector('details.fold-more'); if(d) d.open=true;}}
+  if(wasReqBoxOpen){{const rq=el.querySelector('details.ds-requesters'); if(rq) rq.open=true;}}
   if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
   const sel=el.querySelector('select[data-ds-filter]');
-  if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el); applyDoneStatusFilter(el);}}
+  if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el);}}
+  const rsel=el.querySelector('select[data-ds-req-filter]');
+  if(rsel){{rsel.value=prevReqVal; rsel.onchange=()=>applyDoneStatusFilter(el);}}
+  applyDoneStatusFilter(el);
   rewriteEvidenceLinks(el);
 }}
 document.addEventListener('change',ev=>{{
-  const sel=ev.target.closest('#done-status-panel select[data-ds-filter]');
+  const sel=ev.target.closest('#done-status-panel select[data-ds-filter],#done-status-panel select[data-ds-req-filter]');
   if(sel) applyDoneStatusFilter(document.getElementById('done-status-panel'));
+}});
+document.addEventListener('click',ev=>{{
+  const btn=ev.target.closest('.ds-copy-btn[data-copy]');
+  if(!btn) return;
+  const txt=btn.dataset.copy||'';
+  if(!txt) return;
+  const orig=btn.dataset.origLabel||btn.textContent;
+  btn.dataset.origLabel=orig;
+  const done=()=>{{btn.textContent='コピー済'; setTimeout(()=>{{btn.textContent=orig;}},1200);}};
+  if(navigator&&navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){{
+    navigator.clipboard.writeText(txt).then(done).catch(()=>{{}});
+  }} else {{
+    const ta=document.createElement('textarea');
+    ta.value=txt; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select();
+    try{{document.execCommand('copy'); done();}}catch(_e){{}}
+    ta.remove();
+  }}
 }});
 function loadNow(){{
   _lastLoadNowAt=Date.now();

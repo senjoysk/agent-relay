@@ -470,12 +470,12 @@ class DoneStatusTest(unittest.TestCase):
         self.assertIn('done', r_res.stdout)
 
     def test_publish_operational_tasks_separated_grouped_and_resolved(self):
-        # Q10: PUBLISH: viewer のみ → 仮完了にならず正式完了＋運用タスク
+        # Q10: PUBLISH: viewer のみ → チェック済・公開待ち（publish_pending）＋運用タスク
         ld10 = self._make_lane(1, 'Q10', 'CONTINUE\nPUBLISH: viewer\n', done_text='- Q10 画面修正完了\n')
         _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
         rec10 = _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
         self.assertEqual(rec10.returncode, 0, rec10.stderr)
-        self.assertIn('Q10: done', rec10.stdout)
+        self.assertIn('Q10: publish_pending', rec10.stdout)
         self.assertIn('運用タスク 1件', rec10.stdout)
 
         # Q11: PUBLISH: viewer + CHECK: 確認内容 → 仮完了（要確認1件、運用タスクは別枠）
@@ -517,40 +517,44 @@ class DoneStatusTest(unittest.TestCase):
         (self.proj / 'done-status.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
 
         view = dsv.build_view(self.proj)
-        # Q10 と Q12 は運用タスクのみなので done、仮完了は Q11 のみ
+        # Q10 と Q12 は公開待ち（publish_pending）、仮完了は Q11 のみ、完全完了は 0
         self.assertEqual(view['counts']['provisional'], 1)
-        self.assertEqual(view['counts']['done'], 2)
+        self.assertEqual(view['counts']['publish_pending'], 2)
+        self.assertEqual(view['counts']['done'], 0)
         self.assertEqual([it['id'] for it in view['items']], ['Q11'])
         self.assertEqual(len(view['items'][0]['checks']), 1)
         self.assertEqual(view['items'][0]['checks'][0]['display_text'], '出力フォーマットの見た目を確認')
-        # 運用タスクは viewer(2件: Q11, Q10) と api(1件: Q12) の 2 グループに集約
+        # 運用タスクは viewer(2件: ready=Q10, blocked=Q11) と api(1件: ready=Q12) の 2 グループに集約
         self.assertEqual(view['counts']['tasks'], 2)
         self.assertEqual(view['counts']['task_entries'], 3)
         by_label = {t['label']: t for t in view['tasks']}
         self.assertEqual(by_label['viewer']['count'], 2)
-        self.assertEqual([x['id'] for x in by_label['viewer']['items']], ['Q11', 'Q10'])
+        self.assertEqual([x['id'] for x in by_label['viewer']['ready_items']], ['Q10'])
+        self.assertEqual([x['id'] for x in by_label['viewer']['blocked_items']], ['Q11'])
         self.assertEqual(by_label['api']['count'], 1)
 
-        # Q11 に対し C番号省略で resolve すると、運用タスク(C1)ではなく要確認(C2)だけが解消され done になる
+        # Q11 に対し C番号省略で resolve すると、運用タスク(C1)ではなく要確認(C2)だけが解消され publish_pending になる
         r_res11 = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve', str(self.proj), 'Q11', '確認OK'])
         self.assertEqual(r_res11.returncode, 0, r_res11.stderr)
         self.assertIn('C2', r_res11.stdout)
-        self.assertIn('done', r_res11.stdout)
+        self.assertIn('publish_pending', r_res11.stdout)
 
         # resolve-tasks: 2種類残っているので引数なしは安全にエラー
         r_amb = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve-tasks', str(self.proj)])
         self.assertNotEqual(r_amb.returncode, 0)
         self.assertIn('複数ある', r_amb.stderr)
 
-        # キーワード viewer 指定で 2 件を一括消化
+        # キーワード viewer 指定で 2 件を一括消化 → Q10・Q11 が完全完了（done）になる
         r_v = _run_cmd([str(BIN_DIR / 'relay-done'), 'resolve-tasks', str(self.proj), 'viewer', '公開済'])
         self.assertEqual(r_v.returncode, 0, r_v.stderr)
         self.assertIn('2件', r_v.stdout)
         view2 = dsv.build_view(self.proj)
         self.assertEqual(view2['counts']['tasks'], 1)
+        self.assertEqual(view2['counts']['publish_pending'], 1)
+        self.assertEqual(view2['counts']['done'], 2)
         self.assertEqual(view2['tasks'][0]['label'], 'api')
 
-        # 残り 1 種類（api）になったので CLI 経由・引数なしで一括消化できる
+        # 残り 1 種類（api）になったので CLI 経由・引数なしで一括消化 → 全 3 件が完全完了（done）
         env = {
             **os.environ,
             'AGENT_RELAY_HOME': str(self.home),
@@ -562,6 +566,7 @@ class DoneStatusTest(unittest.TestCase):
         self.assertIn('1件', r_cli.stdout)
         view3 = dsv.build_view(self.proj)
         self.assertEqual(view3['counts']['tasks'], 0)
+        self.assertEqual(view3['counts']['publish_pending'], 0)
         self.assertEqual(view3['counts']['done'], 3)
 
     def test_dashboard_html_and_js_render_done_status_cards_and_tasks(self):
@@ -628,6 +633,95 @@ console.log(panelInner);
         self.assertIn('<b>viewer</b>', res.stdout)
         self.assertIn('class="ds-card"', res.stdout)
         self.assertIn('<span class="ds-body">画面レイアウトを確認</span>', res.stdout)
+
+    def test_requester_tracking_handoff_and_publish_pending_cascade(self):
+        env = {
+            **os.environ,
+            'AGENT_RELAY_HOME': str(self.home),
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': '/dev/null',
+        }
+        # 1) queue-edit insert --requester で依頼主（claude）付き項目を自動採番挿入
+        r_ins = _run_cmd(
+            [
+                str(BIN_DIR / 'agent-relay'), 'demo', 'queue-edit', 'insert', '--top',
+                '--requester', 'claude:sess-abcd1234',
+                '--requester-label', '画面設計の親',
+                '- Q? 公開付きの新機能を追加する',
+            ],
+            env=env,
+        )
+        self.assertEqual(r_ins.returncode, 0, r_ins.stderr)
+        assigned_q = [l.strip() for l in r_ins.stdout.splitlines() if l.strip().startswith('Q')][-1]
+        # 採番された項目が requesters.json に記録されている
+        r_rq_show = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'requester', 'show', assigned_q], env=env)
+        self.assertEqual(r_rq_show.returncode, 0, r_rq_show.stderr)
+        self.assertIn('claude:sess-abcd1234', r_rq_show.stdout)
+        self.assertIn('claude --resume sess-abcd1234', r_rq_show.stdout)
+
+        # 2) Q10（要確認）を assigned_q へリンクし、assigned_q が PUBLISH: viewer のみで完了（publish_pending）
+        ld10 = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 別対処待ち\n', done_text='- Q10 仮完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', assigned_q])
+
+        ld_new = self._make_lane(2, assigned_q, 'CONTINUE\nPUBLISH: viewer\n', done_text=f'- {assigned_q} 新機能実装完了\n')
+        _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld_new), 'continue'])
+        _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld_new / 'finish-state.json')])
+
+        # Q10 にも後付けで依頼主（codex）を紐づけ
+        r_set10 = _run_cmd(
+            [str(BIN_DIR / 'agent-relay'), 'demo', 'requester', 'set', 'Q10', 'codex:cx-778899', '--label', '元仕様の相談'],
+            env=env,
+        )
+        self.assertEqual(r_set10.returncode, 0, r_set10.stderr)
+
+        # assigned_q は publish_pending なのでまだ Q10 は連鎖解消されない（公開待ち）
+        view1 = dsv.build_view(self.proj)
+        self.assertEqual(view1['counts']['publish_pending'], 1)
+        self.assertEqual(view1['counts']['provisional'], 1)
+        self.assertEqual(view1['counts']['done'], 0)
+
+        # 3) handoff 出力（依頼主ごとの報告文と再開コマンド）
+        r_ho = _run_cmd(
+            [str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'handoff', '--requester', 'claude:sess-abcd1234'],
+            env=env,
+        )
+        self.assertEqual(r_ho.returncode, 0, r_ho.stderr)
+        self.assertIn('claude --resume sess-abcd1234', r_ho.stdout)
+        self.assertIn(assigned_q, r_ho.stdout)
+        self.assertIn('チェック済・公開待ち', r_ho.stdout)
+
+        # ダッシュボード HTML に依頼主別ボックス・公開可能行・コピーボタンが出る
+        old_home = dash_build.HOME_DIR
+        old_now_home = dash_now.HOME_DIR
+        try:
+            dash_build.HOME_DIR = str(self.home)
+            dash_now.HOME_DIR = str(self.home)
+            dash_build.main('demo')
+        finally:
+            dash_build.HOME_DIR = old_home
+            dash_now.HOME_DIR = old_now_home
+        html_out = (self.proj / 'dashboard.html').read_text(encoding='utf-8')
+        self.assertIn('ds-requesters', html_out)
+        self.assertIn('ds-task-row', html_out)
+        self.assertIn('ds-copy-btn', html_out)
+        self.assertIn('codex resume cx-778899', html_out)
+
+        # 4) resolve-publish で Q13 を公開消化 -> Q13 が完全完了(done)になり、Q10 も連鎖解消で完全完了(done)！
+        r_pub = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', 'resolve-publish', 'viewer', '--note', '公開済'], env=env)
+        self.assertEqual(r_pub.returncode, 0, r_pub.stderr)
+        self.assertIn('連鎖解消：Q10:C1', r_pub.stdout)
+        view2 = dsv.build_view(self.proj)
+        self.assertEqual(view2['counts']['provisional'], 0)
+        self.assertEqual(view2['counts']['publish_pending'], 0)
+        self.assertEqual(view2['counts']['done'], 2)
+
+        # 5) requester remove 動作確認
+        r_rm = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'requester', 'remove', 'Q10'], env=env)
+        self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+        r_show_miss = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'requester', 'show', 'Q10'], env=env)
+        self.assertNotEqual(r_show_miss.returncode, 0)
 
 
 if __name__ == '__main__':

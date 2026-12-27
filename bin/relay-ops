@@ -279,6 +279,178 @@ def cmd_browser_context(argv):
 
 
 
+VALID_REQUESTER_TOOLS = ("claude", "codex", "gemini", "agy")
+REQUESTER_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/\-]{1,128}$")
+
+
+def _parse_requester_spec(spec):
+    raw = str(spec or "").strip()
+    if ":" not in raw:
+        return "", "", "依頼主は <tool>:<session_id> 形式で指定してください（例：claude:<id>, codex:<id>, gemini:<id>, agy:<id>）"
+    tool_raw, sid_raw = raw.split(":", 1)
+    tool = tool_raw.strip().lower()
+    sid = sid_raw.strip()
+    if tool not in VALID_REQUESTER_TOOLS:
+        return "", "", f"未対応の依頼主ツール：{tool!r}（許可：{', '.join(VALID_REQUESTER_TOOLS)}）"
+    if not REQUESTER_SESSION_RE.match(sid):
+        return "", "", f"不正な session_id：{sid!r}（英数字と . _ : @ / - のみ 128 文字以内）"
+    return tool, sid, ""
+
+
+def _requester_resume_cmd(tool, sid):
+    if tool == "codex":
+        return f"codex resume {sid}"
+    return f"{tool} --resume {sid}"
+
+
+def _clean_requester_label(label):
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(label or ""))
+    s = " ".join(s.split())
+    return s[:80]
+
+
+def _load_requesters_store(d):
+    p = pathlib.Path(d) / "requesters.json"
+    if p.is_symlink():
+        return None, f"requesters.json に symlink は使えない：{p}"
+    if not p.is_file():
+        return {"schema_version": 1, "items": {}}, ""
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"requesters.json の読取失敗：{exc}"
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), dict):
+        return None, "requesters.json の形式が不正"
+    return raw, ""
+
+
+def _save_requesters_store(d, store):
+    p = pathlib.Path(d) / "requesters.json"
+    raw = (json.dumps(store, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    _durable_write_bytes(p, raw, staging_dir=pathlib.Path(d) / "intents" / ".staging")
+
+
+def _sync_requester_to_done_status(d, qid, req_obj):
+    lp = pathlib.Path(d) / "done-status.json"
+    if lp.is_symlink() or not lp.is_file():
+        return
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, dict) or qid not in items or not isinstance(items[qid], dict):
+        return
+    if req_obj is None:
+        items[qid].pop("requester", None)
+    else:
+        items[qid]["requester"] = req_obj
+    raw = (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    _durable_write_bytes(lp, raw, mode=0o644)
+
+
+def _record_requester_entry(d, qid, tool, sid, label=""):
+    store, err = _load_requesters_store(d)
+    if err or store is None:
+        return None, err
+    now_str = datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y-%m-%d %H:%M:%S")
+    rec = {
+        "tool": tool,
+        "session_id": sid,
+        "label": _clean_requester_label(label),
+        "recorded_at": now_str,
+    }
+    store["items"][qid] = rec
+    _save_requesters_store(d, store)
+    _sync_requester_to_done_status(d, qid, rec)
+    return rec, ""
+
+
+def cmd_requester(argv):
+    if len(argv) < 2:
+        print("使い方：relay-ops requester <DIR> <set <Qnn> <tool>:<session_id> [--label <名前>] | show [Qnn] | remove <Qnn>>", file=sys.stderr)
+        return 2
+    d = pathlib.Path(argv[0])
+    sub = argv[1]
+    rest = argv[2:]
+    if sub == "set":
+        if len(rest) < 2:
+            print("使い方：relay-ops requester <DIR> set <Qnn> <tool>:<session_id> [--label <名前>]", file=sys.stderr)
+            return 2
+        qid = rest[0].strip()
+        if not re.fullmatch(r"Q\d+", qid):
+            print(f"不正な項目番号：{qid!r}", file=sys.stderr)
+            return 2
+        tool, sid, perr = _parse_requester_spec(rest[1])
+        if perr:
+            print(perr, file=sys.stderr)
+            return 2
+        label = ""
+        i = 2
+        while i < len(rest):
+            if rest[i] == "--label" and i + 1 < len(rest):
+                label = rest[i + 1]
+                i += 2
+            elif rest[i].startswith("--label="):
+                label = rest[i].split("=", 1)[1]
+                i += 1
+            else:
+                print(f"不明な引数：{rest[i]}", file=sys.stderr)
+                return 2
+        rec, serr = _record_requester_entry(d, qid, tool, sid, label)
+        if serr:
+            print(serr, file=sys.stderr)
+            return 1
+        lbl = f"（{rec['label']}）" if rec["label"] else ""
+        print(f"{qid} の依頼主を記録した：{tool}:{sid}{lbl}（再開：{_requester_resume_cmd(tool, sid)}）")
+        return 0
+    if sub == "show":
+        store, err = _load_requesters_store(d)
+        if err or store is None:
+            print(err, file=sys.stderr)
+            return 1
+        items = store.get("items") or {}
+        if rest:
+            qid = rest[0].strip()
+            rec = items.get(qid)
+            if not isinstance(rec, dict):
+                print(f"{qid} の依頼主は記録されていない", file=sys.stderr)
+                return 1
+            lbl = f"（{rec['label']}）" if rec.get("label") else ""
+            print(f"{qid}\t{rec['tool']}:{rec['session_id']}{lbl}\t{_requester_resume_cmd(rec['tool'], rec['session_id'])}")
+            return 0
+        if not items:
+            print("依頼主の記録はない")
+            return 0
+        for qid in sorted(items.keys(), key=lambda x: int(x[1:]) if re.fullmatch(r"Q\d+", x) else 0, reverse=True):
+            rec = items[qid]
+            if not isinstance(rec, dict):
+                continue
+            lbl = f"（{rec['label']}）" if rec.get("label") else ""
+            print(f"{qid}\t{rec['tool']}:{rec['session_id']}{lbl}\t{_requester_resume_cmd(rec['tool'], rec['session_id'])}")
+        return 0
+    if sub == "remove":
+        if len(rest) != 1:
+            print("使い方：relay-ops requester <DIR> remove <Qnn>", file=sys.stderr)
+            return 2
+        qid = rest[0].strip()
+        store, err = _load_requesters_store(d)
+        if err or store is None:
+            print(err, file=sys.stderr)
+            return 1
+        if qid not in (store.get("items") or {}):
+            print(f"{qid} の依頼主は記録されていない", file=sys.stderr)
+            return 1
+        del store["items"][qid]
+        _save_requesters_store(d, store)
+        _sync_requester_to_done_status(d, qid, None)
+        print(f"{qid} の依頼主を削除した")
+        return 0
+    print(f"不明な requester サブコマンド：{sub}", file=sys.stderr)
+    return 2
+
+
+
 def cmd_snapshot_lane_intent(argv):
     """配布時に意図メモと設定スナップショット（dispatch_id, review_required 等）をレーンへ耐久固定する。"""
     if len(argv) < 5:
@@ -3379,13 +3551,15 @@ def reserved_lane_q_ids(d):
 
 
 def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
-    usage = '使い方：queue-edit insert --top|--after Qnn [--exclusive <名前|Qnn>]... [--barrier] [--intent-file <path>|--intent-stdin] "<行>"'
+    usage = '使い方：queue-edit insert --top|--after Qnn [--exclusive <名前|Qnn>]... [--barrier] [--intent-file <path>|--intent-stdin] [--requester <tool>:<session_id>] [--requester-label <名前>] "<行>"'
     mode = None
     target_id = None
     exclusives = []
     add_barrier = False
     intent_file = None
     intent_stdin = False
+    requester_spec = None
+    requester_label = ""
     positional = []
     i = 0
     while i < len(args):
@@ -3430,6 +3604,24 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
                 return 2
             intent_stdin = True
             i += 1
+        elif tok == "--requester":
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            requester_spec = args[i + 1]
+            i += 2
+        elif tok.startswith("--requester="):
+            requester_spec = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--requester-label":
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            requester_label = args[i + 1]
+            i += 2
+        elif tok.startswith("--requester-label="):
+            requester_label = tok.split("=", 1)[1]
+            i += 1
         else:
             positional.append(tok)
             i += 1
@@ -3438,6 +3630,14 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         print(usage, file=sys.stderr)
         return 2
     raw_line = positional[0]
+
+    req_parsed = None
+    if requester_spec is not None:
+        rt, rs, rerr = _parse_requester_spec(requester_spec)
+        if rerr:
+            print(f"挿入できない依頼主指定：{rerr}", file=sys.stderr)
+            return 2
+        req_parsed = (rt, rs, requester_label)
 
     intent_bytes = None
     if intent_file is not None or intent_stdin:
@@ -3584,6 +3784,10 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
         print(f"挿入しなかった行は {ref} に残した（queue.md.edit は残していない・番号は進めていない）", file=sys.stderr)
         return 1
     if rc == 0:
+        if req_parsed is not None and re.fullmatch(r"Q\d+", inserted_qid or ""):
+            _, rserr = _record_requester_entry(d, inserted_qid, req_parsed[0], req_parsed[1], req_parsed[2])
+            if rserr:
+                print(f"警告：依頼主の記録に失敗した（{inserted_qid}：{rserr}）", file=sys.stderr)
         if assigned_id:
             print(assigned_id)
         if "[仕切り]" in line:
@@ -3688,6 +3892,7 @@ def main(argv):
         "mark-done-recorded": cmd_mark_done_recorded,
         "intent": cmd_intent,
         "browser-context": cmd_browser_context,
+        "requester": cmd_requester,
         "snapshot-lane-intent": cmd_snapshot_lane_intent,
         "archive-lane-intent": cmd_archive_lane_intent,
         "item-in-todo": cmd_item_in_todo,

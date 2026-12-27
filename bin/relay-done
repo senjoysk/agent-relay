@@ -844,6 +844,17 @@ def cmd_record(args):
         items[qid]['intent_review'] = _build_intent_review_meta(ir_obj, 1, rel_report)
         _apply_intent_review_checks(items[qid], completion_id, ir_obj, 1, now_str)
 
+    # 依頼主情報があれば requesters.json から自動引き継ぎ
+    req_map = dsv.load_requesters(relay_dir)
+    if qid in req_map and not isinstance(items[qid].get('requester'), dict):
+        r0 = req_map[qid]
+        items[qid]['requester'] = {
+            'tool': r0['tool'],
+            'session_id': r0['session_id'],
+            'label': r0['label'],
+            'recorded_at': r0['recorded_at'],
+        }
+
     fwd, rev = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
     if args.repo:
@@ -885,30 +896,35 @@ def cmd_list(args):
         print(json.dumps(view, ensure_ascii=False, indent=2))
         return 0
     rows = view['all_items'] if args.all else view['items']
+    pub_rows = view.get('publish_pending_items') or []
     tasks = view.get('tasks') or []
-    if not rows and not tasks:
+    if not rows and not tasks and not pub_rows:
         label = '記録なし' if view['state'] == 'missing' else '仮完了・要確認なし'
         print(label)
         return 0
     if tasks:
         print('[運用タスク（公開・反映 ToDo）]')
         for t in tasks:
-            qids = '・'.join(x['id'] for x in t['items'])
-            gate_parts = []
-            if t.get('ready_count'):
-                gate_parts.append(f'公開可能 {t["ready_count"]}件')
-            if t.get('blocked_count'):
-                gate_parts.append(f'先にチェック {t["blocked_count"]}件')
-            gate_s = f'（{"・".join(gate_parts)}）' if gate_parts else ''
-            print(f"  - [{t['prefix_label']}] {t['label']}{gate_s}（対象 {t['count']}件：{qids}）")
+            ready_ids = '・'.join(x['id'] for x in (t.get('ready_items') or []))
+            blocked_ids = '・'.join(x['id'] for x in (t.get('blocked_items') or []))
+            print(f"  - [{t['prefix_label']}] {t['label']}（計 {t['count']}件）")
+            if ready_ids:
+                print(f"      公開可能（公開後に完全完了）：{ready_ids}")
+            if blocked_ids:
+                print(f"      先にチェックが必要：{blocked_ids}")
     if not rows:
-        print('仮完了・要確認なし')
+        if pub_rows and not args.all:
+            print(f"仮完了・要確認なし（チェック済・公開待ち {len(pub_rows)}件：{'・'.join(x['id'] for x in pub_rows)}）")
+        else:
+            print('仮完了・要確認なし')
         return 0
     for it in rows:
-        st_label = '仮完了' if it['status'] == 'provisional' else '正式完了'
+        st_label = {'provisional': '仮完了', 'publish_pending': '公開待ち', 'done': '完全完了'}.get(it['status'], it['status'])
         ir = it.get('intent_review')
         ir_tag = f" [{ir['badge_label']}]" if isinstance(ir, dict) and ir.get('badge_label') else ''
-        print(f"{it['id']} [{st_label}]{ir_tag}（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
+        req = it.get('requester')
+        req_tag = f" [依頼主:{req['tool']}:{req['short_id']}]" if isinstance(req, dict) else ''
+        print(f"{it['id']} [{st_label}]{ir_tag}{req_tag}（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
         for c in it['checks']:
             if not args.all and c['state'] == 'resolved':
                 continue
@@ -940,10 +956,16 @@ def cmd_show(args):
     if args.json:
         print(json.dumps(target, ensure_ascii=False, indent=2))
         return 0
-    st_label = '仮完了（要確認）' if target['status'] == 'provisional' else '正式完了'
+    st_label = dsv.STATUS_DISPLAY_LABELS.get(target['status'], target['status'])
     print(f"{target['id']}：{st_label}")
     print(f"  完了時刻：{target['finished_at'] or '-'}（origin={target['origin']}）")
     print(f"  要約：{target['summary']}")
+    req = target.get('requester')
+    if isinstance(req, dict):
+        lbl = f"（{req['label']}）" if req.get('label') else ''
+        print(f"  依頼主：{req['tool']}:{req['session_id']}{lbl}")
+        if req.get('resume_cmd'):
+            print(f"    再開コマンド：{req['resume_cmd']}")
     if target['commits']:
         print(f"  コミット：{' '.join(c[:8] for c in target['commits'])}")
     ir = target.get('intent_review')
@@ -1515,7 +1537,7 @@ def cmd_resolve_publish(args):
     blocked_qids = set()
 
     for qid, rec in (data.get('items') or {}).items():
-        is_ready = dsv.derive_status(rec) == 'done'
+        is_ready = dsv.is_checks_cleared(rec)
         for c in rec.get('checks') or []:
             if c.get('state') == 'resolved':
                 continue
@@ -1554,12 +1576,59 @@ def cmd_resolve_publish(args):
         c['resolved_by'] = 'manual'
         if note:
             c['note'] = note
-    _apply_transitions(data, before_statuses, now_str)
+    fwd, _ = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
     out = f'チェック済の公開タスクを消化した（{len(ready_targets)}件／対象：{", ".join(qids)}）'
+    if fwd:
+        out += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
     if blocked_qids:
         out += '／未チェックのため維持：' + ', '.join(sorted(blocked_qids, key=dsv._qid_sort_key))
     print(out)
+    return 0
+
+
+def cmd_handoff(args):
+    """依頼主セッションへそのまま貼れる報告文（要確認・不具合・公開待ち・再開コマンド）を出力する。"""
+    relay_dir = Path(args.dir)
+    if args.repo:
+        try:
+            hearings.refresh_hearings_cache(relay_dir, args.repo)
+        except Exception:
+            pass
+    view = dsv.build_view(relay_dir)
+    if view['state'] in ('invalid', 'unsupported_schema'):
+        print(view['error'], file=sys.stderr)
+        return 1
+    qid = args.item.strip() if args.item else None
+    req_filter = (args.requester or '').strip()
+    req_key = None
+    if req_filter:
+        if ':' in req_filter:
+            req_key = req_filter
+        else:
+            matches = [
+                r['key'] for r in (view.get('requesters') or [])
+                if r['session_id'] == req_filter or r['session_id'].startswith(req_filter)
+            ]
+            if len(matches) == 1:
+                req_key = matches[0]
+            elif len(matches) > 1:
+                print(f'エラー：依頼主 ID が複数一致する：{", ".join(matches)}', file=sys.stderr)
+                return 1
+            else:
+                req_key = req_filter
+    proj_name = relay_dir.name or '<案件>'
+    text = dsv.build_handoff_text(view, proj_name, qid=qid, requester_key=req_key)
+    if args.json:
+        print(json.dumps({
+            'project': proj_name,
+            'item': qid,
+            'requester': req_key,
+            'text': text,
+            'requesters': view.get('requesters') or [],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(text)
     return 0
 
 
@@ -1574,7 +1643,7 @@ def cmd_resolve_tasks(args):
     open_tasks = []
     skipped_blocked = set()
     for qid, rec in (data.get('items') or {}).items():
-        is_ready = dsv.derive_status(rec) == 'done'
+        is_ready = dsv.is_checks_cleared(rec)
         for c in rec.get('checks') or []:
             if dsv.is_operational_task(c) and c.get('state') != 'resolved':
                 if ready_only and not is_ready:
@@ -1619,6 +1688,7 @@ def cmd_resolve_tasks(args):
             return 1
 
     note = dsv.clean_text(' '.join(note_parts))
+    before_statuses = _snapshot_statuses(data)
     now_str = _now_str()
     resolved_keys = []
     seen_keys = set()
@@ -1631,9 +1701,13 @@ def cmd_resolve_tasks(args):
         if key not in seen_keys:
             seen_keys.add(key)
             resolved_keys.append(key)
+    fwd, _ = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
     qids = sorted({qid for qid, _, _, _, _ in targets}, key=dsv._qid_sort_key)
-    print(f"運用タスクを消化した（{len(targets)}件・{', '.join(resolved_keys)}／対象：{', '.join(qids)}）")
+    out = f"運用タスクを消化した（{len(targets)}件・{', '.join(resolved_keys)}／対象：{', '.join(qids)}）"
+    if fwd:
+        out += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+    print(out)
     return 0
 
 
@@ -1678,7 +1752,7 @@ def cmd_link(args):
     todo_lines, done_lines, stopped_lines = queue_view.parse_sections(relay_dir)
     running_set = queue_view.running_items(relay_dir)
     t_state = dsv.classify_target_item(target, data['items'], todo_lines, done_lines, stopped_lines, running_set)
-    if t_state not in ('todo', 'running', 'provisional'):
+    if t_state not in ('todo', 'running', 'provisional', 'publish_pending'):
         t_label = dsv.LINK_TARGET_LABELS.get(t_state, t_state)
         hint = '既に完了しているため、確認のうえ直接 resolve してください' if t_state in ('done', 'legacy_done') else '「次にやる」にある実行対象を指定してください'
         print(f'エラー：リンク先 {target} の状態が「{t_label}」のためリンクできない（{hint}）', file=sys.stderr)
@@ -1936,6 +2010,14 @@ def build_parser():
     prpub.add_argument('--note', default='')
     prpub.add_argument('--dry-run', action='store_true')
     prpub.set_defaults(func=cmd_resolve_publish)
+
+    pho = sub.add_parser('handoff')
+    pho.add_argument('dir')
+    pho.add_argument('item', nargs='?', default='')
+    pho.add_argument('--requester', default='')
+    pho.add_argument('--json', action='store_true')
+    pho.add_argument('--repo', default='')
+    pho.set_defaults(func=cmd_handoff)
 
     plk = sub.add_parser('link')
     plk.add_argument('dir')

@@ -289,6 +289,10 @@ h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid 
 .ds-tasks{{border:1px solid #9cd0ff;background:#f0f7ff;border-radius:8px;padding:10px 14px;margin:10px 0 14px}}
 .ds-tasks-head{{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;font-size:13px;margin-bottom:4px}}
 .ds-tasks ul{{margin:4px 0 0;padding-left:18px}} .ds-tasks li{{margin:4px 0;line-height:1.55}}
+.ds-task-row{{margin:4px 0 2px 6px;font-size:12px;line-height:1.6}}
+.ds-requesters{{margin:8px 0 12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
+.ds-requesters ul{{margin:6px 0 0;padding-left:18px}} .ds-requesters li{{margin:4px 0;font-size:12px;line-height:1.6}}
+.ds-copy-btn{{font:inherit;font-size:11px;padding:1px 6px;border:1px solid #afb8c1;border-radius:4px;background:#fff;color:#1f2328;cursor:pointer;margin-left:4px}}
 .ds-more-ids{{display:inline;margin:0}} .ds-more-ids>summary{{display:inline;cursor:pointer;color:#0969da;font-size:12px}}
 .ds-list{{display:flex;flex-direction:column;gap:8px;margin-top:8px}}
 .ds-card{{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;background:#fff;overflow-wrap:anywhere}}
