@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""agent-relay 親セッション／代理監督セッション向けの軽量 stdio MCP サーバー（Python 3.9 互換・標準ライブラリのみ）。
+
+使い方（各クライアントの MCP 設定へ登録）：
+  command: /path/to/agent-relay/bin/relay-mcp
+  （または ~/.local/bin/relay-mcp。環境変数 AGENT_RELAY_HOME を尊重）
+
+機能：
+- MCP initialize の instructions および resource (relay://playbook) で、
+  agent-relay の完了ステータス 3 段階モデル・親セッション不在時の代理引き継ぎ（takeover）・
+  複数親セッション並立時の依頼主記録（requester）の仕様を自動供給する。
+- 既存の bin/agent-relay をシェル非経由の引数配列で薄くラップし、型付きツールを提供する。
+- 削除禁止契約：本ファイル内ではファイル削除 API を一切使用しない。
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+AGENT_RELAY_BIN = SCRIPT_DIR / "agent-relay"
+DASHBOARD_DIR = SCRIPT_DIR.parent / "dashboard"
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+
+import done_status_view as dsv  # noqa: E402
+import serve as dash_serve  # noqa: E402
+
+QID_RE = re.compile(r"^Q\d+$")
+CID_RE = re.compile(r"^C\d+$")
+EXCL_RE = re.compile(r"^[^\[\]\s:：]+$")
+
+PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
+
+あなたは agent-relay の親セッションまたは代理監督セッションとして、完了項目の確認・公開・追加キュー投入を行います。
+
+## 1. 完了ステータスの 3 段階
+- provisional（仮完了・要確認）：仮決め・ヒアリング追加・CHECK・意図ズレ・画面不具合が残っている。まだ公開しない。
+- publish_pending（チェック済・公開待ち）：要確認チェックはすべて解消済みだが、PUBLISH（例：viewer 公開）が未消化。公開後に完全完了へ進む。
+- done（完全完了）：要確認チェックも PUBLISH もすべて解消済み。
+
+## 2. 最初の一手（親セッション／代理セッション共通）
+1. 案件名が不明なら `relay_list_projects` で登録案件と残件を確認する。
+2. 状況把握と引き継ぎには `relay_takeover`（親不在・代理引き継ぎ・複数項目の一括把握に最適）または `relay_done_list` を使う。
+   - `relay_takeover` は対象項目の意図メモ（intents/Qnn.md）、変更概要、未解消チェック、ヒアリング回答状況、ブラウザ検証の不具合詳細・スクショ絶対パス（Read 可）、案件共通ブラウザガイドを一括で返す。
+
+## 3. 複数の親セッションがある場合・親が見つからない場合
+- 複数親セッションが並立しているときは、キュー投入時に `relay_queue_insert` へ `requester`（`<tool>:<session_id>`）と `requester_label` を渡すと担当が分離される。
+- 親セッションが消えた・見つからない・未記録の場合は、どの新しいセッションからでも `relay_takeover` で文脈を取得して代理監督できる。引き継ぎを始めたら `relay_set_requester` で自分のセッションを記録してよい。
+
+## 4. 代理・監督の判断基準
+- 進めてよい作業：
+  - `CHECK:` の実画面確認（または `relay_browser_check` 実行）→ 問題なければ `relay_done_resolve`
+  - 明白な不具合・意図ズレ → `relay_queue_insert` で修正キューを積み、`relay_done_link` で元項目へ紐づける（修正項目が完全 done になると自動で連鎖解消される）
+  - `publish_pending` の公開作業完了後 → `relay_done_resolve_publish` でチェック済み分のみ一括消化して完全 done へ進める
+- 必ず人へ確認する作業：
+  - 仮決め（provisional_decision）の採否・仕様変更判断
+  - 未回答のヒアリング（hearing_added）への回答や、要件解釈が割れる点
+"""
+
+TOOL_DEFS: List[Dict[str, Any]] = [
+    {
+        "name": "relay_list_projects",
+        "description": "登録済み agent-relay 案件の一覧と稼働状態・仮完了/公開待ち件数を返す。",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+    },
+    {
+        "name": "relay_done_list",
+        "description": "指定案件の仮完了（provisional）・公開待ち（publish_pending）・運用タスク（PUBLISH）一覧を JSON で返す。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project"],
+            "properties": {
+                "project": {"type": "string", "description": "案件名"},
+                "include_all": {"type": "boolean", "default": False, "description": "完全完了（done）も含める"},
+            },
+        },
+    },
+    {
+        "name": "relay_done_show",
+        "description": "指定案件の特定項目（Qnn）の詳細・チェック・依頼主・ブラウザ検証証跡を JSON で返す。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project", "item"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string", "pattern": "^Q\\d+$"},
+            },
+        },
+    },
+    {
+        "name": "relay_takeover",
+        "description": "親セッション不在・代理引き継ぎ時も含め、対象項目の意図メモ・変更概要・未解消チェック・ヒアリング・ブラウザ検証指摘とスクショパス・行動基準を一括取得する。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string", "description": "特定項目 Qnn のみ取得する場合に指定"},
+                "requester": {"type": "string", "description": "特定依頼主（tool:session_id または ID 先頭）で絞り込む"},
+                "include_done": {"type": "boolean", "default": False},
+                "format": {"type": "string", "enum": ["markdown", "json"], "default": "markdown"},
+            },
+        },
+    },
+    {
+        "name": "relay_done_handoff",
+        "description": "元の依頼主セッションへそのまま貼り付けられる短い報告文と再開コマンドを生成する。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string"},
+                "requester": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "relay_done_resolve",
+        "description": "指定項目の要確認チェックを解消済みにする（すべて解消すると publish_pending または完全 done へ進む）。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project", "item"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string", "pattern": "^Q\\d+$"},
+                "check_id": {"type": "string", "description": "特定のチェック番号（例: C1）。省略時は唯一の未解消チェックを対象"},
+                "all_checks": {"type": "boolean", "default": False, "description": "未解消の要確認チェックをすべて解消"},
+                "note": {"type": "string", "description": "確認結果メモ"},
+            },
+        },
+    },
+    {
+        "name": "relay_done_link",
+        "description": "仮完了項目のチェックを別対処キュー（target_item）へ紐づける。target_item が完全 done になると自動で連鎖解消される。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project", "origin_item", "target_item"],
+            "properties": {
+                "project": {"type": "string"},
+                "origin_item": {"type": "string", "pattern": "^Q\\d+$"},
+                "target_item": {"type": "string", "pattern": "^Q\\d+$"},
+                "check_id": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "relay_done_resolve_publish",
+        "description": "要確認チェックがすべて通過済み（publish_pending）の項目の PUBLISH タスクだけを一括消化し、完全 done へ進める。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project"],
+            "properties": {
+                "project": {"type": "string"},
+                "target": {"type": "string", "description": "公開先キーワード（例: viewer）。省略時は全 PUBLISH 対象"},
+                "note": {"type": "string", "description": "公開メモ"},
+                "dry_run": {"type": "boolean", "default": False, "description": "変更せず対象 Q のみ確認"},
+            },
+        },
+    },
+    {
+        "name": "relay_queue_insert",
+        "description": "queue.md へ安全に新規項目を 1 行挿入する（- Q? で自動採番）。意図メモと依頼主セッション ID も同時記録できる。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project", "line"],
+            "properties": {
+                "project": {"type": "string"},
+                "line": {"type": "string", "description": "挿入する 1 行（例: '- Q? 〇〇を修正する'）"},
+                "position": {"type": "string", "enum": ["top", "after"], "default": "top"},
+                "after_item": {"type": "string", "description": "position='after' のとき直前の項目番号 Qnn"},
+                "exclusives": {"type": "array", "items": {"type": "string"}, "default": []},
+                "barrier": {"type": "boolean", "default": False},
+                "intent_markdown": {"type": "string", "description": "任意：intents/<Qnn>.md として保存する意図メモ本文"},
+                "requester": {"type": "string", "description": "任意：依頼主 '<tool>:<session_id>'（claude/codex/gemini/agy）"},
+                "requester_label": {"type": "string", "description": "任意：依頼主の短い表示名"},
+            },
+        },
+    },
+    {
+        "name": "relay_set_requester",
+        "description": "既存項目（Qnn）へ依頼主セッション ID（<tool>:<session_id>）を記録または代理引き継ぎ更新する。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project", "item", "requester"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string", "pattern": "^Q\\d+$"},
+                "requester": {"type": "string"},
+                "label": {"type": "string", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "relay_browser_check",
+        "description": "BROWSER_CHECK=1 の案件で実ブラウザ検証ワーカーを実行し、未解消 CHECK を自動確認する（1〜数分かかります）。",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project"],
+            "properties": {
+                "project": {"type": "string"},
+                "item": {"type": "string", "description": "単一項目 Qnn（all_items と排他）"},
+                "all_items": {"type": "boolean", "default": False},
+                "check_id": {"type": "string"},
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
+                "reuse_running": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+]
+
+
+def _relay_home() -> str:
+    return os.path.realpath(os.environ.get("AGENT_RELAY_HOME", os.path.expanduser("~/.agent-relay")))
+
+
+def _validate_project(project: Any) -> Tuple[str, str]:
+    name = str(project or "").strip()
+    if not dash_serve.is_valid_project_name(name):
+        return "", f"不正な案件名：{name!r}"
+    pdir = dash_serve.resolve_project_dir(_relay_home(), name)
+    if not pdir:
+        return "", f"案件が見つからない：{name!r}"
+    return name, ""
+
+
+def _run_relay(args: List[str], stdin_text: Optional[str] = None, timeout: int = 120) -> Tuple[int, str, str]:
+    proc = subprocess.run(
+        [str(AGENT_RELAY_BIN), *args],
+        input=stdin_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
+    a = arguments if isinstance(arguments, dict) else {}
+
+    if name == "relay_list_projects":
+        home = _relay_home()
+        projs = dash_serve.list_projects(home)
+        summary = []
+        for p in projs:
+            snap = p.get("snapshot") or {}
+            ds = snap.get("done_status") or {}
+            counts = ds.get("counts") or {}
+            summary.append({
+                "name": p["name"],
+                "title": p["title"],
+                "status": snap.get("status") or "STOPPED",
+                "queue_remaining": len(snap.get("queue_next") or []),
+                "queue_stopped": int(snap.get("queue_stopped_count") or 0),
+                "provisional": int(counts.get("provisional") or 0),
+                "publish_pending": int(counts.get("publish_pending") or 0),
+                "done": int(counts.get("done") or 0),
+                "tasks_ready": int(counts.get("tasks_ready") or 0),
+                "tasks_blocked": int(counts.get("tasks_blocked") or 0),
+                "summary_line": ds.get("summary_line") or "",
+            })
+        return True, json.dumps({"home_dir": home, "projects": summary}, ensure_ascii=False, indent=2)
+
+    proj, perr = _validate_project(a.get("project"))
+    if perr:
+        return False, perr
+
+    if name == "relay_done_list":
+        cmd = [proj, "done-status", "list", "--json"]
+        if a.get("include_all"):
+            cmd.append("--all")
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_done_show":
+        item = str(a.get("item") or "").strip()
+        if not QID_RE.match(item):
+            return False, f"不正な項目番号：{item!r}"
+        rc, out, err = _run_relay([proj, "done-status", "show", item, "--json"], timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_takeover":
+        cmd = [proj, "done-status", "takeover"]
+        item = str(a.get("item") or "").strip()
+        if item:
+            if not QID_RE.match(item):
+                return False, f"不正な項目番号：{item!r}"
+            cmd.append(item)
+        req = str(a.get("requester") or "").strip()
+        if req:
+            cmd.extend(["--requester", req])
+        if a.get("include_done"):
+            cmd.append("--all")
+        if str(a.get("format") or "markdown").lower() == "json":
+            cmd.append("--json")
+        rc, out, err = _run_relay(cmd, timeout=45)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_done_handoff":
+        cmd = [proj, "done-status", "handoff"]
+        item = str(a.get("item") or "").strip()
+        if item:
+            if not QID_RE.match(item):
+                return False, f"不正な項目番号：{item!r}"
+            cmd.append(item)
+        req = str(a.get("requester") or "").strip()
+        if req:
+            cmd.extend(["--requester", req])
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_done_resolve":
+        item = str(a.get("item") or "").strip()
+        if not QID_RE.match(item):
+            return False, f"不正な項目番号：{item!r}"
+        cmd = [proj, "done-status", "resolve", item]
+        cid = str(a.get("check_id") or "").strip()
+        if cid:
+            if not CID_RE.match(cid):
+                return False, f"不正なチェック番号：{cid!r}"
+            cmd.append(cid)
+        if a.get("all_checks"):
+            cmd.append("--all")
+        note = str(a.get("note") or "").strip()
+        if note:
+            cmd.append(note)
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_done_link":
+        origin = str(a.get("origin_item") or "").strip()
+        target = str(a.get("target_item") or "").strip()
+        if not QID_RE.match(origin) or not QID_RE.match(target):
+            return False, f"不正な項目番号：{origin!r} -> {target!r}"
+        cmd = [proj, "done-status", "link", origin, target]
+        cid = str(a.get("check_id") or "").strip()
+        if cid:
+            if not CID_RE.match(cid):
+                return False, f"不正なチェック番号：{cid!r}"
+            cmd.append(cid)
+        note = str(a.get("note") or "").strip()
+        if note:
+            cmd.append(note)
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_done_resolve_publish":
+        cmd = [proj, "done-status", "resolve-publish"]
+        target = str(a.get("target") or "").strip()
+        if target:
+            cmd.append(target)
+        note = str(a.get("note") or "").strip()
+        if note:
+            cmd.extend(["--note", note])
+        if a.get("dry_run"):
+            cmd.append("--dry-run")
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_queue_insert":
+        line = str(a.get("line") or "").strip()
+        if not line or "\n" in line or "\r" in line:
+            return False, "line は改行なしの 1 行で指定してください"
+        pos = str(a.get("position") or "top").strip()
+        cmd = [proj, "queue-edit", "insert"]
+        if pos == "top":
+            cmd.append("--top")
+        elif pos == "after":
+            after_item = str(a.get("after_item") or "").strip()
+            if not QID_RE.match(after_item):
+                return False, f"position='after' には有効な after_item（Qnn）が必要：{after_item!r}"
+            cmd.extend(["--after", after_item])
+        else:
+            return False, f"不正な position：{pos!r}"
+        for ex in a.get("exclusives") or []:
+            ex_s = str(ex or "").strip()
+            if not ex_s or not EXCL_RE.match(ex_s):
+                return False, f"不正な exclusive 指定：{ex_s!r}"
+            cmd.extend(["--exclusive", ex_s])
+        if a.get("barrier"):
+            cmd.append("--barrier")
+        req = str(a.get("requester") or "").strip()
+        if req:
+            _, _, rerr = dsv.parse_requester_spec(req)
+            if rerr:
+                return False, rerr
+            cmd.extend(["--requester", req])
+        req_lbl = str(a.get("requester_label") or "").strip()
+        if req_lbl:
+            cmd.extend(["--requester-label", req_lbl])
+        intent_md = str(a.get("intent_markdown") or "")
+        stdin_val = None
+        if intent_md.strip():
+            cmd.append("--intent-stdin")
+            stdin_val = intent_md
+        cmd.extend(["--", line])
+        rc, out, err = _run_relay(cmd, stdin_text=stdin_val, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_set_requester":
+        item = str(a.get("item") or "").strip()
+        if not QID_RE.match(item):
+            return False, f"不正な項目番号：{item!r}"
+        req = str(a.get("requester") or "").strip()
+        _, _, rerr = dsv.parse_requester_spec(req)
+        if rerr:
+            return False, rerr
+        cmd = [proj, "requester", "set", item, req]
+        lbl = str(a.get("label") or "").strip()
+        if lbl:
+            cmd.extend(["--label", lbl])
+        rc, out, err = _run_relay(cmd, timeout=30)
+        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+
+    if name == "relay_browser_check":
+        cmd = [proj, "done-status", "browser-check"]
+        item = str(a.get("item") or "").strip()
+        all_items = bool(a.get("all_items"))
+        if item and all_items:
+            return False, "item と all_items は同時に指定できない"
+        if not item and not all_items:
+            return False, "item または all_items=true のどちらかを指定してください"
+        if item:
+            if not QID_RE.match(item):
+                return False, f"不正な項目番号：{item!r}"
+            cmd.append(item)
+        else:
+            cmd.append("--all")
+        cid = str(a.get("check_id") or "").strip()
+        if cid:
+            if not CID_RE.match(cid):
+                return False, f"不正なチェック番号：{cid!r}"
+            cmd.extend(["--check", cid])
+        max_n = a.get("max_items")
+        if isinstance(max_n, int) and not isinstance(max_n, bool) and max_n > 0:
+            cmd.extend(["--max", str(min(max_n, 20))])
+        if a.get("reuse_running"):
+            cmd.append("--reuse-running")
+        if a.get("force"):
+            cmd.append("--force")
+        rc, out, err = _run_relay(cmd, timeout=900)
+        combined = "\n".join(x for x in (out.strip(), err.strip()) if x)
+        return (rc == 0), (combined or f"exit={rc}")
+
+    return False, f"未知のツール：{name}"
+
+
+def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg.get("id") if isinstance(msg, dict) else None,
+            "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+        }
+    req_id = msg.get("id")
+    method = str(msg.get("method") or "")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "initialize":
+        proto = params.get("protocolVersion") if isinstance(params.get("protocolVersion"), str) else "2025-03-26"
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "agent-relay", "version": "1.0.0"},
+                "instructions": PLAYBOOK_TEXT,
+            },
+        }
+    if method == "resources/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": "relay://playbook",
+                        "name": "agent-relay 監督・代理引き継ぎプロトコル",
+                        "description": "仮完了・公開待ち・完全完了の3段階ルール、親不在時の代理引き継ぎ手順、複数親セッションの依頼主記録ルール",
+                        "mimeType": "text/markdown",
+                    }
+                ]
+            },
+        }
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if uri == "relay://playbook":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{"uri": uri, "mimeType": "text/markdown", "text": PLAYBOOK_TEXT}],
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+        }
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFS}}
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        try:
+            ok, text = execute_tool(tool_name, tool_args)
+        except subprocess.TimeoutExpired:
+            ok, text = False, f"ツール実行がタイムアウトした：{tool_name}"
+        except Exception as exc:
+            ok, text = False, f"ツール実行エラー（{type(exc).__name__}）：{exc}"
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "isError": not ok,
+            },
+        }
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> int:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error"},
+            }
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        reply = handle_message(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

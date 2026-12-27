@@ -1,0 +1,68 @@
+---
+name: agent-relay-supervisor
+description: agent-relay 案件の親セッション・代理監督セッションとして、仮完了（provisional）・公開待ち（publish_pending）の確認・不具合対処・公開消化・新規キュー投入（意図メモ・依頼主記録付き）を自律的に進める。親セッションが見つからない・消えた・未記録のときの代理引き継ぎ（takeover）にも対応する。
+---
+
+# agent-relay 監督・代理引き継ぎ手順
+
+このスキルは、**親セッション（複数並立を含む）** でも **親が見つからないときに新しく開いた代理セッション** でも、同じ手順で `agent-relay` 案件を片付けるための標準手順書です。
+
+## 0. MCP ツールと CLI の使い分け
+- `agent-relay` MCP サーバー（`relay_takeover` / `relay_done_resolve` 等）が接続されている場合は **MCP ツールを優先**して使う。
+- MCP 未接続（既存の開いているセッション等）の場合は、同等の **`agent-relay <案件> ...` CLI** をそのまま実行する。
+
+## 1. 完了ステータスの 3 段階
+| ステータス | 意味 | 次の一手 |
+|---|---|---|
+| `provisional`（仮完了・要確認） | 仮決め・ヒアリング追加・`CHECK:`・意図ズレ・画面不具合が未解消 | 確認して `resolve`、不具合なら修正キューを積んで `link` |
+| `publish_pending`（チェック済・公開待ち） | 要確認チェックはすべて通過済み、`PUBLISH:`（例：viewer 公開）のみ残存 | 公開作業を行ってから `resolve-publish` で完全 `done` へ |
+| `done`（完全完了） | 要確認チェックも `PUBLISH:` もすべて解消済み | 完了（親 `linked` があれば自動連鎖解消） |
+
+## 2. 最初の一手（まず全体と文脈を 1 回で取る）
+案件名が不明なら一覧を確認する：
+```bash
+agent-relay
+```
+対象案件の残件と文脈を **一括取得（代理引き継ぎバンドル）** する：
+```bash
+agent-relay <案件> done-status takeover
+# 特定項目だけ見る場合：
+agent-relay <案件> done-status takeover Q12
+# 自分の担当分だけ見る場合：
+agent-relay <案件> done-status takeover --requester <tool>:<session_id>
+```
+※ MCP 接続時は `relay_takeover(project="<案件>")` を呼ぶ。
+これにより、意図メモ（`intents/<Qnn>.md`）・変更ファイル一覧・未解消チェック・ヒアリング回答状況・ブラウザ検証レポートとスクショ絶対パス・`browser-context.md` が 1 回で揃う。
+
+## 3. 複数の親セッション並立・親不在時の扱い
+- **複数親セッションが同時にある場合**：
+  - どの項目を自分が担当しているか識別できるよう、キュー投入時は `--requester <tool>:<session_id> --requester-label "<短い役割名>"` を付ける（`<tool>` は `claude` / `codex` / `gemini` / `agy`）。
+  - 既存項目へ後付けで担当を宣言する場合は `agent-relay <案件> requester set <Qnn> <tool>:<session_id> --label "<名前>"`。
+  - 台帳更新は案件ロックで排他されるため、複数の親が同時に作業しても破損しない。
+- **元の親セッションが見つからない・消えた・未記録の場合**：
+  - まっさらな新しいセッションで `done-status takeover` を実行し、バンドル内の意図メモ・変更概要・証跡スクショ（`Read` で確認可）を読んで **そのまま代理監督** する。
+  - 引き継ぎを開始した項目は `requester set` で自セッションを記録してよい。
+- **元の親セッションへ報告だけ返したい場合**：
+  - `agent-relay <案件> done-status handoff [--requester <id>]` で再開コマンドと報告文を生成する。
+
+## 4. 判断基準（自律で進めてよい範囲 vs 人に聞く範囲）
+- **自律で進めてよいこと**：
+  1. `CHECK:` 項目の実画面確認（または `BROWSER_CHECK=1` 案件なら `agent-relay <案件> done-status browser-check <Qnn>` の実行）→ 問題なければ `agent-relay <案件> done-status resolve <Qnn> "<確認結果>"`
+  2. 明白な画面不具合・意図ズレ → 修正キューを積んで `agent-relay <案件> done-status link <元Qnn> <修正Qmm>`（修正 Q が完全 `done` になれば自動で連鎖解消）
+  3. `publish_pending` 項目の公開作業（ビューア公開など案件の公開手順に従う）→ 公開後に `agent-relay <案件> done-status resolve-publish [ターゲット] --note "公開済"` でチェック済み分のみ一括消化して完全 `done` へ
+- **必ず人に確認すること**：
+  1. 仮決め（`provisional_decision`）の採否・仕様変更の判断
+  2. 未回答ヒアリング（`hearing_added`）への回答、要件解釈が割れる点
+  3. 挙動が「バグ」か「意図した仕様」か判定できない点
+
+## 5. 新規キュー投入の標準手順
+```bash
+agent-relay <案件> queue-edit insert --top \
+  --intent-file /path/to/intent.md \
+  --requester claude:<session_id> \
+  --requester-label "画面確認の親" \
+  -- "- Q? 変更内容を簡潔に書く"
+```
+- 意図メモの雛形は `agent-relay <案件> intent template` で確認できる。
+- UI 変更を伴う項目で意図的に HTTP 4xx（例：409 競合）を起こす場合は、意図メモの画面確認シナリオに `EXPECT_4XX: <METHOD> <PATH> <STATUS> [x<COUNT>]` を書く。
+- 処理が終わったら必ず `agent-relay <案件> done-status` を実行し、残った要確認・公開待ち・修正キューの有無を人へ報告する。

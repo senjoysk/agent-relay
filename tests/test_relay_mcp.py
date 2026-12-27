@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""agent-relay 代理引き継ぎ（takeover）および stdio MCP サーバー（bin/relay-mcp）のテスト。"""
+import json
+import os
+import pathlib
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # python3 -I 対応
+import clean_env  # noqa: E402,F401
+import quiet_notify  # noqa: E402,F401
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RELAY_BIN = ROOT / "bin" / "agent-relay"
+DONE_BIN = ROOT / "bin" / "relay-done"
+MCP_BIN = ROOT / "bin" / "relay-mcp"
+SKILL_MD = ROOT / "skills" / "agent-relay-supervisor" / "SKILL.md"
+
+
+def _make_png():
+    def chunk(ctype, data):
+        c = ctype + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\xff\x00")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def _git(repo, *args):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(["git", "-C", str(repo), *args], env=env, capture_output=True, text=True, check=True)
+
+
+class RelayMcpAndTakeoverTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(os.path.realpath(self._td.name))
+        self.home = self.base / "relay-home"
+        self.repo = self.base / "repo"
+        self.repo.mkdir(parents=True)
+        _git(self.repo, "init", "-b", "main")
+        _git(self.repo, "config", "user.name", "Demo")
+        _git(self.repo, "config", "user.email", "demo@example.com")
+        (self.repo / "app.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.repo, "add", "app.txt")
+        _git(self.repo, "commit", "-m", "initial")
+        self.c1 = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        (self.repo / "app.txt").write_text("v2\n", encoding="utf-8")
+        _git(self.repo, "add", "app.txt")
+        _git(self.repo, "commit", "-m", "Q10 update feature")
+        self.c2 = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+        self.proj = self.home / "demo"
+        self.proj.mkdir(parents=True)
+        (self.proj / "config").write_text(f'REPO="{self.repo}"\nMODEL=sonnet\nLANES=1\n', encoding="utf-8")
+        (self.proj / "queue.md").write_text(
+            "次の番号：Q12\n\n## 次にやる\n- Q11 既存タスク\n\n## 止めたもの（人が見る）\n\n## 済んだもの\n- Q10 画面実装完了\n",
+            encoding="utf-8",
+        )
+        (self.proj / "browser-context.md").write_text("# Demo 画面ガイド\n- /items を開く\n", encoding="utf-8")
+        (self.proj / "intents").mkdir()
+        (self.proj / "intents" / "Q10.md").write_text("# 意図メモ\n- 保存ボタンの競合表示\n", encoding="utf-8")
+
+        bc_dir = self.proj / "intents" / "browser-checks"
+        bc_dir.mkdir(parents=True)
+        self.shot_name = "Q10.C1.20261227T111000Z-a1b2c3d4-1.png"
+        (bc_dir / self.shot_name).write_bytes(_make_png())
+        self.rep_name = "Q10.C1.20261227T111000Z-a1b2c3d4.json"
+        (bc_dir / self.rep_name).write_text(
+            json.dumps({
+                "verdict": "needs_fix",
+                "summary": "緑枠の不具合あり",
+                "steps_executed": ["open_tab", "click"],
+                "findings": [{"id": "F1", "severity": "bug", "title": "緑枠が付く", "repro": "2タブで同じ値入力"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        ledger = {
+            "schema_version": 1,
+            "items": {
+                "Q10": {
+                    "origin": "finish",
+                    "completion_id": "Q10:1111",
+                    "finished_at": "2026-12-27 12:00:00",
+                    "base_oid": self.c1,
+                    "head_oid": self.c2,
+                    "commits": [self.c2],
+                    "summary": "Q10 画面実装完了",
+                    "next_check_seq": 3,
+                    "checks": [
+                        {
+                            "id": "C1",
+                            "fingerprint": "state_prefix:CHECK:1",
+                            "completion_id": "Q10:1111",
+                            "kind": "manual_check",
+                            "source": "state:CHECK",
+                            "hearing_ids": [],
+                            "text": "CHECK: 画面の枠を確認",
+                            "state": "open",
+                            "linked_item": None,
+                            "note": "",
+                            "evidence": {
+                                "kind": "browser_check",
+                                "run_id": "20261227T111000Z-a1b2c3d4",
+                                "verdict": "needs_fix",
+                                "summary": "緑枠の不具合あり",
+                                "report_path": f"intents/browser-checks/{self.rep_name}",
+                                "screenshots": [f"intents/browser-checks/{self.shot_name}"],
+                            },
+                            "created_at": "2026-12-27 12:00:00",
+                            "resolved_at": None,
+                            "resolved_by": None,
+                        },
+                        {
+                            "id": "C2",
+                            "fingerprint": "state_prefix:PUBLISH:1",
+                            "completion_id": "Q10:1111",
+                            "kind": "operational_task",
+                            "source": "state:PUBLISH",
+                            "hearing_ids": [],
+                            "text": "PUBLISH: viewer",
+                            "state": "open",
+                            "linked_item": None,
+                            "note": "",
+                            "created_at": "2026-12-27 12:00:00",
+                            "resolved_at": None,
+                            "resolved_by": None,
+                        },
+                    ],
+                }
+            },
+        }
+        (self.proj / "done-status.json").write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.env = dict(
+            os.environ,
+            AGENT_RELAY_HOME=str(self.home),
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _run_mcp_session(self, requests):
+        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n"
+        res = subprocess.run(
+            [str(MCP_BIN)],
+            input=payload,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        replies = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+        return replies
+
+    def test_takeover_cli_bundles_context_and_rejects_traversal_report(self):
+        r_md = subprocess.run(
+            [str(RELAY_BIN), "demo", "done-status", "takeover"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("agent-relay 代理引き継ぎバンドル（demo）", r_md.stdout)
+        self.assertIn("保存ボタンの競合表示", r_md.stdout)
+        self.assertIn("Demo 画面ガイド", r_md.stdout)
+        self.assertIn("緑枠が付く", r_md.stdout)
+        self.assertIn(self.shot_name, r_md.stdout)
+        self.assertIn("app.txt", r_md.stdout)
+
+        r_js = subprocess.run(
+            [str(RELAY_BIN), "demo", "done-status", "takeover", "Q10", "--json"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bundle = json.loads(r_js.stdout)
+        self.assertEqual(bundle["project"], "demo")
+        self.assertEqual(len(bundle["items"]), 1)
+        shot_paths = bundle["items"][0]["open_checks"][0]["browser_check"]["screenshot_paths"]
+        self.assertEqual(len(shot_paths), 1)
+        self.assertTrue(os.path.isabs(shot_paths[0]))
+
+        # report_path パストラバーサルでもクラッシュせず警告のみ返す
+        lp = self.proj / "done-status.json"
+        data = json.loads(lp.read_text(encoding="utf-8"))
+        data["items"]["Q10"]["checks"][0]["evidence"]["report_path"] = "../../../etc/passwd"
+        lp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        r_bad = subprocess.run(
+            [str(RELAY_BIN), "demo", "done-status", "takeover", "Q10", "--json"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        b_bad = json.loads(r_bad.stdout)
+        self.assertIn("許可ディレクトリ外", b_bad["items"][0]["open_checks"][0]["browser_check"]["warning"])
+
+    def test_mcp_stdio_protocol_and_end_to_end_tools(self):
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "relay://playbook"}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "relay_list_projects", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "relay_takeover", "arguments": {"project": "demo", "format": "markdown"}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "relay_queue_insert",
+                    "arguments": {
+                        "project": "demo",
+                        "line": "- Q? MCP 経由で追加した修正タスク",
+                        "intent_markdown": "# 意図\n- 緑枠の不具合を直す\n",
+                        "requester": "codex:cx-session-1",
+                        "requester_label": "代理セッション",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "relay_set_requester",
+                    "arguments": {"project": "demo", "item": "Q10", "requester": "agy:conv-999", "label": "引き継ぎ担当"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "relay_done_resolve",
+                    "arguments": {"project": "demo", "item": "Q10", "check_id": "C1", "note": "画面確認OK"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "relay_done_resolve_publish",
+                    "arguments": {"project": "demo", "target": "viewer", "note": "公開済"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "relay_done_show", "arguments": {"project": "../evil", "item": "Q10"}},
+            },
+        ]
+        replies = self._run_mcp_session(reqs)
+        by_id = {r["id"]: r for r in replies}
+
+        # 1) initialize に instructions が自動同梱されている
+        self.assertIn("publish_pending", by_id[1]["result"]["instructions"])
+        self.assertIn("relay_takeover", by_id[1]["result"]["instructions"])
+        # 2-3) resource playbook
+        self.assertEqual(by_id[2]["result"]["resources"][0]["uri"], "relay://playbook")
+        self.assertIn("代理引き継ぎ", by_id[3]["result"]["contents"][0]["text"])
+        # 4) 11 ツールすべて登録
+        tool_names = {t["name"] for t in by_id[4]["result"]["tools"]}
+        self.assertIn("relay_takeover", tool_names)
+        self.assertIn("relay_queue_insert", tool_names)
+        self.assertIn("relay_done_resolve_publish", tool_names)
+        # 5) list_projects
+        self.assertFalse(by_id[5]["result"]["isError"])
+        self.assertIn('"name": "demo"', by_id[5]["result"]["content"][0]["text"])
+        # 6) takeover
+        self.assertFalse(by_id[6]["result"]["isError"])
+        self.assertIn("保存ボタンの競合表示", by_id[6]["result"]["content"][0]["text"])
+        # 7) queue_insert + intent_stdin + requester
+        self.assertFalse(by_id[7]["result"]["isError"], by_id[7]["result"]["content"][0]["text"])
+        self.assertTrue((self.proj / "intents" / "Q12.md").is_file())
+        req_store = json.loads((self.proj / "requesters.json").read_text(encoding="utf-8"))
+        self.assertEqual(req_store["items"]["Q12"]["tool"], "codex")
+        # 8) set_requester
+        self.assertFalse(by_id[8]["result"]["isError"])
+        # 9) resolve C1 -> publish_pending
+        self.assertFalse(by_id[9]["result"]["isError"])
+        self.assertIn("publish_pending", by_id[9]["result"]["content"][0]["text"])
+        # 10) resolve_publish -> 完全 done
+        self.assertFalse(by_id[10]["result"]["isError"])
+        self.assertIn("Q10", by_id[10]["result"]["content"][0]["text"])
+        # 11) 不正案件名拒否
+        self.assertTrue(by_id[11]["result"]["isError"])
+
+    def test_skill_exists_and_mcp_has_no_delete_api(self):
+        self.assertTrue(SKILL_MD.is_file())
+        skill_txt = SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn("name: agent-relay-supervisor", skill_txt)
+        self.assertIn("done-status takeover", skill_txt)
+
+        mcp_txt = MCP_BIN.read_text(encoding="utf-8")
+        forbidden_re = re.compile(r"\b(unlink|rmtree)\b|subprocess\.run\(\s*\[['\"]rm['\"]")
+        self.assertIsNone(forbidden_re.search(mcp_txt))
+
+
+if __name__ == "__main__":
+    unittest.main()

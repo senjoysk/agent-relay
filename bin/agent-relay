@@ -723,6 +723,10 @@ case "${1:-}" in
         shift
         "$DONE" handoff "$DIR" "$@" --repo "$REPO"
         exit $? ;;
+      takeover)
+        shift
+        "$DONE" takeover "$DIR" "$@" --repo "$REPO"
+        exit $? ;;
       resolve|resolve-tasks|resolve-publish|link|unlink|reopen)
         shift
         with_lock "$DIR/lock" "$DONE" "$ds_sub" "$DIR" "$@"
@@ -947,7 +951,7 @@ PY
         fi
         exit "$rc" ;;
       *)
-        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | handoff [Qnn] [--requester <id>] [--json] | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | browser-check [Qnn|--all] [--check Cnn] [--max N] [--no-build] [--reuse-running] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
+        echo "使い方：agent-relay $NAME done-status [--all|--json] | show <Qnn> | handoff [Qnn] [--requester <id>] [--json] | takeover [Qnn] [--requester <id>] [--all] [--json] | review <Qnn> [--backend codex|claude] [--fallback-queue] [--force] | browser-check [Qnn|--all] [--check Cnn] [--max N] [--no-build] [--reuse-running] [--force] | resolve <Qnn> [C番号|--all] [メモ] | resolve-tasks [キーワード|--all] [--ready-only] [メモ] | resolve-publish [ターゲット] [--note メモ] [--dry-run] | link <元Qnn> <別対処Qmm> [C番号] [メモ] | unlink <元Qnn> [C番号] [メモ] | reopen <Qnn> <理由> | repair [レーン]" >&2
         exit 2 ;;
     esac ;;
   queue-edit)

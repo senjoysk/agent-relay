@@ -1587,6 +1587,281 @@ def cmd_resolve_publish(args):
     return 0
 
 
+def _read_browser_report_safely(relay_dir, rel_path):
+    """takeover 表示用に intents/browser-checks/*.json を安全検証して読み取る。"""
+    if not rel_path:
+        return None, ''
+    bc_dir = (Path(relay_dir) / 'intents' / 'browser-checks').resolve()
+    cand = Path(relay_dir) / rel_path
+    if cand.is_symlink():
+        return None, f'警告：browser-check report_path が symlink のため読取を拒否した（{rel_path}）'
+    try:
+        resolved = cand.resolve()
+        resolved.relative_to(bc_dir)
+    except (OSError, ValueError):
+        return None, f'警告：browser-check report_path が許可ディレクトリ外のため読取を拒否した（{rel_path}）'
+    if not resolved.is_file():
+        return None, f'警告：browser-check レポートが見つからない（{rel_path}）'
+    try:
+        raw = resolved.read_bytes()
+    except OSError as exc:
+        return None, f'警告：browser-check レポートを読めない（{type(exc).__name__}）'
+    if len(raw) > MAX_REPORT_BYTES:
+        return None, f'警告：browser-check レポートがサイズ上限超過（{len(raw)} バイト）'
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, f'警告：browser-check レポートの JSON 解析に失敗した（{type(exc).__name__}）'
+    if not isinstance(obj, dict):
+        return None, '警告：browser-check レポートのルートが JSON オブジェクトではない'
+    return obj, ''
+
+
+def _resolve_existing_shot_abs(relay_dir, rel_paths):
+    bc_dir = (Path(relay_dir) / 'intents' / 'browser-checks').resolve()
+    out = []
+    for rp in (rel_paths or [])[:6]:
+        if not isinstance(rp, str) or not rp.strip():
+            continue
+        cand = Path(relay_dir) / rp
+        if cand.is_symlink():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved.relative_to(bc_dir)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            out.append(str(resolved))
+    return out
+
+
+def _git_change_stat(repo, base_oid, head_oid):
+    if not repo or not head_oid or not OID_RE.match(head_oid):
+        return ''
+    if base_oid and OID_RE.match(base_oid) and base_oid != head_oid:
+        r = _run_git(repo, 'log', '--stat', '--format=%h %s', f'{base_oid}..{head_oid}')
+    else:
+        r = _run_git(repo, 'show', '--stat', '--format=%h %s', head_oid)
+    if r.returncode != 0:
+        return ''
+    txt = r.stdout.strip()
+    return txt[:2000] + ('\n…(省略)' if len(txt) > 2000 else '')
+
+
+def cmd_takeover(args):
+    """親セッション不在時でもゼロから代理監督できる一括引き継ぎバンドル（Markdown / JSON）を出力する。"""
+    relay_dir = Path(args.dir)
+    repo = Path(args.repo) if args.repo else None
+    if repo and repo.is_dir():
+        try:
+            hearings.refresh_hearings_cache(relay_dir, str(repo))
+        except Exception:
+            pass
+    view = dsv.build_view(relay_dir)
+    if view['state'] in ('invalid', 'unsupported_schema'):
+        print(view['error'], file=sys.stderr)
+        return 1
+
+    qid_filter = args.item.strip() if args.item else None
+    if qid_filter and not dsv.QID_RE.match(qid_filter):
+        print(f'エラー：不正な項目番号：{qid_filter}', file=sys.stderr)
+        return 2
+    req_filter = (args.requester or '').strip()
+    req_key = None
+    if req_filter:
+        if ':' in req_filter:
+            req_key = req_filter
+        else:
+            matches = [
+                r['key'] for r in (view.get('requesters') or [])
+                if r['session_id'] == req_filter or r['session_id'].startswith(req_filter)
+            ]
+            if len(matches) == 1:
+                req_key = matches[0]
+            elif len(matches) > 1:
+                print(f'エラー：依頼主 ID が複数一致する：{", ".join(matches)}', file=sys.stderr)
+                return 1
+            else:
+                req_key = req_filter
+
+    selected = []
+    for it in view.get('all_items') or []:
+        if qid_filter and it['id'] != qid_filter:
+            continue
+        req = it.get('requester')
+        if req_key and (not isinstance(req, dict) or req.get('key') != req_key):
+            continue
+        if not qid_filter and not args.all and it.get('status') == 'done':
+            continue
+        selected.append(it)
+
+    ctx_bytes, ctx_err = _read_optional_file_bytes(relay_dir / 'browser-context.md', MAX_CONTEXT_BYTES)
+    browser_context = ctx_bytes.decode('utf-8', errors='replace')[:4000] if ctx_bytes else ''
+    proj_name = relay_dir.name or '<案件>'
+
+    enriched_items = []
+    for it in selected:
+        qid = it['id']
+        ib, _ = _read_optional_file_bytes(relay_dir / 'intents' / f'{qid}.md', MAX_CONTEXT_BYTES)
+        intent_md = ib.decode('utf-8', errors='replace')[:4000] if ib else ''
+        git_stat = _git_change_stat(repo, it.get('base_oid') or '', it.get('head_oid') or '')
+
+        ir_detail = None
+        ir = it.get('intent_review')
+        if isinstance(ir, dict) and ir.get('report_path'):
+            rep, warn = _read_report_safely(relay_dir, ir['report_path'])
+            ir_detail = {'meta': ir, 'warning': warn, 'findings': (rep.get('findings') or [])[:10] if rep else []}
+
+        open_checks_detail = []
+        for c in it.get('checks') or []:
+            if c.get('state') == 'resolved':
+                continue
+            bc_detail = None
+            ev = c.get('evidence')
+            if isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+                brep, bwarn = _read_browser_report_safely(relay_dir, ev.get('report_path') or '')
+                bc_detail = {
+                    'verdict': ev.get('verdict') or '',
+                    'summary': ev.get('summary') or '',
+                    'warning': bwarn,
+                    'findings': (brep.get('findings') or [])[:5] if brep else [],
+                    'steps_executed': (brep.get('steps_executed') or [])[:15] if brep else [],
+                    'screenshot_paths': _resolve_existing_shot_abs(relay_dir, ev.get('screenshots') or []),
+                }
+            open_checks_detail.append({
+                'id': c['id'],
+                'kind': c['kind'],
+                'kind_label': c['kind_label'],
+                'state': c['state'],
+                'badge_label': c['badge_label'],
+                'display_text': c['display_text'],
+                'linked_item': c.get('linked_item'),
+                'linked_target_state': c.get('linked_target_state'),
+                'hearings': c.get('hearings') or [],
+                'browser_check': bc_detail,
+            })
+
+        open_tasks_detail = [
+            {
+                'id': t['id'],
+                'text': t['text'],
+                'ready': it['status'] == 'publish_pending',
+            }
+            for t in (it.get('tasks') or [])
+            if t.get('state') != 'resolved'
+        ]
+
+        enriched_items.append({
+            'id': qid,
+            'status': it['status'],
+            'status_label': dsv.STATUS_DISPLAY_LABELS.get(it['status'], it['status']),
+            'summary': it['summary'],
+            'finished_at': it.get('finished_at') or '',
+            'requester': it.get('requester'),
+            'intent_markdown': intent_md,
+            'git_stat': git_stat,
+            'intent_review': ir_detail,
+            'open_checks': open_checks_detail,
+            'open_tasks': open_tasks_detail,
+        })
+
+    bundle = {
+        'schema_version': 1,
+        'project': proj_name,
+        'repo': str(repo) if repo else '',
+        'counts': view['counts'],
+        'tasks': [
+            {
+                'label': t['label'],
+                'ready_ids': [x['id'] for x in (t.get('ready_items') or [])],
+                'blocked_ids': [x['id'] for x in (t.get('blocked_items') or [])],
+            }
+            for t in (view.get('tasks') or [])
+        ],
+        'browser_context': browser_context,
+        'browser_context_warning': ctx_err,
+        'policy': {
+            'autonomous_ok': [
+                '未解消 CHECK: の実画面確認と done-status resolve（または browser-check 再実行）',
+                '明白な画面不具合・意図ズレに対する修正キュー起票（queue-edit insert）と done-status link',
+                'チェック済・公開待ち（publish_pending）の公開作業と done-status resolve-publish',
+                '代理引き継ぎ開始時の requester set による担当引き継ぎ記録',
+            ],
+            'ask_human': [
+                '仮決め（provisional_decision）の採否・仕様変更の判断',
+                '未回答ヒアリング（hearing_added）への回答・要件解釈が割れる点',
+                '不具合か仕様変更かの判断が曖昧な点',
+            ],
+        },
+        'items': enriched_items,
+    }
+
+    if args.json:
+        print(json.dumps(bundle, ensure_ascii=False, indent=2))
+        return 0
+
+    lines = [
+        f'# agent-relay 代理引き継ぎバンドル（{proj_name}）',
+        f'- 状態集計：仮完了 {view["counts"]["provisional"]}件 ／ 公開待ち {view["counts"]["publish_pending"]}件 ／ 完全完了 {view["counts"]["done"]}件',
+    ]
+    if repo:
+        lines.append(f'- リポジトリ：{repo}')
+    if bundle['tasks']:
+        lines.append('')
+        lines.append('## 公開・反映タスク（PUBLISH）')
+        for t in bundle['tasks']:
+            r_s = '・'.join(t['ready_ids']) or 'なし'
+            b_s = '・'.join(t['blocked_ids']) or 'なし'
+            lines.append(f'- **{t["label"]}**：公開可能（公開後に完全完了）= `{r_s}` ／ 先にチェック = `{b_s}`')
+    lines.extend([
+        '',
+        '## 代理監督の判断基準',
+        '- 代理で進めてよい：画面確認と `resolve`、明白な不具合の修正キュー起票＋`link`、公開待ち項目の公開と `resolve-publish`',
+        '- 人に確認する：仮決めの採否、未回答ヒアリングの判断、仕様解釈が割れる点',
+    ])
+    if browser_context:
+        lines.extend(['', '## 案件共通ブラウザ確認ガイド（browser-context.md）', browser_context])
+    if not enriched_items:
+        lines.extend(['', '対象の未完了・公開待ち項目はありません。'])
+    for item in enriched_items:
+        lines.extend([
+            '',
+            f'## {item["id"]} [{item["status_label"]}]',
+            f'- 要約：{item["summary"]}',
+        ])
+        rq = item.get('requester')
+        if isinstance(rq, dict):
+            lbl = f'（{rq["label"]}）' if rq.get('label') else ''
+            lines.append(f'- 依頼主：`{rq["tool"]}:{rq["session_id"]}`{lbl}（再開：`{rq["resume_cmd"]}`）')
+        else:
+            lines.append('- 依頼主：未記録（代理セッションが引き継ぎ可）')
+        if item['git_stat']:
+            lines.extend(['- 変更概要：', '```text', item['git_stat'], '```'])
+        if item['intent_markdown']:
+            lines.extend(['- 意図メモ（intents/Qnn.md）：', '```markdown', item['intent_markdown'], '```'])
+        if item['open_checks']:
+            lines.append('- 未解消チェック：')
+            for c in item['open_checks']:
+                lines.append(f'  - `{c["id"]}` [{c["kind_label"]}/{c["badge_label"]}] {c["display_text"]}')
+                for h in c.get('hearings') or []:
+                    q_txt = f'：{h["question"]}' if h.get('question') else ''
+                    lines.append(f'    - ヒアリング #{h["number"]}（{h["raw_state"]}）{q_txt}')
+                bc = c.get('browser_check')
+                if isinstance(bc, dict):
+                    lines.append(f'    - ブラウザ確認（{bc["verdict"]}）：{bc["summary"]}')
+                    for f in bc.get('findings') or []:
+                        if isinstance(f, dict):
+                            lines.append(f'      - 指摘 [{f.get("severity")}] {f.get("title")}（再現：{f.get("repro") or "-"}）')
+                    if bc.get('screenshot_paths'):
+                        lines.append(f'    - 証跡スクショ（Read 可）：{", ".join(bc["screenshot_paths"])}')
+        if item['open_tasks']:
+            t_desc = ', '.join(f'{t["id"]}:{t["text"]}({"公開可能" if t["ready"] else "先にチェック"})' for t in item['open_tasks'])
+            lines.append(f'- 未消化タスク：{t_desc}')
+    print('\n'.join(lines))
+    return 0
+
+
 def cmd_handoff(args):
     """依頼主セッションへそのまま貼れる報告文（要確認・不具合・公開待ち・再開コマンド）を出力する。"""
     relay_dir = Path(args.dir)
@@ -2018,6 +2293,15 @@ def build_parser():
     pho.add_argument('--json', action='store_true')
     pho.add_argument('--repo', default='')
     pho.set_defaults(func=cmd_handoff)
+
+    pto = sub.add_parser('takeover')
+    pto.add_argument('dir')
+    pto.add_argument('item', nargs='?', default='')
+    pto.add_argument('--requester', default='')
+    pto.add_argument('--all', action='store_true')
+    pto.add_argument('--json', action='store_true')
+    pto.add_argument('--repo', default='')
+    pto.set_defaults(func=cmd_takeover)
 
     plk = sub.add_parser('link')
     plk.add_argument('dir')

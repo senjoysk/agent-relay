@@ -8,8 +8,10 @@ link() { local src="$REPO/$1" dst="$2"
   if [[ -L "$dst" && "$(readlink "$dst")" == "$src" ]]; then echo "ok      $dst"; return; fi
   if [[ -e "$dst" || -L "$dst" ]]; then mv "$dst" "$dst.bak.$STAMP"; echo "backup  $dst -> $dst.bak.$STAMP"; fi
   ln -s "$src" "$dst"; echo "link    $dst -> $src"; }
-mkdir -p ~/.local/bin "$HOME_DIR"
+mkdir -p ~/.local/bin "$HOME_DIR" ~/.agents/skills
 link bin/agent-relay ~/.local/bin/agent-relay
+link bin/relay-mcp ~/.local/bin/relay-mcp
+link skills/agent-relay-supervisor ~/.agents/skills/agent-relay-supervisor
 for f in common.md desk.md desk.py; do link "$f" "$HOME_DIR/$f"; done
 if [ -d "$REPO/.githooks" ] && git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git -C "$REPO" config core.hooksPath .githooks && echo "hook    core.hooksPath -> .githooks"
