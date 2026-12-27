@@ -742,7 +742,7 @@ if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protoco
 }}
 </script>
 <dialog id="full" onclick="if(event.target===this)this.close()"><div class="body"></div><form method="dialog"><button>閉じる</button></form></dialog>
-{hearings.render(repo, cfg.get("hearings"), related_by_hearing=done_view.get("related_by_hearing"))}
+{hearings.render(repo, cfg.get("hearings"), related_by_hearing=done_view.get("related_by_hearing"), queue_links_by_hearing=hearings.extract_queue_links_by_hearing(nxt, stopped, done, done_view=done_view))}
 <h2>できるようになること</h2><p>{e(cfg.get("goal", ""))}</p>
 <div class="k">
 <div class="c"><b>{cnt["done"]}/{in_scope}</b><span>画面・塊（できた）</span></div>

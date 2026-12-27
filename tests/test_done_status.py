@@ -723,6 +723,84 @@ console.log(panelInner);
         r_show_miss = _run_cmd([str(BIN_DIR / 'agent-relay'), 'demo', 'requester', 'show', 'Q10'], env=env)
         self.assertNotEqual(r_show_miss.returncode, 0)
 
+    def test_recent_browser_checks_reflects_manual_and_linked_resolution(self):
+        ledger = {
+            'schema_version': 1,
+            'items': {
+                'Q20': {
+                    'origin': 'finish',
+                    'completion_id': 'Q20:1',
+                    'finished_at': '2026-12-27 18:00:00',
+                    'base_oid': None,
+                    'head_oid': None,
+                    'commits': [],
+                    'summary': 'Q20 画面修正',
+                    'next_check_seq': 4,
+                    'checks': [
+                        {
+                            'id': 'C1',
+                            'fingerprint': 'fp1',
+                            'completion_id': 'Q20:1',
+                            'kind': 'manual_check',
+                            'source': 'state:CHECK',
+                            'hearing_ids': [],
+                            'text': 'CHECK: 画面確認',
+                            'state': 'resolved',
+                            'linked_item': None,
+                            'note': 'スクショ6枚を監督が目視して問題なし',
+                            'created_at': '2026-12-27 18:00:00',
+                            'resolved_at': '2026-12-27 18:10:00',
+                            'resolved_by': 'manual',
+                            'evidence': {
+                                'kind': 'browser_check',
+                                'run_id': '20261227T130000Z-11111111',
+                                'verdict': 'error',
+                                'summary': 'Claude 出力に構造化 JSON が含まれていない',
+                                'checked_at': '2026-12-27 18:05:00',
+                                'screenshots': ['intents/browser-checks/Q20.C1.20261227T130000Z-11111111-1.png'],
+                            },
+                        },
+                        {
+                            'id': 'C2',
+                            'fingerprint': 'fp2',
+                            'completion_id': 'Q20:1',
+                            'kind': 'browser_bug',
+                            'source': 'browser_check:C1',
+                            'hearing_ids': [],
+                            'text': '[不具合] 緑枠が付く',
+                            'state': 'resolved',
+                            'linked_item': 'Q21',
+                            'note': '緑枠を修正',
+                            'created_at': '2026-12-27 18:05:00',
+                            'resolved_at': '2026-12-27 18:20:00',
+                            'resolved_by': 'Q21',
+                            'evidence': {
+                                'kind': 'browser_check',
+                                'run_id': '20261227T130000Z-11111111',
+                                'verdict': 'needs_fix',
+                                'summary': '不具合あり',
+                                'checked_at': '2026-12-27 18:05:00',
+                                'screenshots': ['intents/browser-checks/Q20.C1.20261227T130000Z-11111111-1.png'],
+                            },
+                        },
+                    ],
+                }
+            },
+        }
+        (self.proj / 'done-status.json').write_text(json.dumps(ledger, ensure_ascii=False), encoding='utf-8')
+        view = dsv.build_view(self.proj)
+        rec_by_cid = {r['check_id']: r for r in view['recent_browser_checks']}
+        # C1: manual 解消 -> 緑バッジ + 手動解消理由 + note 優先
+        self.assertEqual(rec_by_cid['C1']['badge_cls'], 'ok')
+        self.assertIn('手動確認で解消', rec_by_cid['C1']['badge_label'])
+        self.assertEqual(rec_by_cid['C1']['summary'], 'スクショ6枚を監督が目視して問題なし')
+        self.assertEqual(len(rec_by_cid['C1']['screenshots']), 1)
+        # C2: Q21 で連鎖解消 -> 緑バッジ + Q21 で修正解消 + 重複スクショ省略
+        self.assertEqual(rec_by_cid['C2']['badge_cls'], 'ok')
+        self.assertEqual(rec_by_cid['C2']['badge_label'], 'Q21 で修正解消')
+        self.assertEqual(rec_by_cid['C2']['summary'], '緑枠を修正')
+        self.assertEqual(rec_by_cid['C2']['screenshots'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

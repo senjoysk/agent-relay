@@ -861,22 +861,58 @@ def build_view(relay_dir):
         parts.append(f'運用タスク {counts["tasks"]}件{t_tail}')
 
     recent_browser_checks = []
+    seen_primary_runs = set()
     for entry in all_items:
         for c in entry.get('checks') or []:
             ev = c.get('evidence')
             if c.get('state') == 'resolved' and isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+                if c.get('kind') != 'browser_bug' and ev.get('run_id'):
+                    seen_primary_runs.add((entry['id'], ev['run_id']))
+
+    for entry in all_items:
+        for c in entry.get('checks') or []:
+            ev = c.get('evidence')
+            if c.get('state') == 'resolved' and isinstance(ev, dict) and ev.get('kind') == 'browser_check':
+                by = c.get('resolved_by') or 'manual'
+                ev_verdict = ev.get('verdict') or 'ok'
+                raw_lbl = ev.get('badge_label') or ev_verdict
+                if by == 'browser_check' and ev_verdict == 'ok':
+                    r_cls = 'ok'
+                    r_lbl = 'ブラウザOK'
+                    r_summary = ev.get('summary') or c.get('note') or ''
+                elif QID_RE.match(by):
+                    r_cls = 'ok'
+                    r_lbl = f'{by} で修正解消'
+                    r_summary = c.get('note') or ev.get('summary') or ''
+                elif by == 'manual':
+                    r_cls = 'ok'
+                    if ev_verdict == 'ok':
+                        r_lbl = 'ブラウザOK（手動解消）'
+                    else:
+                        r_lbl = f'手動確認で解消（自動:{raw_lbl}）'
+                    r_summary = c.get('note') or ev.get('summary') or ''
+                else:
+                    r_cls = 'ok'
+                    r_lbl = f'解消済（{by}）'
+                    r_summary = c.get('note') or ev.get('summary') or ''
+
+                # 同一 run_id の元チェックが既に含まれている browser_bug は重複スクショを省略
+                shots = list(ev.get('screenshots') or [])
+                if c.get('kind') == 'browser_bug' and (entry['id'], ev.get('run_id')) in seen_primary_runs:
+                    shots = []
+
                 recent_browser_checks.append({
                     'item_id': entry['id'],
                     'full_line': entry.get('full_line') or entry['id'],
                     'check_id': c['id'],
                     'display_text': c.get('display_text') or '',
-                    'verdict': ev.get('verdict') or 'ok',
-                    'badge_cls': ev.get('badge_cls') or 'ok',
-                    'badge_label': ev.get('badge_label') or 'ブラウザOK',
-                    'checked_at': ev.get('checked_at') or c.get('resolved_at') or '',
-                    'resolved_by': c.get('resolved_by') or '',
-                    'summary': ev.get('summary') or c.get('note') or '',
-                    'screenshots': list(ev.get('screenshots') or []),
+                    'verdict': ev_verdict,
+                    'badge_cls': r_cls,
+                    'badge_label': r_lbl,
+                    'checked_at': c.get('resolved_at') or ev.get('checked_at') or '',
+                    'resolved_by': by,
+                    'summary': r_summary,
+                    'screenshots': shots,
                 })
     recent_browser_checks.sort(key=lambda r: (r.get('checked_at') or '', r.get('item_id') or '', r.get('check_id') or ''), reverse=True)
     recent_browser_checks = recent_browser_checks[:RECENT_BROWSER_CHECKS_LIMIT]

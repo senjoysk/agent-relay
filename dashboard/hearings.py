@@ -9,10 +9,20 @@ from pathlib import Path
 import re
 import tempfile
 
+import queue_view
+
 CACHE_SCHEMA_VERSION = 1
 CACHE_FILENAME = 'hearings-cache.json'
 TEXT_MAX_LEN = 160
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
+HEARING_REF_RE = re.compile(r'(?<![A-Za-z0-9_])#(\d+)\b')
+QUEUE_STATE_META = {
+    'provisional': (0, '仮完了', 'mid'),
+    'publish_pending': (1, '公開待ち', 'ok'),
+    'stopped': (2, '止めた', 'ng'),
+    'todo': (3, '次にやる', 'excl'),
+    'done': (4, '済', 'out'),
+}
 
 
 def _clean_text(text, max_len=TEXT_MAX_LEN):
@@ -312,7 +322,70 @@ def refresh_hearings_cache(relay_dir, repo, cfg=None):
     return read_hearings_cache(relay_path)
 
 
-def render(repo, config, related_by_hearing=None):
+def extract_queue_links_by_hearing(nxt, stopped, done, done_view=None):
+    """queue.md の全セクション（次にやる・止めたもの・済んだもの）と done-status の関連項目から、
+    {hearing_int_id: [{'id': Qnn, 'state': ..., 'label': ..., 'cls': ..., 'full': ...}, ...]} を構築する。"""
+    dv = done_view if isinstance(done_view, dict) else {}
+    prov_ids = {it['id'] for it in (dv.get('items') or []) if isinstance(it, dict) and it.get('id')}
+    pub_ids = {it['id'] for it in (dv.get('publish_pending_items') or []) if isinstance(it, dict) and it.get('id')}
+    full_map = queue_view.item_lines_by_id(nxt or [], done or [], stopped or [])
+
+    by_num = {}
+
+    def _add(num, qid, state, full_line):
+        if not qid:
+            return
+        rank, lbl, cls = QUEUE_STATE_META.get(state, (9, state, 'out'))
+        cur = by_num.setdefault(num, {})
+        prev = cur.get(qid)
+        if prev is None or rank < prev['rank']:
+            cur[qid] = {
+                'id': qid,
+                'state': state,
+                'label': lbl,
+                'cls': cls,
+                'rank': rank,
+                'full': full_line or full_map.get(qid) or qid,
+            }
+
+    for section_state, lines in (('todo', nxt or []), ('stopped', stopped or []), ('done', done or [])):
+        for raw in lines:
+            cleaned = str(raw).strip()
+            if cleaned.startswith('- '):
+                cleaned = cleaned[2:].strip()
+            qid = queue_view.item_id_of(cleaned)
+            if not qid:
+                continue
+            eff_state = section_state
+            if qid in prov_ids:
+                eff_state = 'provisional'
+            elif qid in pub_ids:
+                eff_state = 'publish_pending'
+            full_line = full_map.get(qid) or cleaned
+            for m in HEARING_REF_RE.finditer(cleaned):
+                num = int(m.group(1))
+                if num > 0:
+                    _add(num, qid, eff_state, full_line)
+
+    for k, qids in (dv.get('related_by_hearing') or {}).items():
+        try:
+            num = int(k)
+        except (TypeError, ValueError):
+            continue
+        for qid in (qids or []):
+            _add(num, qid, 'provisional', full_map.get(qid) or qid)
+
+    out = {}
+    for num, qmap in by_num.items():
+        rows = sorted(
+            qmap.values(),
+            key=lambda x: (x['rank'], -(int(x['id'][1:]) if re.fullmatch(r'Q\d+', x['id']) else 0), x['id']),
+        )
+        out[num] = rows
+    return out
+
+
+def render(repo, config, related_by_hearing=None, queue_links_by_hearing=None):
     if not config:
         return ''
     title = '<h2 id="hearings">ヒアリングと仮決め</h2>'
@@ -330,7 +403,21 @@ def render(repo, config, related_by_hearing=None):
     rows.sort(key=lambda r: (r['priority'] or '不明', -r['number']))
     states = Counter(r['state'] for r in rows)
     counts = '　'.join(f'{escape(k)} {v}件' for k, v in states.items())
+    rel_map = related_by_hearing or {}
+    qlink_map = queue_links_by_hearing or {}
+
+    def _links_for(num):
+        if num in qlink_map:
+            return qlink_map[num]
+        if str(num) in qlink_map:
+            return qlink_map[str(num)]
+        fallback_ids = rel_map.get(num) or rel_map.get(str(num)) or []
+        return [{'id': qid, 'state': 'provisional', 'label': '仮完了', 'cls': 'mid', 'full': qid} for qid in fallback_ids]
+
+    linked_row_count = sum(1 for r in rows if _links_for(r['number']))
     cards = [('未決', len(rows)), ('うち仮決めあり', sum(r['provisional'] for r in rows))]
+    if linked_row_count:
+        cards.append(('関連キューあり', linked_row_count))
     if aliases:
         mine = [r for r in rows if r['mine']]
         cards.extend([('自分宛て（共同含む）', len(mine)),
@@ -347,22 +434,34 @@ def render(repo, config, related_by_hearing=None):
     filters += select('priority', '優先度', [(k, f'優先度{k}（{n}件）') for k, n in sorted(priorities.items())])
     filters += select('state', '状態', [(k, k) for k in states])
     filters += select('plan', '仮決め', [('yes', '仮決めあり'), ('no', '仮決め記載なし')])
-    rel_map = related_by_hearing or {}
+    if linked_row_count:
+        filters += select('hasQueue', '関連キュー', [('yes', f'関連キューあり（{linked_row_count}件）'), ('no', '関連キューなし')])
     items = []
     for r in rows:
         priority = escape(r['priority'] or '不明')
         state = escape(r['state'])
         plan = '<span class="t mid">仮決めあり</span>' if r['provisional'] else ''
-        rel_ids = rel_map.get(r['number']) or rel_map.get(str(r['number'])) or []
+        qlinks = _links_for(r['number'])
+        has_q = 'yes' if qlinks else 'no'
+        rel_ids_text = '・'.join(x['id'] for x in qlinks[:6]) + (f' ほか{len(qlinks) - 6}件' if len(qlinks) > 6 else '')
         rel_html = (
-            ' <span class="t dep">関連：' + escape('・'.join(rel_ids)) + '</span>'
-            if rel_ids else ''
+            ' <span class="t dep">関連：' + escape(rel_ids_text) + '</span>'
+            if qlinks else ''
         )
+        qlinks_detail = ''
+        if qlinks:
+            qlis = ''.join(
+                f'<li><span class="t {escape(x["cls"])}">{escape(x["label"])}</span> '
+                f'{queue_view.render_qid_link(x["id"], x["full"])} '
+                f'<small>{escape(x["full"][len(x["id"]):].strip()[:120])}</small></li>'
+                for x in qlinks
+            )
+            qlinks_detail = f'<div class="h-qlinks"><b>関連キュー（{len(qlinks)}件）</b><ul>{qlis}</ul></div>'
         items.append(f'''<details data-who="{'mine' if r['mine'] else 'others'}" data-priority="{priority}"
- data-state="{state}" data-plan="{'yes' if plan else 'no'}">
+ data-state="{state}" data-plan="{'yes' if plan else 'no'}" data-has-queue="{has_q}">
 <summary><strong>#{r['number']}</strong> <span class="t excl">優先度{priority}</span> {state} {plan}{rel_html} · {escape(r['person'])}
 <span class="question">{escape(r['question'])}</span></summary>
-<div><b>回答・メモ</b><br>{escape(r['note']) or '記載なし'}</div></details>''')
+<div><b>回答・メモ</b><br>{escape(r['note']) or '記載なし'}{qlinks_detail}</div></details>''')
     return title + f'''<section id="questions"><div class="k">{stats}</div>
 <p>{counts}<br><small>質問表の回答済・不要を除く。回答・メモに「暫定案」「【仮」のある項目を仮決めとして集計。</small></p>
 <details class="all-questions"><summary>未決の全{len(rows)}件を見る　{' ／ '.join(f'優先度{escape(k)} {n}件' for k, n in sorted(priorities.items()))}</summary>
@@ -382,6 +481,9 @@ CSS = """
 #questions .question {display:block;color:#1f2328;margin:4px 0 0 16px}
 #questions details:not([open]) .question {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #questions details div {margin-left:16px;background:#f6f8fa;padding:10px}
+#questions .h-qlinks {margin-top:8px;padding-top:6px;border-top:1px dashed #d0d7de}
+#questions .h-qlinks ul {margin:4px 0 0;padding-left:18px}
+#questions .h-qlinks li {margin:3px 0;font-size:12px}
 """
 
 SCRIPT = """

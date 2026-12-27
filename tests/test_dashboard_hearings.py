@@ -50,3 +50,34 @@ class HearingTest(unittest.TestCase):
         self.assertIn('集計できません', hearings.render(self.repo, self.config))
         self.file.write_text(HEADER + row)
         self.assertIn('未決の質問はありません', hearings.render(self.repo, self.config))
+
+    def test_queue_links_by_hearing_renders_clickable_qids_and_filter(self):
+        self.file.write_text(
+            HEADER
+            + '| 10 | 権限の範囲 | 担当者 | A | 未回答 | 暫定案：管理者のみ |\n'
+            + '| 20 | 関連なし質問 | 担当者 | B | 未回答 | |\n',
+            encoding='utf-8',
+        )
+        qlinks = hearings.extract_queue_links_by_hearing(
+            nxt=['- Q12 #10 の権限チェックを実装する'],
+            stopped=['- Q11 #10 の仕様待ちで保留'],
+            done=['- Q09 #10 の仮実装を完了'],
+            done_view={
+                'items': [{'id': 'Q09'}],
+                'publish_pending_items': [],
+                'related_by_hearing': {'10': ['Q09']},
+            },
+        )
+        self.assertEqual([x['id'] for x in qlinks[10]], ['Q09', 'Q11', 'Q12'])
+        self.assertEqual([x['label'] for x in qlinks[10]], ['仮完了', '止めた', '次にやる'])
+        page = hearings.render(self.repo, self.config, queue_links_by_hearing=qlinks)
+        self.assertIn('関連：Q09・Q11・Q12', page)
+        self.assertIn('関連キュー（3件）', page)
+        self.assertIn('class="qid"', page)
+        self.assertIn('data-key="hasQueue"', page)
+        self.assertIn('data-has-queue="yes"', page)
+        self.assertIn('data-has-queue="no"', page)
+
+
+if __name__ == '__main__':
+    unittest.main()
