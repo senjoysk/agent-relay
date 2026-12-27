@@ -389,6 +389,13 @@ refresh_dashboard() {
   return 0
 }
 
+# ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるとき、done-status 更新時に呼ぶ。軽い（会話の記録は読まない）
+refresh_now() {
+  [ -f "$DIR/dashboard.json" ] || return 0
+  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" --repo "$REPO" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
+  return 0
+}
+
 # キューの変化の通知を裏で出す（記録は queue.md を書いた relay-ops がロックの中で済ませている。ロックを放してから呼ぶ）。
 # 続いた変更を10秒まとめるので、終わりを待たない。出すものがなければすぐ終わる。待つのは案件ごとに1つだけ
 queue_flush() {
@@ -588,8 +595,12 @@ case "${1:-}" in
         with_lock "$DIR/lock" "$DONE" "$ds_sub" "$DIR" "$@"
         rc=$?
         if [ "$rc" -eq 0 ]; then
-          refresh_dashboard
-          refresh_now
+          local is_dry=0 a
+          for a in "$@"; do [ "$a" = "--dry-run" ] && is_dry=1; done
+          if [ "$is_dry" -eq 0 ]; then
+            refresh_dashboard
+            refresh_now
+          fi
         fi
         exit "$rc" ;;
       review)
@@ -2619,13 +2630,6 @@ append_usage_locked() {
     cat "$lane_dir/review_warn" >> "$DIR/usage.tsv"
     rm -f "$lane_dir/review_warn"
   fi
-}
-
-# ダッシュボードの「いま」（dashboard-now.js）を書く。取りまとめが待つたびと止まるときに呼ぶ。軽い（会話の記録は読まない）
-refresh_now() {
-  [ -f "$DIR/dashboard.json" ] || return 0
-  ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null; python3 "$SCRIPT_DIR/../dashboard/now.py" "$NAME" --repo "$REPO" >/dev/null 2>"$DIR/dashboard-now.err" && rm -f "$DIR/dashboard-now.err" ) </dev/null &!
-  return 0
 }
 
 finish_and_upkeep_locked() {
