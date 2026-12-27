@@ -706,7 +706,7 @@ def trigger_refresh_now(norm_home, project):
         return
     env = dict(os.environ, AGENT_RELAY_HOME=norm_home)
     cmd = [sys.executable, str(DASHBOARD_NOW_PY), project]
-    cfg = load_project_config(proj_dir)
+    cfg, _ = load_project_config(proj_dir)
     if cfg and cfg.get("repo"):
         cmd.extend(["--repo", cfg["repo"]])
     try:
