@@ -8,6 +8,7 @@ LANE_ROOT="${REPO}-lanes" # worktree の親フォルダ
 # 注意：フォルダを symlink するときは git がファイル扱いするため、.git/info/exclude に末尾の / なしで足す（例：foo/ ではなく foo）
 LANE_LINK=""
 LANE_SETUP=""           # worktree を作ったとき1回だけ流すコマンド
+# MERGE_BRANCH=main     # レーンの作成元・取り込み先のローカルブランチ名（既定 main。環境変数で上書き可。事前に作成しておく）
 # legacy は全失敗を1回再試行。transient は一時障害だけを終了値75に変換する
 # ラッパーと組み合わせる。ビルド・テスト・原因不明の失敗は1に変換する。
 VERIFY_RETRY=legacy
@@ -41,5 +42,8 @@ QUEUE_ADVICE=0          # 1 で、必要なときだけ Claude を読むだけ�
 # QUEUE_ADVICE_ADD_COUNT=5   # 10分の間にこの件数以上足されたら呼ぶ
 # QUEUE_ADVICE_TIMEOUT=900   # 1回の時間切れ（秒）
 # QUEUE_ADVICE_MODEL=opus    # 呼ぶモデル
+# QUEUE_ADVICE_AUTO_APPLY=0  # 1 で安全条件を満たす案を最大1件自動反映（既定 0）
+# QUEUE_ADVICE_AUTO_APPLY_KINDS=reorder,exclusive  # 自動反映の対象種類（reorder・exclusive のみ）
+# QUEUE_ADVICE_MAX_OVERTAKEN=3                     # 仕切り追い越しの延べ件数上限（0 以上の整数）
 MEMORY_INDEX=""         # 毎回読み込まれる memory の索引（例 ~/.claude/projects/<repo の名前>/memory/MEMORY.md）。区切りのたびに引き継ぎの行を新しい5件だけ残す
 INVENTORY_EVERY=40      # この区切りの数ごとに「memory の棚卸し」の項目を queue の一番上に足す（0 で足さない）

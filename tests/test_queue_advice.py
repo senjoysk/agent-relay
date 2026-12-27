@@ -4,6 +4,7 @@
 python3 tests/test_queue_advice.py で流す。
 """
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -23,9 +24,10 @@ import clean_env  # noqa: E402,F401  （親の agent-relay の環境変数を外
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from test_barrier_notice import RELAY, STUB_CLAUDE, init_repo  # noqa: E402  （AGENT_RELAY_* の環境変数もここで外れる）
+from test_barrier_notice import RELAY, STUB_CLAUDE, init_repo, run_git  # noqa: E402  （AGENT_RELAY_* の環境変数もここで外れる）
 import now as relay_now  # noqa: E402
 import queue_advice as relay_queue_advice  # noqa: E402
+import queue_events as relay_queue_events  # noqa: E402
 import serve as relay_serve  # noqa: E402
 
 ADVICE = ROOT / "bin" / "relay-advice"
@@ -1033,35 +1035,96 @@ class Panel(Base):
         ADV.append_call(self.d, self.rec(3))
         self.assertEqual([c["id"] for c in ADV.load_calls(self.d)], ["c1", "c3"])
 
+    def test_html_of_folds_after_five_rows(self):
+        def mk(n):
+            return {"key": f"c{n}", "head": f"回{n}", "sections": [{"t": "詳細", "x": [f"本文{n}"]}]}
+
+        zero = relay_queue_advice.html_of({"lines": ["まだ動いていない（0 回）"], "rows": []})
+        self.assertIn("まだ動いていない（0 回）", zero)
+        self.assertNotIn("<details", zero)
+
+        five = relay_queue_advice.html_of({"lines": ["状態"], "rows": [mk(i) for i in range(5)]})
+        self.assertEqual(five.count('<details data-key='), 5)
+        self.assertNotIn('class="fold-more"', five)
+
+        six = relay_queue_advice.html_of({"lines": ["状態"], "rows": [mk(i) for i in range(6)]})
+        head, tail = six.split('<details class="fold-more">', 1)
+        self.assertEqual(head.count('<details data-key='), 5)
+        self.assertIn('data-key="c0"', head)
+        self.assertIn('data-key="c4"', head)
+        self.assertNotIn('data-key="c5"', head)
+        self.assertNotIn("<details open", six)
+        self.assertTrue(tail.startswith('<summary>前の1件</summary><details data-key="c5">'), tail)
+        self.assertEqual(tail.count('<details data-key='), 1)
+
+        twenty = relay_queue_advice.html_of({"lines": ["状態"], "rows": [mk(i) for i in range(20)]})
+        head20, tail20 = twenty.split('<details class="fold-more">', 1)
+        self.assertEqual(head20.count('<details data-key='), 5)
+        self.assertTrue(tail20.startswith('<summary>前の15件</summary><details data-key="c5">'), tail20)
+        self.assertEqual(tail20.count('<details data-key='), 15)
+
     def test_page_renders_the_same_in_js_and_keeps_open_rows(self):
         self.wall()
         self.at(10)
         self.output(dict(NO_WALL, title='<b onclick="x">題</b>'))
         self.tick()
+        first = self.records()[0]
+        self.put_calls(first, *[self.rec(n, T + 700 + n * 60) for n in range(1, 20)])
         (self.d / "dashboard.json").write_text("{}", encoding="utf-8")
         r = subprocess.run([sys.executable, str(ROOT / "dashboard" / "build.py"), "p"], env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         page = (self.d / "dashboard.html").read_text(encoding="utf-8")
-        want = relay_queue_advice.html_of(self.panel())
+        panel = self.panel()
+        want = relay_queue_advice.html_of(panel)
+        self.assertIn('<details class="fold-more"><summary>前の15件</summary>', want)
         self.assertIn(want, page)
+        self.assertIn('details.fold-more>details{margin-left:14px}', page)
         self.assertNotIn("<b onclick", page)
+        fallback = relay_serve.render_fallback_project_html("p", relay_now.snapshot(str(self.d)))
+        self.assertIn(want, fallback)
+        self.assertIn('details.fold-more>details{margin-left:14px}', fallback)
         node = shutil.which("node")
         if not node:
             self.skipTest("node がない")
         esc = page[page.index("function esc("):].split("\n", 1)[0]
-        fn = page[page.index("let _adviceSig"):page.index("function loadNow()")]
+        fn = page[page.index("let _adviceSig"):page.index("let _doneSig")]
         js = esc + "\n" + fn + """
-const rows=[]; const el={_h:'',set innerHTML(v){this._h=v; this.n=(this.n||0)+1; rows.length=0;
-  for(const m of v.matchAll(/<details data-key="([^"]*)"/g)) rows.push({dataset:{key:m[1]},open:false})},
-  querySelectorAll(){return rows}};
-const document={getElementById:()=>el}; const q=JSON.parse(require('fs').readFileSync(0,'utf8'));
-renderAdvicePanel(q); rows[0].open=true; renderAdvicePanel(q); const n=el.n;
-q.lines.push('増えた'); const html=el._h; renderAdvicePanel(q);
-console.log(JSON.stringify({html,n,after:el.n,open:rows[0].open}));"""
-        r = subprocess.run([node, "-e", js], input=json.dumps(self.panel()), capture_output=True, text=True, timeout=30)
+let fold=null; const rows=[];
+const el={_h:'',n:0,
+  set innerHTML(v){
+    this._h=v; this.n++; rows.length=0;
+    fold=/<details class="fold-more">/.test(v)?{open:false}:null;
+    for(const m of v.matchAll(/<details data-key="([^"]*)"/g)) rows.push({dataset:{key:m[1]},open:false});
+  },
+  querySelector(s){return s==='details.fold-more'?fold:null;},
+  querySelectorAll(s){return s==='details[data-key]'?rows:[];}};
+const document={getElementById:id=>id==='queue-advice-panel'?el:null};
+const q=JSON.parse(require('fs').readFileSync(0,'utf8'));
+renderAdvicePanel(q);
+const html20=el._h;
+rows[0].open=true; rows[6].open=true; fold.open=true;
+renderAdvicePanel(q);
+const nSame=el.n;
+const q2={lines:[...q.lines,'増えた'],rows:q.rows};
+renderAdvicePanel(q2);
+const keepOpen={nAfter:el.n,r0:rows[0].open,r6:rows[6].open,fold:fold.open};
+fold.open=false;
+renderAdvicePanel({lines:[...q.lines,'もう1つ'],rows:q.rows});
+const keepClosed=fold.open;
+renderAdvicePanel({lines:q.lines,rows:q.rows.slice(0,5)});
+const five={html:el._h,hasFold:fold!==null,r0:rows[0].open};
+console.log(JSON.stringify({html20,nSame,keepOpen,keepClosed,five}));"""
+        r = subprocess.run([node, "-e", js], input=json.dumps(panel), capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
-        self.assertEqual(got, {"html": want, "n": 1, "after": 2, "open": True})
+        want5 = relay_queue_advice.html_of({"lines": panel["lines"], "rows": panel["rows"][:5]})
+        self.assertEqual(got, {
+            "html20": want,
+            "nSame": 1,
+            "keepOpen": {"nAfter": 2, "r0": True, "r6": True, "fold": True},
+            "keepClosed": False,
+            "five": {"html": want5, "hasFold": False, "r0": True},
+        })
 
 
 class Coordinator(Base):
@@ -1072,6 +1135,10 @@ class Coordinator(Base):
         self.env.update(POLL_INTERVAL="1", BACKOFF_SEC="1", MAX_FAILS="1")
         self.repo = self.base / "grepo"
         init_repo(self.repo)
+        (self.repo / "src.py").write_text("x = 1\n" * 10, encoding="utf-8")
+        (self.repo / "other.py").write_text("y = 1\n", encoding="utf-8")
+        run_git(self.repo, "add", "src.py", "other.py")
+        run_git(self.repo, "commit", "-m", "add sample files")
         (self.d / "config").write_text(f'REPO="{self.repo}"\nMODEL=sonnet\nLANES=2\n{extra}', encoding="utf-8")
         self.queue(todo)
         (self.sync / "hold_Q01").write_text("1", encoding="utf-8")
@@ -1151,6 +1218,199 @@ class Coordinator(Base):
                 self.assertFalse((self.d / "log" / "queue-advice").exists())
                 if "abc" in extra:
                     self.assertIn("QUEUE_ADVICE_IDLE_MIN", self.out())
+
+    def test_auto_apply_in_coordinator_and_bad_auto_settings(self):
+        clean_move = proposal(
+            "reorder",
+            [{"op": "move", "item": "Q701", "before": "Q653"}],
+            conflict={"result": "none", "detail": "Q01 と Q701 は別ファイル", "files": ["src.py", "other.py"]},
+        )
+        self.output(clean_move)
+        p = self.start(
+            extra="QUEUE_ADVICE=1\nQUEUE_ADVICE_IDLE_MIN=0\nQUEUE_ADVICE_AUTO_APPLY=1\n",
+            todo=("Q01 甲", "Q653 [排他:All] 乙", "Q701 丙"),
+        )
+        self.assertTrue(wait_for(lambda: (self.d / "log" / "queue-advice" / "decisions.jsonl").exists(), 20), self.out())
+        self.release()
+        self.assertEqual(p.wait(timeout=40), 0, self.out())
+        decs = json.loads(self.cli("queue-advice", "--json").stdout)["decisions"]
+        self.assertEqual([(r["status"], r["by"]) for r in decs], [("accepted", "auto")])
+        evs = relay_queue_events.recent(str(self.d))["rows"]
+        self.assertTrue(any(r["by"] == "queue-advice（自動反映）" for r in evs), evs)
+
+        for bad in (
+            "QUEUE_ADVICE=1\nQUEUE_ADVICE_IDLE_MIN=0\nQUEUE_ADVICE_AUTO_APPLY=1\nQUEUE_ADVICE_MAX_OVERTAKEN=abc\n",
+            "QUEUE_ADVICE=1\nQUEUE_ADVICE_IDLE_MIN=0\nQUEUE_ADVICE_AUTO_APPLY=1\nQUEUE_ADVICE_AUTO_APPLY_KINDS=merge\n",
+        ):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.output(clean_move)
+                p = self.start(extra=bad, todo=("Q01 甲", "Q653 [排他:All] 乙", "Q701 丙"))
+                self.assertTrue(wait_for(lambda: (self.d / "log" / "queue-advice" / "proposals.json").exists(), 20), self.out())
+                self.release()
+                self.assertEqual(p.wait(timeout=40), 0, self.out())
+                self.assertFalse((self.d / "log" / "queue-advice" / "decisions.jsonl").exists())
+                self.assertIn("自動反映は使わない", self.out())
+
+
+class AutoApply(Base):
+    """安全条件を満たす案だけの自動反映（QUEUE_ADVICE_AUTO_APPLY=1）。"""
+
+    CLEAN_CONFLICT = {"result": "none", "detail": "Q1 と重ならない", "files": ["src.py", "other.py"]}
+    WALL3 = ["Q1 実行中", "Q5 [排他:All] 仕切り", "Q7 甲"]
+
+    def setUp(self):
+        super().setUp()
+        patch = unittest.mock.patch.dict(os.environ, AGENT_RELAY_CLOCK_FILE=str(self.clock))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def wall3(self, todo=None):
+        self.wall(self.WALL3 if todo is None else todo)
+
+    def move_p(self, item="Q7", before="Q5", conflict=None):
+        return proposal("reorder", [{"op": "move", "item": item, "before": before}],
+                        conflict=self.CLEAN_CONFLICT if conflict is None else conflict)
+
+    def excl_p(self, item="Q5", line="Q5 仕切り", conflict=None):
+        return proposal("exclusive", [rep(item, line)],
+                        conflict=self.CLEAN_CONFLICT if conflict is None else conflict)
+
+    def test_off_by_default_does_not_edit_queue(self):
+        self.wall3()
+        before = (self.d / "queue.md").read_text(encoding="utf-8")
+        self.at(10)
+        self.output(self.move_p())
+        self.tick()
+        self.assertEqual((self.d / "queue.md").read_text(encoding="utf-8"), before)
+        self.assertEqual(json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))[0]["status"], "open")
+
+    def test_reorder_and_exclusive_auto_apply_and_record_everything(self):
+        self.wall3()
+        self.at(10)
+        self.output(self.move_p())
+        out = self.tick("--auto-apply")
+        self.assertIn("自動反映した（P1", out)
+        after = (self.d / "queue.md").read_text(encoding="utf-8")
+        self.assertLess(after.index("- Q7 甲"), after.index("- Q5 [排他:All] 仕切り"))
+
+        data = json.loads(self.cli("queue-advice", "--json").stdout)
+        self.assertEqual(data["proposals"][0]["status"], "accepted")
+        self.assertEqual([(d["id"], d["status"], d["by"]) for d in data["decisions"]], [("P1", "accepted", "auto")])
+        self.assertEqual(data["calls"][0]["auto_applied"], ["P1"])
+
+        ev_lines = [json.loads(l) for l in (self.d / "log" / "queue-events" / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(ev_lines), 1)
+        self.assertEqual((ev_lines[0]["by"], ev_lines[0]["send"], ev_lines[0]["reordered"]), ("advice", False, True))
+        ev_rows = relay_queue_events.recent(str(self.d))["rows"]
+        self.assertEqual(ev_rows[0]["by"], "queue-advice（自動反映）")
+
+        panel = relay_queue_advice.view_of(str(self.d))["panel"]
+        self.assertIn("未判断の提案：0 件", "\n".join(panel["lines"]))
+        self.assertIn("自動反映：P1", panel["rows"][0]["head"])
+        body = "\n".join("\n".join(s["x"]) for s in panel["rows"][0]["sections"])
+        self.assertIn("採用（自動反映）", body)
+        shown = self.cli("queue-advice", "show", "P1").stdout
+        self.assertIn("自動反映で queue.md に適用済み", shown)
+
+        # exclusive も自動反映できる
+        self.setUp()
+        self.wall3()
+        self.at(10)
+        self.output(self.excl_p())
+        self.tick("--auto-apply")
+        after2 = (self.d / "queue.md").read_text(encoding="utf-8")
+        self.assertIn("- Q5 仕切り\n", after2)
+        self.assertNotIn("[排他:All]", after2)
+        ev_rows2 = relay_queue_events.recent(str(self.d))["rows"]
+        self.assertEqual(ev_rows2[0]["by"], "queue-advice（自動反映）")
+
+    def test_guards_keep_proposal_open_with_skip_reason(self):
+        cases = [
+            ("unknown_conflict", self.WALL3, self.move_p(conflict={"result": "unknown", "detail": "不明", "files": ["src.py"]}), [], "重なりが「なし」でない"),
+            ("kind_disallowed", self.WALL3, self.excl_p(), ["--auto-apply-kinds", "reorder"], "対象外の種類"),
+            ("overtaken_limit", self.WALL3, self.move_p(), ["--max-overtaken", "0"], "追い越しが上限を超えている"),
+            ("approve_barrier", ["Q1 実行中", "Q5 [要承認] 設計確認", "Q7 甲"], self.move_p(), [], "要承認の項目を追い越す"),
+        ]
+        for label, todo, prop, extra, want_reason in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                self.wall3(todo)
+                before = (self.d / "queue.md").read_text(encoding="utf-8")
+                self.at(10)
+                self.output(prop)
+                self.tick("--auto-apply", *extra)
+                self.assertEqual((self.d / "queue.md").read_text(encoding="utf-8"), before)
+                props = json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))
+                self.assertEqual(props[0]["status"], "open")
+                self.assertIn(want_reason, props[0]["auto_skip"])
+                panel = relay_queue_advice.view_of(str(self.d))["panel"]
+                body = "\n".join("\n".join(s["x"]) for s in panel["rows"][0]["sections"])
+                self.assertIn(want_reason, body)
+
+    def test_merge_is_never_auto_applied(self):
+        self.wall(["Q1 実行中", "Q5 [排他:All] 仕切り", "Q7 甲", "Q8 乙"])
+        before = (self.d / "queue.md").read_text(encoding="utf-8")
+        self.at(10)
+        merge_p = proposal(
+            "merge",
+            [rep("Q7", "Q7 甲と乙"), {"op": "remove", "item": "Q8"}],
+            conflict=self.CLEAN_CONFLICT,
+        )
+        self.output(merge_p)
+        self.tick("--auto-apply")
+        self.assertEqual((self.d / "queue.md").read_text(encoding="utf-8"), before)
+        props = json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))
+        self.assertEqual(props[0]["status"], "open")
+        self.assertIn("対象外の種類", props[0]["auto_skip"])
+
+    def test_queue_edit_file_blocks_auto_apply(self):
+        self.wall3()
+        before = (self.d / "queue.md").read_text(encoding="utf-8")
+        (self.d / "queue.md.edit").write_text(before, encoding="utf-8")
+        self.at(10)
+        self.output(self.move_p())
+        self.tick("--auto-apply")
+        self.assertEqual((self.d / "queue.md").read_text(encoding="utf-8"), before)
+        props = json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))
+        self.assertEqual(props[0]["status"], "open")
+        self.assertIn("queue.md.edit", props[0]["auto_skip"])
+
+    def test_project_lock_contention_skips_auto_apply_safely(self):
+        self.wall3()
+        before = (self.d / "queue.md").read_text(encoding="utf-8")
+        self.at(10)
+        self.output(self.move_p())
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys, time; f=open(sys.argv[1],'a'); fcntl.lockf(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(10)",
+             str(self.d / "lock")],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            self.tick("--auto-apply")
+        finally:
+            holder.terminate()
+            holder.wait(timeout=10)
+            holder.stdout.close()
+        self.assertEqual((self.d / "queue.md").read_text(encoding="utf-8"), before)
+        props = json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))
+        self.assertEqual(props[0]["status"], "open")
+        self.assertIn("ロックを取れなかった", props[0]["auto_skip"])
+
+    def test_at_most_one_proposal_auto_applied_per_call(self):
+        self.wall3()
+        self.at(10)
+        self.output(self.move_p(), self.excl_p())
+        out = self.tick("--auto-apply")
+        self.assertIn("自動反映した（P1）", out)
+        self.assertIn("未判断の提案が 1 件", out)
+        props = json.loads((self.d / "log" / "queue-advice" / "proposals.json").read_text(encoding="utf-8"))
+        self.assertEqual([p["status"] for p in props], ["accepted", "open"])
+        self.assertIn("1件まで", props[1]["auto_skip"])
+        panel = relay_queue_advice.view_of(str(self.d))["panel"]
+        self.assertIn("自動反映・提案あり", panel["rows"][0]["head"])
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ TAIL_BYTES = 256 << 10
 LIMIT = 20
 VISIBLE = 5
 MAX_NUMBERS = 10
-BY = {'edit': 'queue-edit', 'optimize': 'queue-optimize', 'finish': '区切りの後始末', 'upkeep': 'memory の棚卸し', 'unknown': '変更元不明'}
+BY = {'edit': 'queue-edit', 'optimize': 'queue-optimize', 'finish': '区切りの後始末', 'upkeep': 'memory の棚卸し', 'advice': 'queue-advice（自動反映）', 'unknown': '変更元不明'}
 
 
 def _load():

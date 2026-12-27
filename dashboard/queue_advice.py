@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 ADVICE = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'bin', 'relay-advice')
+VISIBLE = 5
 
 
 def view_of(relay_dir):
@@ -34,7 +35,14 @@ def html_of(panel):
 
     def ul(xs):
         return '<ul>' + ''.join(f'<li>{e(x)}</li>' for x in xs) + '</ul>'
-    return ul(panel['lines']) + ''.join(
-        f'<details data-key="{e(r["key"])}"><summary>{e(r["head"])}</summary>'
-        + ''.join(f'<b>{e(s["t"])}</b>{ul(s["x"])}' for s in r['sections']) + '</details>'
-        for r in panel['rows'])
+
+    def row(r):
+        return (f'<details data-key="{e(r["key"])}"><summary>{e(r["head"])}</summary>'
+                + ''.join(f'<b>{e(s["t"])}</b>{ul(s["x"])}' for s in r['sections']) + '</details>')
+
+    rows = panel['rows']
+    head = ''.join(row(r) for r in rows[:VISIBLE])
+    rest = rows[VISIBLE:]
+    tail = (f'<details class="fold-more"><summary>前の{len(rest)}件</summary>'
+            f'{"".join(row(r) for r in rest)}</details>') if rest else ''
+    return ul(panel['lines']) + head + tail

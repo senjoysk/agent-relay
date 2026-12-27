@@ -36,6 +36,7 @@
 #                           LANE_SETUP=（worktree を作ったとき1回流すコマンド）・
 #                           VERIFY_CMD=（rebase 後にレーンで流す検証コマンド。CHANGED を環境変数で渡す）・
 #                           VERIFY_ALWAYS=（1 で、rebase しなかったときも取り込みの前に必ず VERIFY_CMD を流す。既定は空＝流さない）・
+#                           MERGE_BRANCH=（レーンの作成元・取り込み先のローカルブランチ名。既定 main。環境変数で上書き可）・
 #                           EXCLUSIVE_GROUPS=（[排他:名前] に使える名前の一覧。空白区切り。例："マイグレーション 画面の枠"）・
 #                           COUNTERS=（払い出す番号の名前。例："hear"）・COUNTER_<名>_MAX=・COUNTER_<名>_TAKE=3・
 #                           CODE_PATHS=（ここが変わったのにレビューのエージェントを呼ばなければ止める）・
@@ -48,6 +49,8 @@
 #                           REVIEW_PROMPT_FILE=・REVIEW_TIMEOUT=（無進捗秒。既定 600）・
 #                           QUEUE_ADVICE=（1 で、必要なときだけ Claude に queue の直し方を提案させる。既定 0）・QUEUE_ADVICE_IDLE_MIN=（既定 10 分）・
 #                           QUEUE_ADVICE_ADD_COUNT=（既定 5 件）・QUEUE_ADVICE_TIMEOUT=（既定 900 秒）・QUEUE_ADVICE_MODEL=（既定 opus）・
+#                           QUEUE_ADVICE_AUTO_APPLY=（1 で安全条件を満たす案を最大1件自動反映。既定 0）・
+#                           QUEUE_ADVICE_AUTO_APPLY_KINDS=（自動反映の対象種類。既定 reorder,exclusive）・QUEUE_ADVICE_MAX_OVERTAKEN=（仕切り追い越し上限。既定 3）・
 #                           QUEUE_NOTIFY=（0 で、キューの通常の変更の通知を出さない。既定 1。承認待ち・保留が増えた通知は止めない）・
 #                           MEMORY_INDEX=（毎回読み込まれる memory の索引。区切りのたびに引き継ぎの行を HANDOFF_KEEP 件（既定5）だけ残す。
 #                           HANDOFF_MARK= は引き継ぎの行の目印、既定 "(project_handoff_"）・
@@ -309,6 +312,7 @@ HAS_ENV_BROWSER_CHECK_IDLE_TIMEOUT="${BROWSER_CHECK_IDLE_TIMEOUT+1}"; ENV_BROWSE
 HAS_ENV_BROWSER_CHECK_MAX_WALL_SEC="${BROWSER_CHECK_MAX_WALL_SEC+1}"; ENV_BROWSER_CHECK_MAX_WALL_SEC="${BROWSER_CHECK_MAX_WALL_SEC:-}"
 HAS_ENV_BROWSER_CHECK_CHROME_PATH="${BROWSER_CHECK_CHROME_PATH+1}"; ENV_BROWSER_CHECK_CHROME_PATH="${BROWSER_CHECK_CHROME_PATH:-}"
 HAS_ENV_BROWSER_CHECK_PLAYWRIGHT_DIR="${BROWSER_CHECK_PLAYWRIGHT_DIR+1}"; ENV_BROWSER_CHECK_PLAYWRIGHT_DIR="${BROWSER_CHECK_PLAYWRIGHT_DIR:-}"
+HAS_ENV_MERGE_BRANCH="${MERGE_BRANCH+1}"; ENV_MERGE_BRANCH="${MERGE_BRANCH:-}"
 REPO=""; MODEL=opus; PERMISSION_MODE=auto; CODE_PATHS=""; FLOW_PATTERN=""
 REVIEW_MODEL=""; REVIEW_MAX_ROUNDS=""; MEMORY_INDEX=""; HANDOFF_KEEP=5; HANDOFF_MARK=""; INVENTORY_EVERY=0
 REVIEW_BACKEND="claude"; CODEX_MODEL="gpt-6.2-sol"; CODEX_EFFORT="medium"; REVIEW_MAX_FIX_CYCLES=2
@@ -327,12 +331,14 @@ BROWSER_CHECK_IDLE_TIMEOUT=180; BROWSER_CHECK_MAX_WALL_SEC=600
 BROWSER_CHECK_CHROME_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 BROWSER_CHECK_PLAYWRIGHT_DIR=""
 LANES=1; LANE_ROOT=""; LANE_LINK=""; LANE_SETUP=""; VERIFY_CMD=""; VERIFY_RETRY=legacy; VERIFY_ALWAYS=""
+MERGE_BRANCH="main"
 COUNTERS=""; Q_TAKE=3; EXCLUSIVE_GROUPS=""
 RELAY_CHECK_INPUT_ID_CMD="${RELAY_CHECK_INPUT_ID_CMD:-}"   # 案件が明示する入力ID生成コマンド（空なら relay-check run は何も走査しない）。relay-check run が前後で1回ずつ実行し、一致したときだけ input_id を記録
 RELAY_CHECK_LINT_REUSE="${RELAY_CHECK_LINT_REUSE:-}"   # 1 で relay-check run npm run lint の成功結果の再利用を許す（lint に副作用がなく、入力IDが完全な入力を表すと案件が保証するときだけ）
 RELAY_CHECK_HOOK="${RELAY_CHECK_HOOK:-0}"   # 1 で実装・修正の claude 起動に relay-check-hook（PreToolUse Bash）を足す。既定は無効
 QUEUE_NOTIFY=1
 QUEUE_ADVICE=0; QUEUE_ADVICE_IDLE_MIN=10; QUEUE_ADVICE_ADD_COUNT=5; QUEUE_ADVICE_TIMEOUT=900; QUEUE_ADVICE_MODEL=opus
+QUEUE_ADVICE_AUTO_APPLY=0; QUEUE_ADVICE_AUTO_APPLY_KINDS=reorder,exclusive; QUEUE_ADVICE_MAX_OVERTAKEN=3
 DONE_PROVISIONAL_DIFF_PATHS="${DONE_PROVISIONAL_DIFF_PATHS:-}"
 source "$DIR/config"
 if [ -n "$RELAY_CHECK_INPUT_ID_CMD" ]; then export RELAY_CHECK_INPUT_ID_CMD; fi   # config で明示されたときだけ relay-check run へ渡す
@@ -344,7 +350,7 @@ case "$VERIFY_RETRY" in
   *) echo "VERIFY_RETRY は legacy か transient を指定して" >&2; exit 2 ;;
 esac
 # VERIFY_ALWAYS の確認。取りまとめを始めるときだけ呼ぶ（設定を間違えても stop・status は使えるように、読み込みのときには止めない）。
-# 必ず検証する約束なのに流すものがないまま main に入れないよう、VERIFY_CMD が空なら始めない
+# 必ず検証する約束なのに流すものがないまま取り込み先に入れないよう、VERIFY_CMD が空なら始めない
 check_verify_always() {
   case "$VERIFY_ALWAYS" in
     ""|0) return 0 ;;
@@ -352,9 +358,28 @@ check_verify_always() {
     *) echo "VERIFY_ALWAYS は 1 か 0（空も可）を指定して：$VERIFY_ALWAYS" >&2; return 1 ;;
   esac
   [[ "$VERIFY_CMD" == *[^[:space:]]* ]] && return 0
-  echo "VERIFY_ALWAYS=1 なのに VERIFY_CMD が空なので始めない（検証なしで main に入るのを防ぐ）。$DIR/config に VERIFY_CMD を書くか、VERIFY_ALWAYS を外して" >&2
+  echo "VERIFY_ALWAYS=1 なのに VERIFY_CMD が空なので始めない（検証なしで ${MERGE_BRANCH} に入るのを防ぐ）。$DIR/config に VERIFY_CMD を書くか、VERIFY_ALWAYS を外して" >&2
   return 1
 }
+check_merge_branch() {
+  [ -n "$MERGE_BRANCH" ] || MERGE_BRANCH="main"
+  case "$MERGE_BRANCH" in
+    -*|refs/*|relay/lane*|relay/stopped/*|relay/leftover/*)
+      echo "MERGE_BRANCH に指定できないブランチ名：$MERGE_BRANCH" >&2
+      return 1 ;;
+  esac
+  if ! git check-ref-format --branch "$MERGE_BRANCH" >/dev/null 2>&1; then
+    echo "MERGE_BRANCH のブランチ名が不正：$MERGE_BRANCH" >&2
+    return 1
+  fi
+  if ! git -C "$REPO" show-ref --verify --quiet "refs/heads/$MERGE_BRANCH"; then
+    echo "MERGE_BRANCH で指定したブランチが REPO にない：$MERGE_BRANCH（先にローカルブランチを作成して）" >&2
+    return 1
+  fi
+  return 0
+}
+[ -n "$HAS_ENV_MERGE_BRANCH" ] && MERGE_BRANCH="$ENV_MERGE_BRANCH"
+[ -n "$MERGE_BRANCH" ] || MERGE_BRANCH="main"
 [ -n "$ENV_REVIEW_BACKEND" ] && REVIEW_BACKEND="$ENV_REVIEW_BACKEND"
 [ -n "$ENV_CODEX_MODEL" ] && CODEX_MODEL="$ENV_CODEX_MODEL"
 [ -n "$ENV_CODEX_EFFORT" ] && CODEX_EFFORT="$ENV_CODEX_EFFORT"
@@ -568,6 +593,7 @@ case "${1:-}" in
   start)
     shift
     check_verify_always || exit 2
+    check_merge_branch || exit 2
     st_count="" st_until="" st_has_count=0 st_has_until=0
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -1104,6 +1130,7 @@ esac
 # --- ここから取りまとめ本体 ---
 
 check_verify_always || exit 2
+check_merge_branch || exit 2
 
 IS_MANAGED=0
 MAX_LIMIT=""
@@ -1227,6 +1254,27 @@ if [ "$QUEUE_ADVICE" = 1 ]; then
       QUEUE_ADVICE=0
     fi
   done
+  if [ "$QUEUE_ADVICE" = 1 ] && [ "$QUEUE_ADVICE_AUTO_APPLY" = 1 ]; then
+    if [[ "$QUEUE_ADVICE_MAX_OVERTAKEN" != <-> ]]; then
+      echo "⚠ QUEUE_ADVICE_MAX_OVERTAKEN が 0 以上の整数でないので、自動反映は使わない：$QUEUE_ADVICE_MAX_OVERTAKEN" >&2
+      QUEUE_ADVICE_AUTO_APPLY=0
+    else
+      qa_cnt=0; qa_bad=0
+      for qa_kind in ${(s:,:)QUEUE_ADVICE_AUTO_APPLY_KINDS}; do
+        while [[ "$qa_kind" == [[:space:]]* ]]; do qa_kind=${qa_kind#?}; done
+        while [[ "$qa_kind" == *[[:space:]] ]]; do qa_kind=${qa_kind%?}; done
+        [ -n "$qa_kind" ] || continue
+        case "$qa_kind" in
+          reorder|exclusive) qa_cnt=$((qa_cnt + 1)) ;;
+          *) qa_bad=1 ;;
+        esac
+      done
+      if [ "$qa_bad" = 1 ] || [ "$qa_cnt" = 0 ]; then
+        echo "⚠ QUEUE_ADVICE_AUTO_APPLY_KINDS が不正（reorder・exclusive のみ指定可）なので、自動反映は使わない：$QUEUE_ADVICE_AUTO_APPLY_KINDS" >&2
+        QUEUE_ADVICE_AUTO_APPLY=0
+      fi
+    fi
+  fi
 fi
 
 advice_tick() {
@@ -1237,11 +1285,15 @@ advice_tick() {
     ADVICE_PID=""
   fi
   [ "$DRAINING" -eq 0 ] && [ "$IN_BACKOFF" -eq 0 ] && [ ! -e "$STOPFLAG" ] || return 0
+  local auto_args=()
+  if [ "$QUEUE_ADVICE_AUTO_APPLY" = 1 ]; then
+    auto_args=(--auto-apply --auto-apply-kinds "$QUEUE_ADVICE_AUTO_APPLY_KINDS" --max-overtaken "$QUEUE_ADVICE_MAX_OVERTAKEN")
+  fi
   ( [ -n "${RUN_LOCK_FD:-}" ] && exec {RUN_LOCK_FD}>&- 2>/dev/null
     export CLAUDE_BIN
     exec "$ADV" tick "$DIR" --repo "$REPO" --lanes "$LANES" --run-id "$RUN_ID" --name "$NAME" \
       --idle-min "$QUEUE_ADVICE_IDLE_MIN" --add-count "$QUEUE_ADVICE_ADD_COUNT" \
-      --timeout "$QUEUE_ADVICE_TIMEOUT" --model "$QUEUE_ADVICE_MODEL" --parent "$MAIN_PID" ) </dev/null 2>/dev/null &
+      --timeout "$QUEUE_ADVICE_TIMEOUT" --model "$QUEUE_ADVICE_MODEL" --parent "$MAIN_PID" "${auto_args[@]}" ) </dev/null 2>/dev/null &
   ADVICE_PID=$!
 }
 
@@ -1329,7 +1381,7 @@ ensure_worktree() {
   if [ ! -e "$wt/.git" ]; then
     mkdir -p "$LANE_ROOT"
     git -C "$REPO" worktree prune >/dev/null 2>&1
-    git -C "$REPO" worktree add -B "$br" "$wt" main >/dev/null || {
+    git -C "$REPO" worktree add -B "$br" "$wt" "refs/heads/$MERGE_BRANCH" >/dev/null || {
       echo "worktree を作れなかった：$wt" >&2
       return 1
     }
@@ -1368,7 +1420,7 @@ save_to_branch() {
   git -C "$wt" add -A >/dev/null 2>&1 || return 1
   sha=$(git -C "$wt" stash create "$msg" 2>/dev/null) || return 1
   [ -n "$sha" ] || git -C "$wt" diff --cached --quiet HEAD 2>/dev/null || return 1
-  base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+  base=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null)
   commits=0
   [ -n "$base" ] && commits=$(git -C "$wt" rev-list --count "${base}..HEAD" 2>/dev/null || echo 0)
 
@@ -1428,9 +1480,9 @@ write_hold() {
 ${orig:-（なし）}
 
 人がすること：
-1. 作業ツリー（$wt）の git status / git diff / git log main..HEAD を確認し、必要な変更を回収する
+1. 作業ツリー（$wt）の git status / git diff / git log ${MERGE_BRANCH}..HEAD を確認し、必要な変更を回収する
 2. 片付けて再開するとき：
-   git -C "$wt" checkout -B "relay/lane$n" main && git -C "$wt" reset --hard main
+   git -C "$wt" checkout -B "relay/lane$n" "$MERGE_BRANCH" && git -C "$wt" reset --hard "$MERGE_BRANCH"
    trash "$lane_dir"/*
 EOF
 }
@@ -1463,7 +1515,7 @@ write_leftover_hold() {
 人がすること：
 1. 未コミット残りを回収する（例：git -C "$REPO" stash apply "$sha" または git -C "$REPO" branch "relay/leftover/${item}-manual" "$sha"）
 2. 回収を確認したら片付けて再開する：
-   git -C "$wt" checkout -B "relay/lane$n" main && git -C "$wt" reset --hard main
+   git -C "$wt" checkout -B "relay/lane$n" "$MERGE_BRANCH" && git -C "$wt" reset --hard "$MERGE_BRANCH"
    trash "$lane_dir"/*
 EOF
 }
@@ -1512,16 +1564,16 @@ restore_orig_approval() {
 restore_hint() {
   local ref=$1 kind=$2 item=$3 mode=${4:-stopped}
   if [ "$mode" = "leftover" ]; then
-    printf "main で：git stash apply %s" "$ref"
+    printf "%s で：git stash apply %s" "$MERGE_BRANCH" "$ref"
     return 0
   fi
   case "$kind" in
     stash_commits)
-      printf "stash あり。REPO で：git checkout -b restore/%s main && git cherry-pick main..%s^1 && git stash apply %s" "$item" "$ref" "$ref" ;;
+      printf "stash あり。REPO で：git checkout -b restore/%s %s && git cherry-pick %s..%s^1 && git stash apply %s" "$item" "$MERGE_BRANCH" "$MERGE_BRANCH" "$ref" "$ref" ;;
     stash)
-      printf "stash あり。REPO で：git checkout -b restore/%s main && git stash apply %s" "$item" "$ref" ;;
+      printf "stash あり。REPO で：git checkout -b restore/%s %s && git stash apply %s" "$item" "$MERGE_BRANCH" "$ref" ;;
     commits)
-      printf "コミットだけ。REPO で：git checkout -b restore/%s main && git cherry-pick main..%s" "$item" "$ref" ;;
+      printf "コミットだけ。REPO で：git checkout -b restore/%s %s && git cherry-pick %s..%s" "$item" "$MERGE_BRANCH" "$MERGE_BRANCH" "$ref" ;;
     *)
       printf "%s" "$ref" ;;
   esac
@@ -1560,8 +1612,8 @@ clear_lane_files() {
 reset_lane_worktree() {
   local n=$1 wt="$LANE_ROOT/$1" br="relay/lane$1"
   abort_rebase_if_any "$wt"
-  git -C "$wt" checkout -B "$br" main >/dev/null 2>&1
-  git -C "$wt" reset --hard main >/dev/null 2>&1
+  git -C "$wt" checkout -B "$br" "refs/heads/$MERGE_BRANCH" >/dev/null 2>&1
+  git -C "$wt" reset --hard "refs/heads/$MERGE_BRANCH" >/dev/null 2>&1
   link_lane_files "$wt"
 }
 
@@ -1741,8 +1793,8 @@ merge_lane_once() {
     record_merge_wait "$n" "$wait_from" "$wait_min"
     wait_min=1
     cur_br=$(git -C "$REPO" symbolic-ref -q HEAD 2>/dev/null)
-    if [ "$cur_br" = "refs/heads/main" ]; then
-      M=$(git -C "$REPO" rev-parse main)
+    if [ "$cur_br" = "refs/heads/$MERGE_BRANCH" ]; then
+      M=$(git -C "$REPO" rev-parse "refs/heads/$MERGE_BRANCH")
       local receipt_chk
       receipt_chk=$("$OPS" merge-receipt check "$lane_dir" "$M" 2>/dev/null)
       if [ "$receipt_chk" = "ALREADY_MERGED" ]; then
@@ -1828,7 +1880,7 @@ merge_lane_once() {
       fi
       if git -C "$REPO" merge --ff-only "$br" >/dev/null 2>&1; then
         if ! "$OPS" merge-receipt commit "$lane_dir"; then
-          git -C "$REPO" log --format=%h "${M}..main" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
+          git -C "$REPO" log --format=%h "${M}..refs/heads/$MERGE_BRANCH" | tr '\n' ' ' | sed 's/ $//' > "$lane_dir/merged"
           wc -w < "$lane_dir/merged" | tr -d ' ' > "$lane_dir/commits"
         fi
         rm -f "$lane_dir/waiting_merge" "$lane_dir/fix_priority" "$lane_dir/need_verify"
@@ -1836,24 +1888,24 @@ merge_lane_once() {
         zsystem flock -u "$fd" 2>/dev/null
         return 0
       fi
-      if [ "$(git -C "$REPO" rev-parse main 2>/dev/null)" != "$M" ]; then
-        # 検証の間に main が進んだだけなら、待たずに載せ直す
+      if [ "$(git -C "$REPO" rev-parse "refs/heads/$MERGE_BRANCH" 2>/dev/null)" != "$M" ]; then
+        # 検証の間に取り込み先が進んだだけなら、待たずに載せ直す
         zsystem flock -u "$fd" 2>/dev/null
         continue
       fi
       wait_reason="REPO の直しかけと重なる"
     else
-      wait_reason="REPO が main でない（現在：${cur_br:-detached}）"
+      wait_reason="REPO が ${MERGE_BRANCH} でない（現在：${cur_br:-detached}）"
     fi
     zsystem flock -u "$fd" 2>/dev/null
     if [ "$stop_seen" -eq 1 ]; then
       rm -f "$lane_dir/waiting_merge"
-      echo "停止を頼まれたが main に取り込めない：${wait_reason}" > "$lane_dir/left_why"
+      echo "停止を頼まれたが ${MERGE_BRANCH} に取り込めない：${wait_reason}" > "$lane_dir/left_why"
       return 3
     fi
     echo 1 > "$lane_dir/waiting_merge"
     if [ "$notified" -eq 0 ]; then
-      notify "$NAME" "[レーン$n] main への取り込み待ち（${wait_reason}）。解消まで待つ"
+      notify "$NAME" "[レーン$n] ${MERGE_BRANCH} への取り込み待ち（${wait_reason}）。解消まで待つ"
       notified=1
     fi
     waited=0
@@ -1933,7 +1985,7 @@ merge_and_fix_lane() {
           return 2
         fi
 
-        pre_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+        pre_base=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null)
         pre_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
 
         save_state_meta "$lane_dir"
@@ -1968,9 +2020,9 @@ $fail_tail"
         else
           fix_review_inst="衝突を解いて（直して）コードが変わったら、rebase を終える前に AGENTS.md のとおり直した差分を ${REVIEW_MODEL:-Opus} のレビューにかける（rebase のコミットは hook を通らない）"
         fi
-        fix_prompt="main が進み、あなたのコミットを main に載せ直すと ${reason_desc}
+        fix_prompt="${MERGE_BRANCH} が進み、あなたのコミットを ${MERGE_BRANCH} に載せ直すと ${reason_desc}
 
-git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
+git rebase ${MERGE_BRANCH} で載せ直し、${test_desc}。${fix_review_inst}。
 連番の #番号が重なったら、あとから足した側（あなたの側）の番号を振り直し、参照も直す。
 終わったら、レーンのフォルダ（${lane_dir}）の state の1行目を CONTINUE にして終わる（直せなければ STOP: ${item} <理由> にする）。"
 
@@ -2035,7 +2087,7 @@ git rebase main で載せ直し、${test_desc}。${fix_review_inst}。
 
             # 起こし直しの前後で CODE_PATHS の差分の中身が変わったときのレビュー確認
             # （code-patch-changed が例外や非0で落ちた場合も安全側＝変わった扱い）
-            post_base=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+            post_base=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null)
             post_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
             if [ -n "$CODE_PATHS" ]; then
               local cpc_out cpc_rc
@@ -2107,7 +2159,7 @@ review_gate_lane() {
     echo review_stopped > "$lane_dir/phase"
     return 2
   fi
-  base_sha=$(git -C "$wt" merge-base HEAD main 2>/dev/null); git_rc=$?
+  base_sha=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null); git_rc=$?
   if [ "$git_rc" -ne 0 ] || [ -z "$base_sha" ]; then
     printf "STOP: %s Codex レビュー前に merge-base を取得できなかった\n" "$item" > "$lane_dir/state"
     restore_saved_pub "$lane_dir"
@@ -2199,7 +2251,7 @@ review_gate_lane() {
     local out_json="$prev_json"
     if [ "$resume_fix_now" -eq 0 ]; then
       head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null); git_rc=$?
-      base_sha=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+      base_sha=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null)
       if [ "$git_rc" -ne 0 ] || [ -z "$head_sha" ] || [ -z "$base_sha" ]; then
         printf "STOP: %s Codex レビュー中に git リビジョンを取得できなかった\n" "$item" > "$lane_dir/state"
         restore_saved_pub "$lane_dir"
@@ -2663,13 +2715,17 @@ run_lane_worker() {
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
 - 新しく足す項目に使う番号：${newnums:-なし}（Q の番号が足りなければ Q?1・Q?2 の形で書く。${counter_hint}）
 - 使える排他の名前（[排他:名前]）：$excl_desc$(relay_check_prompt_note)"
+  if [ "$MERGE_BRANCH" != "main" ]; then
+    PROMPT="$PROMPT
+- マージ先ブランチ：${MERGE_BRANCH}（切り替え・push はしない）"
+  fi
   if [ "$RB" = "codex" ]; then
     PROMPT="$PROMPT
 - レビュー方針：この項目はコミット後に agent-relay が Codex で自動レビューするため、この会話内でレビュー用の Agent / Task は呼ばない。"
   fi
   if [ "$mode" = "resume" ]; then
     PROMPT="$PROMPT
-- 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log main..HEAD を確認して続きから進める。"
+- 前の回が途中で切れた。作業ツリーに残りがある。git status・git diff・git log ${MERGE_BRANCH}..HEAD を確認して続きから進める。"
     [ -n "$cut_why" ] && PROMPT="$PROMPT
 - 切れた理由：${cut_why}。終わらない待ち（until・sleep のループなど）を裏に残さず、長いテストは分けて流す。"
     [ -z "$cut_why" ] && [ -n "$left_why" ] && PROMPT="$PROMPT
@@ -2677,7 +2733,7 @@ run_lane_worker() {
     [ -z "$cut_why" ] && [ -z "$left_why" ] && [ -n "$fail_why" ] && PROMPT="$PROMPT
 - 切れた理由：${fail_why}。終わるときは必ず state の1行目を書く。"
     [ "$prev_ph" = fixing ] && [ -s "$lane_dir/merge_fail_tail" ] && PROMPT="$PROMPT
-- main に取り込めなかった（$(cat "$lane_dir/merge_fail_reason" 2>/dev/null)）のを直している途中だった。git rebase main で載せ直し、次の失敗を直す：
+- ${MERGE_BRANCH} に取り込めなかった（$(cat "$lane_dir/merge_fail_reason" 2>/dev/null)）のを直している途中だった。git rebase ${MERGE_BRANCH} で載せ直し、次の失敗を直す：
 $(cat "$lane_dir/merge_fail_tail")"
     if [ -s "$lane_dir/temp_stash" ]; then
       PROMPT="$PROMPT
@@ -2719,7 +2775,7 @@ $(cat "$lane_dir/merge_fail_tail")"
         fi ;;
     esac
   fi
-  local BASE=$(git -C "$wt" merge-base HEAD main 2>/dev/null)
+  local BASE=$(git -C "$wt" merge-base HEAD "refs/heads/$MERGE_BRANCH" 2>/dev/null)
   local COMMITS=0
   [ -n "$BASE" ] && COMMITS=$(git -C "$wt" rev-list --count "${BASE}..HEAD" 2>/dev/null || echo 0)
   echo "$COMMITS" > "$lane_dir/commits"
@@ -2773,7 +2829,7 @@ $(cat "$lane_dir/merge_fail_tail")"
           fi
         fi
         if [ ! -f "$lane_dir/HOLD" ] && [ -s "$lane_dir/done.md" ] && [[ "$item" =~ ^Q[0-9]+$ ]]; then
-          if "$OPS" merge-receipt noop "$lane_dir" "$REPO"; then
+          if "$OPS" merge-receipt noop "$lane_dir" "$REPO" "$MERGE_BRANCH"; then
             echo merged > "$lane_dir/phase"
             run_intent_review_phase "$n" "$item"
           else

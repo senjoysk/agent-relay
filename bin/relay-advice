@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """queue の直し方の提案（queue-advice）。必要なときだけ Claude を1回、読むだけの権限で呼び、機械で確かめた案を残す。
-queue.md は読むだけで、変えない。Python 3.9 互換。
+既定では queue.md は読むだけで変えない（QUEUE_ADVICE_AUTO_APPLY=1 のときだけ、安全条件を満たした案を最大1件自動反映する）。Python 3.9 互換。
 
 使い方：
-  relay-advice tick    <DIR> --repo <REPO> --lanes N --run-id ID --name 案件 [--idle-min 分] [--add-count 件] [--timeout 秒] [--model 名]
+  relay-advice tick    <DIR> --repo <REPO> --lanes N --run-id ID --name 案件 [--idle-min 分] [--add-count 件] [--timeout 秒] [--model 名] [--auto-apply] [--auto-apply-kinds 種類] [--max-overtaken 件]
       （取りまとめが裏で呼ぶ。呼ぶ理由があれば Claude を1回呼び、終わるまでこのプロセスが見張る）
   relay-advice list    <DIR> [--json] ／ show <DIR> <P番号> ／ accept|reject <DIR> <P番号> [メモ…]
   relay-advice summary <DIR>   （status と dashboard に出す行と、案件ページの「キューの調整」を {"lines": [...], "panel": {...}} で返す）
@@ -45,6 +45,9 @@ RETRY_SEC = 600          # 失敗のあと、どの問題でも次に呼ぶま�
 ADD_WINDOW_SEC = 600     # この間に足された項目を「まとめて」と数える
 ADD_SETTLE_SEC = 60      # 最後に足されてからこの間は、まだ足している途中とみなす
 MAX_PROPOSALS = 10
+AUTO_APPLY_KINDS = ("reorder", "exclusive")
+AUTO_LOCK_SEC = 5
+AUTO_APPLY_NOTE = "自動反映で queue.md に適用"
 KINDS = {"merge": "統合", "split": "分割", "exclusive": "排他の印の見直し", "reorder": "順番の変更"}
 STATUS = {"open": "未判断", "accepted": "採用", "rejected": "不採用"}
 _QID = re.compile(r"Q\d+")
@@ -877,8 +880,87 @@ def load_calls(d):
     return read_rows(folder_of(d) / "calls.jsonl", _valid_call)[0]
 
 
+def _parse_auto_kinds(spec):
+    kinds = [x.strip() for x in str(spec).split(",") if x.strip()]
+    if not kinds or any(k not in AUTO_APPLY_KINDS for k in kinds):
+        raise ValueError(f"自動反映の対象種類が不正（使えるのは {'・'.join(AUTO_APPLY_KINDS)}）")
+    return set(kinds)
+
+
+def _lock_project(d, stop, wait=AUTO_LOCK_SEC):
+    """案件のロック（zsh の zsystem flock と同じ fcntl の lockf）。ほかが持っていれば wait 秒または停止まで待つ。"""
+    f = open(pathlib.Path(d) / "lock", "a")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if stop() or time.monotonic() >= end:
+                f.close()
+                return None
+            time.sleep(0.05)
+
+
+def _auto_apply_block_reason(r, q_text, allowed_kinds, max_overtaken):
+    """自動反映できない理由を返す。条件をすべて満たせば None。"""
+    kind = r.get("kind")
+    if kind not in allowed_kinds:
+        return f"自動反映の対象外の種類（{KINDS.get(kind, str(kind))}）"
+    if (r.get("conflict") or {}).get("result") != "none":
+        return "同時に進む項目との重なりが「なし」でない"
+    if r.get("cautions"):
+        return "要確認などの注意がある"
+    ov = (r.get("check") or {}).get("overtaken") or {}
+    lines = todo_lines(q_text)
+    if any("[要承認]" in lines.get(w, "") for w in ov):
+        return "要承認の項目を追い越すため自動反映しない"
+    total_ov = sum(len(v) for v in ov.values())
+    if total_ov > max_overtaken:
+        return f"仕切りの追い越しが上限を超えている（{total_ov} 件 > 上限 {max_overtaken} 件）"
+    return None
+
+
+def _try_auto_apply(d, raw_p, snapshot, lanes, groups, repo, files, allowed_kinds, max_overtaken, stop):
+    """案件のロック内で最新の queue.md を再検査し、条件を満たせばそのまま適用する。(成否, 失敗理由) を返す。"""
+    lock = _lock_project(d, stop)
+    if lock is None:
+        return False, "案件のロックを取れなかった（別の処理が更新中）"
+    try:
+        if stop():
+            return False, "停止の要求により自動反映しなかった"
+        if (d / "queue.md.edit").exists():
+            return False, "queue-edit で編集中（queue.md.edit あり）"
+        q_path = d / "queue.md"
+        raw = q_path.read_bytes()
+        fresh = raw.decode("utf-8")
+        fresh_running = OPS.active_lanes(d)
+        r2 = judge(raw_p, snapshot, fresh, fresh_running, lanes, groups, repo, files)
+        if r2["status"] != "open":
+            why = "／".join(r2.get("reasons") or ["状態が変わった"])
+            return False, f"反映直前の再検査で通らなかった（{why}）"
+        block = _auto_apply_block_reason(r2, fresh, allowed_kinds, max_overtaken)
+        if block:
+            return False, block
+        after = apply_edits(fresh, r2["edits"])
+        if after == fresh:
+            return False, "当てても queue.md が変わらない"
+        if q_path.read_bytes() != raw or OPS.active_lanes(d) != fresh_running or (d / "queue.md.edit").exists():
+            return False, "反映直前に queue.md かレーンが変わった"
+        OPS.atomic_write(q_path, after)
+        OPS.queue_changed(d, fresh, after, "advice")
+        return True, ""
+    except (OSError, UnicodeDecodeError, ValueError, Bad) as e:
+        return False, f"反映できなかった（{type(e).__name__}）"
+    finally:
+        lock.close()
+
+
 def tick(a, stop):
     d, folder = pathlib.Path(a.dir), folder_of(a.dir)
+    allowed_kinds = _parse_auto_kinds(a.auto_apply_kinds) if a.auto_apply else set()
+    if a.auto_apply and a.max_overtaken < 0:
+        raise ValueError("仕切り追い越し上限は 0 以上で指定する")
     folder.mkdir(parents=True, exist_ok=True)
     guard = open(folder / "run.lock", "a")      # 同時に1つだけ（プロセスが終われば外れる）
     try:
@@ -919,7 +1001,7 @@ def tick(a, stop):
 
     rec = {"id": call_id, "at": now, "why_called": [p["text"] for p in problems], "model": a.model, "outcome": "failed", "why": "",
            "cost": None, "kept": [], "rejected": []}
-    kept = []
+    kept, applied_ids, kept_info = [], [], []
 
     def started(pid):
         state["calling"]["pid"] = pid
@@ -952,20 +1034,66 @@ def tick(a, stop):
                     r.update(id=f"P{len(proposals) + 1}", call=call_id, at=now, note="")
                     proposals.append(r)
                     kept.append(r["id"])
+                    kept_info.append((r["id"], r, p))
                 if kept:
                     save_json(folder / "proposals.json", proposals)
             rec["kept"] = kept
+            if a.auto_apply and kept_info:
+                applied_id, applied_at, skip_reasons = None, None, {}
+                for pid, saved_r, raw_p in kept_info:
+                    if applied_id is not None:
+                        skip_reasons[pid] = "1回の呼び出しで自動反映するのは1件まで"
+                        continue
+                    block = _auto_apply_block_reason(saved_r, current, allowed_kinds, a.max_overtaken)
+                    if block:
+                        skip_reasons[pid] = block
+                        continue
+                    ok, fail_reason = _try_auto_apply(d, raw_p, q_text, a.lanes, groups, a.repo, files, allowed_kinds, a.max_overtaken, stop)
+                    if ok:
+                        applied_id = pid
+                        applied_at = OPS._now_epoch()
+                    else:
+                        skip_reasons[pid] = fail_reason
+                if applied_id or skip_reasons:
+                    with Locked(d):
+                        proposals = load_json(folder / "proposals.json", [])
+                        changed_props = False
+                        applied_prop = None
+                        for pr in proposals:
+                            if pr["id"] == applied_id:
+                                pr.update(status="accepted", note=AUTO_APPLY_NOTE, decided_at=applied_at)
+                                pr.pop("auto_skip", None)
+                                applied_prop = pr
+                                changed_props = True
+                            elif pr["id"] in skip_reasons:
+                                pr["auto_skip"] = skip_reasons[pr["id"]]
+                                changed_props = True
+                        if changed_props:
+                            save_json(folder / "proposals.json", proposals)
+                        if applied_prop is not None:
+                            try:
+                                append_row(folder / "decisions.jsonl", _decision(applied_prop, "auto"))
+                            except OSError:
+                                pass
+                if applied_id:
+                    applied_ids.append(applied_id)
+                    rec["auto_applied"] = list(applied_ids)
     except Stopped:
-        rec["outcome"], rec["why"], kept = "stopped", "停止の要求", []
+        rec["outcome"], rec["why"], kept, applied_ids = "stopped", "停止の要求", [], []
     except Exception as e:  # 中身は出さない
-        rec["outcome"], rec["why"], kept = "failed", f"提案を扱えなかった（{type(e).__name__}）", []
+        rec["outcome"], rec["why"], kept, applied_ids = "failed", f"提案を扱えなかった（{type(e).__name__}）", [], []
     state["calling"], rec["ended"] = None, OPS._now_epoch()
     if rec["outcome"] != "stopped":             # 停止は失敗に数えず、次の回に呼び直す
         settle(state, problems, rec["outcome"] == "failed", OPS._now_epoch())
         state["stuck"] = stuck_texts(state, found)
     save_json(folder / "state.json", state)
     append_call(d, rec)
-    if kept:
+    remaining = [pid for pid in kept if pid not in applied_ids]
+    if applied_ids and remaining:
+        notify(d, a.name, f"queue の直し方の提案を自動反映した（{'・'.join(applied_ids)}）。ほかに未判断の提案が {len(remaining)} 件ある（{'・'.join(remaining)}。agent-relay {a.name} queue-advice で見る）", stop)
+    elif applied_ids:
+        notify(d, a.name, f"queue の直し方の提案を自動反映した（{'・'.join(applied_ids)}。agent-relay {a.name} queue-advice で見る）", stop)
+    elif kept:
         notify(d, a.name, f"queue の直し方の新しい提案が {len(kept)} 件ある（{'・'.join(kept)}。agent-relay {a.name} queue-advice で見る）", stop)
 
 
@@ -980,6 +1108,9 @@ def cmd_tick(argv):
     ap.add_argument("--add-count", type=int, default=5)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--model", default="opus")
+    ap.add_argument("--auto-apply", action="store_true")
+    ap.add_argument("--auto-apply-kinds", default=",".join(AUTO_APPLY_KINDS))
+    ap.add_argument("--max-overtaken", type=int, default=3)
     ap.add_argument("--parent", type=int, default=0)   # 取りまとめの PID（消えたら止まる）
     a = ap.parse_args(argv)
     stop = Stop(a.dir, a.parent)
@@ -1033,7 +1164,7 @@ def shown(d):
 
 
 # --- 採否の履歴（今の採否は proposals.json、移り変わりは decisions.jsonl。履歴の行は書き換えない）---
-BY = {"terminal": "端末から", "script": "端末の外から（スクリプトなど）"}      # 自動で反映する機能を足すときは、ここに印を足す
+BY = {"terminal": "端末から", "script": "端末の外から（スクリプトなど）", "auto": "自動反映"}
 
 
 def decision_rows(d):
@@ -1095,6 +1226,8 @@ def _proposal_section(p, decisions):
     x += [f"注意：{c}" for c in p["cautions"]]
     x += [f"根拠：{e['file']}:{e['line']} {e['fact']}" for e in p["evidence"]] + [_conflict_text(p)]
     x += [f"推測（確かめていない）：{a}" for a in p["assumptions"]]
+    if p.get("auto_skip") and p["status"] == "open":
+        x.append(f"自動反映しなかった理由：{clean(p['auto_skip'])}")
     x += [f"採否：{decision_text(r)}" for r in decisions_of(p, decisions)] or ["採否：まだ"]
     return {"t": f"{p['id']} [{p['state']}] {KINDS[p['kind']]}：{p['title']}", "x": [_full(v) for v in x]}
 
@@ -1121,6 +1254,9 @@ def _result_text(c, own):
         return "停止"
     if c["outcome"] != "ok":
         return "時間切れ" if clean(c.get("why")).startswith("時間切れ") else "失敗"
+    if c.get("auto_applied"):
+        total = len(own) or len(c["kept"])
+        return "自動反映" if len(c["auto_applied"]) >= total else "自動反映・提案あり"
     if own or c["kept"]:
         return "提案あり"
     if c["rejected"]:
@@ -1299,7 +1435,8 @@ def cmd_list(argv):
         print(f"■ 呼んだ記録：{len(calls)} 回・費用 {sum(known):.2f} USD" + (f"（ほかに費用が不明 {lost} 回）" if lost else ""))
     for c in calls[-5:]:
         cost = "不明" if c.get("cost") is None else f"{c['cost']:.2f} USD"
-        result = {"ok": f"通った案 {len(c['kept'])} 件・落とした案 {len(c['rejected'])} 件",
+        auto_note = f"（うち自動反映 {len(c['auto_applied'])} 件）" if c.get("auto_applied") else ""
+        result = {"ok": f"通った案 {len(c['kept'])} 件{auto_note}・落とした案 {len(c['rejected'])} 件",
                   "stopped": "停止で打ち切り"}.get(c["outcome"], f"失敗：{clean(c['why'])}")
         print(f"{fmt(c['at'])} {result}・{_span(c)}・モデル {clean(c.get('model')) or '不明'}・費用 {cost}")
         for w in c["why_called"]:
@@ -1338,9 +1475,15 @@ def cmd_show(argv):
     print(f"機械の検査：{_rounds_text(p['check'])}。実行中の項目に触れない・新しい異常なし")
     for x in p["cautions"]:
         print(f"注意：{x}")
-    for r in decisions_of(p, decision_rows(argv[0])[0]):
+    if p.get("auto_skip") and p["status"] == "open":
+        print(f"自動反映しなかった理由：{clean(p['auto_skip'])}")
+    decs = decisions_of(p, decision_rows(argv[0])[0])
+    for r in decs:
         print(f"採否：{decision_text(r)}")
-    print("反映は queue-edit begin → queue.md.edit を直す → queue-edit end で人が行う（Q?1 は次の番号にする）")
+    if any(r.get("by") == "auto" and r.get("status") == "accepted" for r in decs) and p["status"] == "accepted":
+        print("この提案は自動反映で queue.md に適用済み")
+    else:
+        print("反映は queue-edit begin → queue.md.edit を直す → queue-edit end で人が行う（Q?1 は次の番号にする）")
     return 0
 
 

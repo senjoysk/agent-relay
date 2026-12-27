@@ -271,7 +271,7 @@ def _outside(folder, last, cur):
 def record(d, before, after, by, item=""):
     """queue.md を before から after に書き換えた直後に、案件のロックの中で呼ぶ。この書き換えの変化を返す。
     前に記録した状態と before が違えば（直接編集など）、それを先に「変更元不明」として記録する。
-    区切りの後始末（finish）と棚卸し（upkeep）は、今ある通知に番号が載るので send を付けない。"""
+    区切りの後始末（finish）・棚卸し（upkeep）・提案の自動反映（advice）は、別の通知で知らせるので send を付けない。"""
     b, a = state_of(before), state_of(after)
     change = diff(b, a)
     if not change:
@@ -286,7 +286,7 @@ def record(d, before, after, by, item=""):
             outside = _outside(folder, last, b)
             if outside:
                 events.append(_event("unknown", outside, b, True))
-        events.append(_event(by, change, a, by not in ("finish", "upkeep"), item))
+        events.append(_event(by, change, a, by not in ("finish", "upkeep", "advice"), item))
         _append(folder, events)
         if not whole:       # 編集の途中で消えている節は、前の状態のまま覚えておく
             a = {k: last[k] if a[k] is None else a[k] for k in a}
