@@ -79,6 +79,42 @@ class MergeBranchTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_missing_declaration_does_not_merge(self):
+        self.write_project('LANES=1\nREQUIRE_DECISION_DECLARATION=1\n')
+        self.stub.write_text(STUB_CLAUDE.replace("lane_dir =", 'if "--resume" in args: sys.exit(0)\nlane_dir =')
+                             .replace('"commit", "-m"', '"commit", "-q", "-m"'))
+        r = subprocess.run([str(RELAY), "demo", "1"], env=self.env, capture_output=True,
+                           text=True, timeout=45)
+        self.assertFalse((self.repo / "Q01.txt").exists(), r.stdout + r.stderr)
+        self.assertTrue((self.d / "lanes" / "1" / "HOLD").exists(), r.stdout + r.stderr)
+        self.assertNotIn("Q01", (self.d / "queue.md").read_text().split("## 済んだもの")[1])
+
+    def test_declaration_resume_before_merge(self):
+        self.write_project('LANES=1\nREQUIRE_DECISION_DECLARATION=1\nPRINCIPLES_FILE=README.md\n',
+                           todo=("Q01 甲", "Q02 乙"))
+        resume = """
+if "--resume" in args:
+    sync = pathlib.Path(os.environ["TEST_SYNC_DIR"])
+    item = args[args.index("--resume")+1].split("-")[1]
+    assert not (sync.parent / "repo" / (item + ".txt")).exists()
+    lane = pathlib.Path((sync / ("started_" + item)).read_text())
+    if item == "Q01":
+        (lane / "decisions.md").write_text("未入力はゼロとする")
+    else:
+        (lane / "done.md").write_text("- Q02 完了 届け出：なし（計算・権限・データ・業務を見た）")
+    sys.exit(0)
+"""
+        self.stub.write_text(STUB_CLAUDE.replace("lane_dir =", resume + "lane_dir =")
+                             .replace('"commit", "-m"', '"commit", "-q", "-m"'))
+        r = subprocess.run([str(RELAY), "demo", "2"], env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("業務の前提\ninit", (self.sync / "prompt_Q01.txt").read_text())
+        items = json.loads((self.d / "done-status.json").read_text())["items"]
+        self.assertEqual(items["Q01"]["checks"][0]["kind"], "provisional_decision")
+        self.assertEqual(items["Q02"]["checks"], [])
+        self.assertIn("届け出：なし", items["Q02"]["summary"])
+
     def test_merges_into_custom_branch_and_leaves_main_untouched(self):
         self.make_branch("feature/work", "feature.txt")
         self.write_project('MERGE_BRANCH="feature/work"\n', todo=("Q01 甲", "Q02 乙"))

@@ -316,6 +316,38 @@ class TestIntentReviewStep2A(unittest.TestCase):
         cid2 = fstate2["done_payload"]["completion_id"]
         self.assertNotEqual(cid1, cid2)
 
+    def test_business_review_prompt_and_finding(self):
+        lane = self.tmp / "lane"
+        lane.mkdir()
+        (lane / "intent.md").write_text("## 合意した仕様・具体例\n- 一覧を作る")
+        (lane / "decisions.md").write_text("未入力はゼロ")
+        (self.repo / "rules.md").write_text("集計対象は当月")
+        (self.repo / "answers.md").write_text(
+            "| # | 質問 | 相手 | 優先 | 状態 | 回答・メモ |\n"
+            "| 1 | 単位 | 担当 | A | 回答済 | 個数 |\n")
+        _git(self.repo, "add", "answers.md")
+        _git(self.repo, "commit", "-m", "add answers")
+        (self.proj / "dashboard.json").write_text('{"hearings":{"file":"answers.md"}}')
+        head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        mock = _make_mock_codex(self.tmp, findings=[dict(
+            id="F1", severity="undeclared_decision", title="終了分も含める",
+            expected="", actual="一覧にも表示", location="app.txt")])
+        mock.write_text(mock.read_text().replace("_ = sys.stdin.read()",
+            "pathlib.Path(__file__).with_suffix('.prompt').write_text(sys.stdin.read())"))
+        out = self.tmp / "review.json"
+        r = subprocess.run([str(RELAY_INTENT_REVIEW), "run", "--dir", str(self.proj),
+            "--repo", str(self.repo), "--item", "Q1", "--lane-dir", str(lane),
+            "--source", "intent_file", "--base-oid", self.c1, "--head-oid", head,
+            "--out", str(out), "--backend", "codex"],
+            env=dict(os.environ, CODEX_BIN=str(mock), PRINCIPLES_FILE="rules.md"),
+            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = mock.with_suffix(".prompt").read_text()
+        for part in ("集計対象は当月", "未入力はゼロ", "回答済 #1 単位 ／ 個数", "undeclared_decision"):
+            self.assertIn(part, prompt)
+        result = json.loads(out.read_text())
+        self.assertEqual(result["findings"][0]["severity"], "undeclared_decision")
+
     def test_relay_intent_review_codex_and_claude_boundaries(self):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
@@ -477,7 +509,7 @@ class TestIntentReviewStep2A(unittest.TestCase):
             "base_oid": self.c1, "head_oid": self.c2, "commits": [self.c2],
         }), encoding="utf-8")
         subprocess.run([str(RELAY_DONE), "record", str(self.proj), str(self.repo), str(p10)], check=True)
-        subprocess.run([str(RELAY_DONE), "link", str(self.proj), "Q10", "Q11"], check=True)
+        subprocess.run([str(RELAY_DONE), "link", str(self.proj), "Q10", "Q11", "--human-answer", "修正する", "--cause", "その他"], check=True)
 
         # Q11 完了（初回 intent_review=needs_fix）
         (self.proj / "intents").mkdir(exist_ok=True)

@@ -3,6 +3,7 @@
 このモジュールは副作用・shell 実行・config の source を一切行わない（serve.py の GET/HEAD 契約を守る）。
 Python 3.9 互換。
 """
+import datetime
 import hashlib
 import html
 import json
@@ -21,7 +22,9 @@ QID_RE = re.compile(r'^Q\d+$')
 CID_RE = re.compile(r'^C\d+$')
 VALID_REQUESTER_TOOLS = ('claude', 'codex', 'gemini', 'agy')
 REQUESTER_SESSION_RE = re.compile(r'^[A-Za-z0-9._:@/\-]{1,128}$')
+HUMAN_KINDS = ('provisional_decision', 'hearing_added', 'undeclared_decision')
 VALID_KINDS = (
+    'undeclared_decision',
     'provisional_decision',
     'hearing_added',
     'manual_check',
@@ -32,6 +35,7 @@ VALID_KINDS = (
 )
 VALID_STATES = ('open', 'linked', 'resolved')
 KIND_LABELS = {
+    'undeclared_decision': '未届けの業務判断',
     'provisional_decision': '仮決め',
     'hearing_added': 'ヒアリング',
     'manual_check': '確認',
@@ -285,6 +289,14 @@ def _validate_check(c):
         return False
     if c.get('state') not in VALID_STATES:
         return False
+    if 'answered_at' in c:
+        if (c.get('outcome') not in ('kept', 'changed') or not isinstance(c.get('human_answer'), str)
+                or not isinstance(c.get('cause', ''), str)):
+            return False
+        try:
+            datetime.datetime.fromisoformat(c['answered_at'])
+        except (TypeError, ValueError):
+            return False
     hids = c.get('hearing_ids')
     if not isinstance(hids, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in hids):
         return False
@@ -333,6 +345,11 @@ def load_ledger(relay_dir):
     for qid, rec in items.items():
         if not _validate_item(qid, rec):
             return 'invalid', None, f'項目レコード不正: {qid}'
+    window = raw.get('decision_window', [])
+    if not isinstance(window, list) or any(
+            not isinstance(entry, list) or len(entry) != 2 or not all(isinstance(v, str) for v in entry)
+            or entry[0] not in items for entry in window):
+        return 'invalid', None, '業務判断の集計対象が不正'
     return 'ok', raw, ''
 
 
@@ -509,7 +526,11 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
         'badge_label': badge_label,
         'badge_cls': badge_cls,
         'text': raw_text,
-        'display_text': display_check_text(raw_text),
+        'display_text': raw_text if eff_kind == 'undeclared_decision' else display_check_text(raw_text),
+        'human_answer': check.get('human_answer', ''),
+        'outcome': check.get('outcome', ''),
+        'cause': check.get('cause', ''),
+        'answered_at': check.get('answered_at', ''),
         'note': check.get('note') or '',
         'linked_item': linked,
         'linked_target_state': target_state,
@@ -665,6 +686,36 @@ def build_handoff_text(view, project_name='<案件>', *, qid=None, requester_key
         lines.append(f'■ 完全完了：{len(done_sel)}件（{"・".join(it["id"] for it in done_sel)}）')
 
     return '\n'.join(lines)
+
+
+def decision_warning(data):
+    window = data.get('decision_window', [])
+    if len(window) < 20:
+        return ''
+    for qid, cid in window:
+        for c in data['items'][qid]['checks']:
+            if c.get('completion_id') == cid and (
+                    c.get('source') == 'decisions.md' or c['kind'] == 'undeclared_decision'):
+                return ''
+    return '⚠ 直近20項目で業務判断の届け出・未届けの指摘がともに0件です。確認手順を点検してください。'
+
+
+def decision_weeks(data):
+    weeks = {}
+    for rec in data['items'].values():
+        for c in rec['checks']:
+            if not c.get('answered_at'):
+                continue
+            year, week, _ = datetime.date.fromisoformat(c['answered_at'][:10]).isocalendar()
+            row = weeks.setdefault(f'{year}-W{week:02}', dict(kept=0, changed=0, causes={}))
+            row[c['outcome']] += 1
+            if c.get('cause'):
+                causes = row['causes']
+                causes[c['cause']] = causes.get(c['cause'], 0) + 1
+    for row in weeks.values():
+        for key in ('kept', 'changed'):
+            row[key + '_percent'] = round(100 * row[key] / (row['kept'] + row['changed']), 1)
+    return dict(sorted(weeks.items()))
 
 
 def build_view(relay_dir):
@@ -919,6 +970,8 @@ def build_view(relay_dir):
     recent_browser_checks = recent_browser_checks[:RECENT_BROWSER_CHECKS_LIMIT]
 
     view_out = {
+        'decision_warning': decision_warning(data),
+        'decision_weeks': decision_weeks(data),
         'state': 'ok',
         'error': '',
         'counts': counts,
@@ -1082,6 +1135,8 @@ def html_of(view, evidence_url_prefix=''):
     recent_bc = view.get('recent_browser_checks') or []
     counts = view.get('counts') or {}
     tasks_html = _render_tasks_box(tasks)
+    if view.get('decision_warning'):
+        tasks_html = f'<p class="t ng">{e(view["decision_warning"])}</p>' + tasks_html
     req_box_html = _render_requesters_box(requesters)
     history_html = _render_browser_history_box(recent_bc, evidence_url_prefix=evidence_url_prefix)
     if not items:

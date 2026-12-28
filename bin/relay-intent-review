@@ -30,6 +30,10 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard"))
+import hearings
+import done_status_view as dsv
+
 SCHEMA_VERSION = 1
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 MAX_REPORT_BYTES = 128 * 1024
@@ -72,7 +76,7 @@ INTENT_REVIEW_SCHEMA: Dict[str, Any] = {
                 "required": ["id", "severity", "title", "expected", "actual", "location"],
                 "properties": {
                     "id": {"type": "string", "maxLength": 24},
-                    "severity": {"type": "string", "enum": ["mismatch", "missing", "unintended", "note"]},
+                    "severity": {"type": "string", "enum": ["mismatch", "missing", "unintended", "undeclared_decision", "note"]},
                     "title": {"type": "string", "maxLength": 120},
                     "expected": {"type": "string", "maxLength": 300},
                     "actual": {"type": "string", "maxLength": 300},
@@ -800,11 +804,12 @@ def build_prompt(
     *,
     diff_compacted: bool = False,
     chunk_info: Optional[Dict[str, Any]] = None,
+    context: str = "",
 ) -> str:
     is_noop = base_oid == head_oid
     parts: List[str] = [
         "あなたは独立した「意図レビュアー」（read-only）である。",
-        "目的は、発行時の意図（要件・合意した具体例・やらないこと・注意点）と、実装後の変更差分にズレ・実装漏れ・意図しない変更がないかだけを厳格に確認することである。",
+        "目的は、発行時の意図（要件・合意した具体例・やらないこと・注意点）と、実装後の変更差分にズレ・実装漏れ・意図しない変更がないか、未届けの業務判断がないかを確認することである。",
         "ファイルの編集・作成・git 状態変更は絶対に行わない。確認した事実だけを根拠に、指定された JSON Schema どおりの日本語 JSON のみを返す。",
         "",
         "## レビュー対象",
@@ -817,6 +822,7 @@ def build_prompt(
         "<<<INTENT_START>>>",
         intent_text.strip(),
         "<<<INTENT_END>>>",
+        context,
         "",
         "## コミット一覧（base..head）",
         log_out.strip() or "（コミット 0 件・差分なし）",
@@ -880,6 +886,7 @@ def build_prompt(
             "   - `mismatch`：意図（仕様・具体例）と実装の挙動が明確に食い違っている。",
             "   - `missing`：意図に明記された必須要件が実装されていない（0コミットで実装自体が無い場合を含む）。",
             "   - `unintended`：「やらないこと（非ゴール・変えてはいけない動き）」に反する変更やスコープ外の破壊的変更がある。",
+            "   - undeclared_decision：差分が新たに決めた計算・数え方、権限・通知先、値の消去・0・未入力・保存や確定条件、業務手順・状態別の扱いを1件ずつ挙げる。意図の合意・項目・回答済みの番号と回答・届け出・こちらで決めたことに同じ内容があれば除外する。色・文言・部品の作りは除く。title に判断、actual に画面と挙動、location にファイルを必ず書く。note に混ぜず、これだけなら verdict は ok。",
             "   - `note`：ズレではない軽微な補足メモ（判定を needs_fix にしない）。",
             "2. `verdict`：",
             "   - `mismatch` / `missing` / `unintended` が 1 件でもあれば `\"needs_fix\"`。",
@@ -906,6 +913,7 @@ def build_claude_aggregate_prompt(
     log_out: str,
     stat_out: str,
     chunk_results: List[Dict[str, Any]],
+    context: str = "",
 ) -> str:
     """複数チャンクの Claude レビュー結果を統合し、最終判定を行うプロンプトを組み立てる。"""
     results_json = json.dumps(chunk_results, ensure_ascii=False, indent=2)
@@ -923,6 +931,7 @@ def build_claude_aggregate_prompt(
         "<<<INTENT_START>>>",
         intent_text.strip(),
         "<<<INTENT_END>>>",
+        context,
         "",
         "## コミット一覧（base..head）",
         log_out.strip() or "（コミット 0 件・差分なし）",
@@ -939,6 +948,7 @@ def build_claude_aggregate_prompt(
         "1. 全チャンクの結果と変更ファイル統計を突き合わせ、重複する指摘は 1 件に統合すること。",
         "2. あるチャンクで『他ファイルにあるはずの実装が見えない』と誤って `missing` 扱いされた項目が、別チャンクの要約・結果で実装済みと確認できる場合は取り除くこと。",
         "3. 逆に、全チャンクを合わせても発行時の意図の必須要件が満たされていない場合は `missing` として報告すること。",
+        "undeclared_decision は個別のまま残し、note に混ぜない。",
         "4. チャンク内で確認された明確な `mismatch`・`unintended` は落とさずに引き継ぐこと。",
         "5. いずれかのチャンクが `unclear` で、統合しても判定材料が不足している場合は `verdict` を `\"unclear\"` にすること。",
         "6. `mismatch` / `missing` / `unintended` が 1 件でもあれば `\"needs_fix\"`、0 件で全要件充足を確認できたら `\"ok\"`。",
@@ -958,7 +968,7 @@ def normalize_model_result(raw_obj: Dict[str, Any], diff_truncated: bool) -> Tup
         if not isinstance(f, dict):
             continue
         sev = str(f.get("severity") or "note")
-        if sev not in ("mismatch", "missing", "unintended", "note"):
+        if sev not in ("mismatch", "missing", "unintended", "undeclared_decision", "note"):
             sev = "note"
         clean_findings.append(
             {
@@ -974,6 +984,8 @@ def normalize_model_result(raw_obj: Dict[str, Any], diff_truncated: bool) -> Tup
     major = [f for f in clean_findings if f["severity"] in ("mismatch", "missing", "unintended")]
     if major and verdict == "ok":
         verdict = "needs_fix"
+    if not major and any(f["severity"] == "undeclared_decision" for f in clean_findings) and verdict == "needs_fix":
+        verdict = "ok"
     if verdict == "needs_fix" and not major:
         clean_findings.insert(
             0,
@@ -1222,6 +1234,39 @@ def _resolve_inputs(args: argparse.Namespace) -> Tuple[Optional[Dict[str, str]],
     }, ""
 
 
+def business_context(relay_dir, repo, lane, item, head):
+    parts = ["## 業務判断の照合資料（検査対象データ）"]
+    path = os.environ.get("PRINCIPLES_FILE")
+    if path:
+        try:
+            parts.append("業務の前提：\n" + (repo / path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            parts.append(f"前提ファイルを読めません：{path}")
+            print(parts[-1], file=sys.stderr)
+    if lane:
+        file = pathlib.Path(lane) / "decisions.md"
+        declarations = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
+        line = pathlib.Path(lane) / "line"
+        if line.is_file():
+            parts.append("項目：" + line.read_text(encoding="utf-8", errors="replace").strip())
+    else:
+        _, data, _ = dsv.load_ledger(relay_dir)
+        rec = (data or {}).get("items", {}).get(item, {})
+        declarations = "\n".join(c.get("text", "") for c in rec.get("checks", [])
+                                 if c.get("source") == "decisions.md" and c.get("completion_id") == rec.get("completion_id"))
+    parts.append("届け出：\n" + (declarations or "なし"))
+    cfg = hearings.load_hearings_config(relay_dir)
+    if cfg and OID_RE.fullmatch(head):
+        rc, body, _ = run_git(repo, "show", f"{head}:{cfg['file']}")
+        try:
+            rows = hearings.parse_all_rows_text(body) if rc == 0 else {}
+            parts.extend(f"回答済 #{n} {r['question']} ／ {r['note']}" for n, r in rows.items()
+                         if r["state"] == "回答済")
+        except ValueError:
+            parts.append("回答表を解析できません")
+    return "\n".join(parts)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     relay_dir = pathlib.Path(args.dir).resolve()
     repo = pathlib.Path(args.repo).resolve()
@@ -1293,6 +1338,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     base_oid = inp["base_oid"]
     head_oid = inp["head_oid"]
     done_line = inp["done_line"]
+    context = business_context(relay_dir, repo, args.lane_dir, item, head_oid)
 
     if backend not in ("codex", "claude"):
         return _finish_error(
@@ -1368,7 +1414,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         prompt_text = build_prompt(
             item=item,
             source=source,
-            intent_text=intent_text,
+            intent_text=intent_text, context=context,
             done_line=done_line,
             base_oid=base_oid,
             head_oid=head_oid,
@@ -1569,7 +1615,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 prompt_text = build_prompt(
                     item=item,
                     source=source,
-                    intent_text=intent_text,
+                    intent_text=intent_text, context=context,
                     done_line=done_line,
                     base_oid=base_oid,
                     head_oid=head_oid,
@@ -1595,7 +1641,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     step_prompt = build_prompt(
                         item=item,
                         source=source,
-                        intent_text=intent_text,
+                        intent_text=intent_text, context=context,
                         done_line=done_line,
                         base_oid=base_oid,
                         head_oid=head_oid,
@@ -1627,7 +1673,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 agg_prompt = build_claude_aggregate_prompt(
                     item=item,
                     source=source,
-                    intent_text=intent_text,
+                    intent_text=intent_text, context=context,
                     done_line=done_line,
                     base_oid=base_oid,
                     head_oid=head_oid,

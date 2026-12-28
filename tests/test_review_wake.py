@@ -141,6 +141,18 @@ class TestRelayReviewWake(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_decision_warning(self):
+        (self.proj / "queue.md").write_text("## 次にやる\n\n## 済んだもの\n- Q20 完了\n")
+        self._set_requester("Q20")
+        for n in range(1, 21):
+            self._record_done(f"Q{n}", cid=str(n))
+        self.assertIn("直近20項目", self._run_wake().stderr)
+        def status():
+            return subprocess.check_output([str(RELAY_DONE), "list", str(self.proj)], text=True)
+        self.assertIn("直近20項目", status())
+        self._record_done("Q21", decisions=["通知先を追加"])
+        self.assertNotIn("直近20項目", status())
+
     def test_default_timeout_exceeds_one_hour_and_warns_on_expiry(self):
         mod = _load_wake_module()
         self.assertGreater(mod.DEFAULT_WATCH_SECONDS, 3600)

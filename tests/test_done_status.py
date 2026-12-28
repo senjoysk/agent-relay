@@ -107,6 +107,48 @@ class DoneStatusTest(unittest.TestCase):
         (ld / 'notes.md').write_text(notes_text, encoding='utf-8')
         return ld
 
+    def test_no_retroactive_decisions(self):
+        module = _load_module('relay_done_legacy', BIN_DIR / 'relay-done')
+        old = dict(checks=[], next_check_seq=1, completion_id='demo')
+        finding = dict(severity='undeclared_decision', title='終了分を含める',
+                       actual='一覧に表示', location='app.py')
+        module._apply_intent_review_checks(old, 'demo', dict(status='ok', findings=[finding]), 1, '')
+        self.assertEqual(dsv.derive_status(old), 'done')
+
+    def test_decision_review_and_answers(self):
+        ld = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 外観\n', '- Q10 完了',
+                             '整数に丸める')
+        (ld / 'intent.md').write_text('## こちらで決めたこと\n- 非公開にする\n- なし\n- 了承済み 通知する\n## 注意\n- 補足')
+        findings = [dict(severity='undeclared_decision', title=title, actual='一覧にも表示',
+                         location='demo.py') for title in ('整数に丸める', '終了分も含める')]
+        findings.append(dict(severity='note', title='配色'))
+        (ld / 'intent_review_result.json').write_text(json.dumps(dict(status='ok', findings=findings)))
+        def run(action, *args):
+            return _run_cmd([str(BIN_DIR / 'relay-done'), action, str(self.proj), *args])
+        r = _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for _ in range(2):
+            r = run('record', str(self.repo), str(ld / 'finish-state.json'))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run('resolve', 'Q10', '--all').returncode, 0)
+        item = json.loads(run('show', 'Q10', '--json').stdout)
+        checks = [c for c in item['checks'] if c['state'] == 'open']
+        self.assertEqual([c['kind'] for c in checks],
+                         ['provisional_decision', 'provisional_decision', 'undeclared_decision'])
+        self.assertIn('demo.py', checks[-1]['text'])
+        for opts in ([], ['--human-answer', '  ', '--outcome', 'kept'],
+                     ['--human-answer', '承認'], ['--human-answer', '変更', '--outcome', 'changed']):
+            self.assertNotEqual(run('resolve', 'Q10', 'C1', *opts).returncode, 0)
+        self.assertEqual(run('resolve', 'Q10', 'C1', '--human-answer', '端数処理を承認',
+                             '--outcome', 'kept').returncode, 0)
+        self.assertIn('端数処理を承認', run('show', 'Q10').stdout)
+        self.assertNotEqual(run('link', 'Q10', 'Q11', 'C2', '--cause', 'その他').returncode, 0)
+        self.assertEqual(run('link', 'Q10', 'Q11', 'C2', '--human-answer', '公開する',
+                             '--cause', 'その他').returncode, 0)
+        week = next(iter(json.loads(run('list', '--weekly').stdout).values()))
+        self.assertEqual(week['causes'], {'その他': 1})
+        self.assertEqual(week['kept_percent'], 50)
+
     def test_detection_three_conditions_and_hearing_diff_edges(self):
         # base に質問表を作成（#1 既存、#2 既存）
         qfile = self.repo / 'docs' / 'questions.md'
@@ -258,7 +300,7 @@ class DoneStatusTest(unittest.TestCase):
 
         # record 実行 → resolve → 同じ completion_id で再 record しても resolved が保持される
         self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')]).returncode, 0)
-        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'resolve', str(self.proj), 'Q10', 'C1', 'OK']).returncode, 0)
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'resolve', str(self.proj), 'Q10', 'C1', 'OK', '--human-answer', '了承', '--outcome', 'kept']).returncode, 0)
         self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld / 'finish-state.json')]).returncode, 0)
         _, data, _ = dsv.load_ledger(self.proj)
         c1 = next(c for c in data['items']['Q10']['checks'] if c['id'] == 'C1')

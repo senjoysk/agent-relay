@@ -454,6 +454,14 @@ fi
 if [[ "$BROWSER_CHECK_MAX_WALL_SEC" != <-> ]] || [ "$BROWSER_CHECK_MAX_WALL_SEC" -lt "$BROWSER_CHECK_IDLE_TIMEOUT" ]; then
   echo "BROWSER_CHECK_MAX_WALL_SEC は BROWSER_CHECK_IDLE_TIMEOUT（$BROWSER_CHECK_IDLE_TIMEOUT）以上の整数を指定して：$BROWSER_CHECK_MAX_WALL_SEC" >&2; exit 2
 fi
+case "${REQUIRE_DECISION_DECLARATION:-0}" in
+  0|1) ;;
+  *) echo "REQUIRE_DECISION_DECLARATION は 0 か 1 を指定してください" >&2; exit 2 ;;
+esac
+if [ -n "${PRINCIPLES_FILE:-}" ] && [[ "$PRINCIPLES_FILE" != /* ]]; then
+  PRINCIPLES_FILE="$REPO/$PRINCIPLES_FILE"
+fi
+export PRINCIPLES_FILE
 case "$INTENT_REVIEW" in
   0|1) ;;
   *) echo "INTENT_REVIEW は 0 か 1 を指定して：$INTENT_REVIEW" >&2; exit 2 ;;
@@ -755,7 +763,7 @@ case "${1:-}" in
     shift
     ds_sub="${1:-list}"
     case "$ds_sub" in
-      list|--all|--json)
+      list|--all|--json|--weekly)
         [ "${1:-}" = "list" ] && shift
         "$DONE" list "$DIR" --repo "$REPO" "$@"
         exit $? ;;
@@ -1959,6 +1967,7 @@ merge_and_fix_lane() {
 
   save_state_meta "$lane_dir"
   while true; do
+    ensure_declaration "$n" "$item" || return 4
     merge_lane_once "$n"
     mrc=$?
     case "$mrc" in
@@ -2053,7 +2062,8 @@ git rebase ${MERGE_BRANCH} で載せ直し、${test_desc}。${fix_review_inst}�
         relay_check_prepare "$work_tmp"
         lane_cut_check
         watch_prepare "$lane_dir"
-        ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
+        ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL="$fix_ext_rev" "$CLAUDE_BIN" -p "$fix_prompt
+$(business_prompt "$lane_dir")" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" \
             --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
         CPID=$!
         watch_start "$CPID" "$fix_log" "$lane_dir"
@@ -2396,7 +2406,8 @@ review_gate_lane() {
     relay_check_prepare "$work_tmp"
     lane_cut_check
     watch_prepare "$lane_dir"
-    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
+    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" RELAY_REVIEW_EXTERNAL=1 "$CLAUDE_BIN" -p "$fix_prompt
+$(business_prompt "$lane_dir")" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$fix_model" "${RC_HOOK_ARGS[@]}" \
         --output-format stream-json --verbose > "$fix_log" 2>&1 ) &
     CPID=$!
     watch_start "$CPID" "$fix_log" "$lane_dir"
@@ -2648,6 +2659,52 @@ commit_and_merge_phase() {
   fi
 }
 
+business_prompt() {
+  if [ -n "${PRINCIPLES_FILE:-}" ]; then
+    echo "## 業務の前提"
+    if [ -f "$PRINCIPLES_FILE" ] && [ -r "$PRINCIPLES_FILE" ]; then
+      cat "$PRINCIPLES_FILE"
+      echo
+    else
+      echo "前提ファイルを読めません：$PRINCIPLES_FILE" >&2
+      echo "前提ファイルを読めません：$PRINCIPLES_FILE"
+    fi
+  fi
+  if [ "${REQUIRE_DECISION_DECLARATION:-0}" = 1 ]; then
+    echo "要件・回答・項目にない計算や数え方、権限や通知先、データの消去・0・未入力・保存や確定条件、業務手順や状態別の扱いを決めたら $1/decisions.md に1件1行で届け出る。色・文言・部品の作りは除く。該当なしなら $1/done.md の完了行に「届け出：なし（計算・権限・データ・業務を見た）」を記す。"
+  fi
+}
+
+ensure_declaration() {
+  local n=$1 item=$2 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" work_tmp="$DIR/lanes/$1/work"
+  [ "${REQUIRE_DECISION_DECLARATION:-0}" = 1 ] && [[ "$item" =~ ^Q[0-9]+$ ]] || return 0
+  grep -q '[^[:space:]]' "$lane_dir/done.md" 2>/dev/null || return 0
+  local sid model log prompt before attempt
+  for attempt in 1 2 3; do
+    grep -q '[^[:space:]]' "$lane_dir/decisions.md" 2>/dev/null && return 0
+    awk 'NF {exit !index($0,"届け出：なし（計算・権限・データ・業務を見た）")}' "$lane_dir/done.md" && return 0
+    sid=$(cat "$lane_dir/session" 2>/dev/null)
+    [ -n "$sid" ] && [ "$attempt" -lt 3 ] || break
+    model=$(cat "$lane_dir/model" 2>/dev/null)
+    log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L$n-declaration-$attempt.jsonl"
+    echo "$log" >> "$lane_dir/logs"
+    prompt="$item の届け出がありません。差分を確認し、完了報告のみ書き直してください。state・コード・コミットは変更しない。
+$(business_prompt "$lane_dir")"
+    before=$(git -C "$wt" rev-parse HEAD)
+    watch_prepare "$lane_dir"
+    ( cd "$wt" && PATH="$RC_PATH" RELAY_NAME="$NAME" RELAY_LANE="$n" RELAY_TMP="$work_tmp" RELAY_WATCH_ID="$WATCH_ID" "$CLAUDE_BIN" -p "$prompt" --resume "$sid" --permission-mode "$PERMISSION_MODE" --model "$model" "${RC_HOOK_ARGS[@]}" --output-format stream-json --verbose > "$log" 2>&1 ) &
+    CPID=$!
+    watch_start "$CPID" "$log" "$lane_dir"
+    lane_wait_child
+    watch_forget "$lane_dir"
+    echo "$LANE_RC" > "$lane_dir/rc"
+    [ "$LANE_RC" = 0 ] && [ "$before" = "$(git -C "$wt" rev-parse HEAD)" ] && grep -q '[^[:space:]]' "$lane_dir/done.md" || break
+  done
+  write_hold "$n" "$item" "業務判断の届け出の書き直しが完了しなかったため取り込み保留"
+  echo finished > "$lane_dir/phase"
+  return 1
+}
+
 # 子プロセス本体（サブシェルでバックグラウンド実行）
 run_lane_worker() {
   local n=$1 mode=$2
@@ -2734,7 +2791,8 @@ run_lane_worker() {
 - レーンのフォルダ：$lane_dir（RELAY_NAME=$NAME、RELAY_LANE=$n）
 - 一時ファイルの置き場：$work_tmp（RELAY_TMP=$work_tmp）
 - 新しく足す項目に使う番号：${newnums:-なし}（Q の番号が足りなければ Q?1・Q?2 の形で書く。${counter_hint}）
-- 使える排他の名前（[排他:名前]）：$excl_desc$(relay_check_prompt_note)"
+- 使える排他の名前（[排他:名前]）：$excl_desc$(relay_check_prompt_note)
+$(business_prompt "$lane_dir")"
   if [ "$MERGE_BRANCH" != "main" ]; then
     PROMPT="$PROMPT
 - マージ先ブランチ：${MERGE_BRANCH}（切り替え・push はしない）"
@@ -2838,6 +2896,7 @@ $(cat "$lane_dir/merge_fail_tail")"
 
   case "$ST" in
     "STOP: 要承認"*|"STOP:要承認"*|CONTINUE*|DONE*)
+      ensure_declaration "$n" "$item" || exit 0
       if [ "$COMMITS" -gt 0 ]; then
         commit_and_merge_phase "$n" "$item"
       else

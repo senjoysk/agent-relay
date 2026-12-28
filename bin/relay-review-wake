@@ -497,6 +497,7 @@ def _scan_once(
         # 「新 completion_id と旧 todo/held 状態が同時に観測される」競合を防ぐ。
         ledger_state, ledger, _ = view.load_ledger(proj_dir)
         ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
+        warning = view.decision_warning(ledger) if ledger_state == "ok" else ""
         held_map, finishing_unrecorded = _inspect_lanes(proj_dir)
         todo_lines, done_lines, stopped_lines = queue_view.parse_sections(proj_dir)
         todo_map = {}
@@ -641,6 +642,7 @@ def _scan_once(
                         if prev.get("completion_id") != item_cid:
                             status = view.derive_status(item)
                             events.append({
+                                **({"decision_warning": warning} if warning else {}),
                                 "kind": status,  # provisional | publish_pending | done
                                 "project": proj,
                                 "qid": qid,
@@ -801,6 +803,7 @@ def _scan_once(
                     _strip_owner_scoped_sigs(prev)
                     status = view.derive_status(item)
                     events.append({
+                        **({"decision_warning": warning} if warning else {}),
                         "kind": status,  # provisional | publish_pending | done
                         "project": proj,
                         "qid": qid,
@@ -962,6 +965,8 @@ def _format_notification(events, watch_items, *, hook_event_name="Stop"):
         kind = ev["kind"]
         proj = ev["project"]
         qid = ev.get("qid") or ""
+        if ev.get("decision_warning") and ev["decision_warning"] not in lines:
+            lines.append(ev["decision_warning"])
         if kind == "provisional":
             lines.append(
                 f"agent-relay {proj} {qid} が仮完了しました。"

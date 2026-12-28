@@ -162,6 +162,32 @@ class RelayMcpAndTakeoverTests(unittest.TestCase):
         replies = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
         return replies
 
+    def test_human_answer(self):
+        path = self.proj / "done-status.json"
+        ledger = json.loads(path.read_text())
+        rec = ledger["items"]["Q10"]
+        rec["checks"][0]["kind"] = "hearing_added"
+        rec["checks"].append(dict(rec["checks"][0], id="C3", kind="undeclared_decision", fingerprint="demo"))
+        rec["next_check_seq"] = 4
+        path.write_text(json.dumps(ledger))
+        def call(name, **args):
+            return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "relay_done_" + name, "arguments": dict(project="demo", **args)}}
+        link = dict(origin_item="Q10", target_item="Q11", check_id="C1")
+        replies = self._run_mcp_session([
+            call("resolve", item="Q10", check_id="C1"),
+            call("link", **link),
+            call("resolve", item="Q10", all_checks=True),
+            call("resolve", item="Q10", check_id="C3", human_answer="現状を維持", outcome="kept"),
+            call("link", **link, human_answer="計算を変更", cause="その他"),
+            call("show", item="Q10"),
+        ])
+        errors = [r["result"]["isError"] for r in replies]
+        self.assertEqual(errors[:2], [True, True])
+        self.assertEqual(errors[3:], [False, False, False])
+        self.assertIn("現状を維持", replies[-1]["result"]["content"][0]["text"])
+        self.assertIn("計算を変更", replies[-1]["result"]["content"][0]["text"])
+
     def test_requester_inference_and_mcp_isolation(self):
         claude = {"CLAUDE_CODE_SESSION_ID": "demo-1"}
         codex = {"CODEX_THREAD_ID": "demo-2"}

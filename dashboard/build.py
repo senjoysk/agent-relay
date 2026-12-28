@@ -595,7 +595,7 @@ function renderDoneStatusPanel(v){{
     return;
   }}
   const items=v.items||[], tasks=v.tasks||[], requesters=v.requesters||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
-  const tasksHtml=renderDoneTasksBox(tasks);
+  const tasksHtml=(v.decision_warning?'<p class="t ng">'+esc(v.decision_warning)+'</p>':'')+renderDoneTasksBox(tasks);
   const reqBoxHtml=renderRequestersBox(requesters);
   const histHtml=renderBrowserHistoryBox(recentBc);
   if(!items.length){{

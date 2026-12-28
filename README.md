@@ -555,6 +555,26 @@ MCP の `relay_queue_insert` はサーバーの会話 ID を使わない。呼�
 
 ## ダッシュボード（案件の進み具合と、時間・費用）
 
+### 業務判断の届け出と人の回答
+
+案件の config に `REQUIRE_DECISION_DECLARATION=1` を設定すると、完了報告に届け出がない場合、取り込み前に同じ会話へ最大2回書き直しを依頼する。直らなければ HOLD にする。既定の 0 ではこの必須チェックを行わない。項目を残す空の done.md は対象外。
+
+- 要件・回答・項目にない計算、権限や通知先、値の消去・保存条件、業務手順や状態別の扱いを決めたら、レーンの decisions.md に1件1行で書く。該当しなければ done.md の完了行に「届け出：なし（計算・権限・データ・業務を見た）」を付ける。
+- 意図メモの「こちらで決めたこと」も1件1行で書く。「なし」と「了承済み」を除いて仮決めに載る。意図レビューは差分を合意・回答済みの質問表・届け出と照合し、未届けを個別に指摘する。意図メモがない項目もレビューする場合は `INTENT_REVIEW=1` と `INTENT_REVIEW_FALLBACK_QUEUE=1` を設定する。
+- `PRINCIPLES_FILE` は REPO 基準の相対パスか絶対パス。内容を作り手と意図レビューに渡す。読めなければ警告して続行する。
+- 仮決め・追加ヒアリング・未届けは仮完了に残し、ループは次へ進む。既存の完全完了に遡ってチェックを追加しない。`resolve --all` は人の回答が必要なものを除く。
+
+```sh
+agent-relay demo done-status resolve Q10 C1 --human-answer "未入力はゼロでよい" --outcome kept
+agent-relay demo done-status link Q10 Q11 C2 --human-answer "未入力のまま保存する" --cause "業務の意味を確かめなかった"
+agent-relay demo done-status show Q10
+agent-relay demo done-status --weekly
+```
+
+変更は link で changed として記録し、修正項目の完全完了で解消する。原因は「未決定を手本にした」「決まっている手本を探さなかった」「業務の意味を確かめなかった」「考え方が書かれていなかった」「その他」から選ぶ。MCP では human_answer、outcome、cause を使う。週別集計は各チェックの最新回答日を基準に維持・変更の件数と割合、原因別件数を表示する。導入後の直近20完了で届け出と未届けの指摘がともに0件ならダッシュボードと担当者の見張り通知に警告が出る。
+
+### 通常の確認チェック
+
 レビュー後、確認したチェックを `agent-relay <案件> done-status resolve Qnn C1 "確認結果"` で解消する。ループ停止中も `dashboard.json` があれば再生成が走り、開いている画面は約30秒ごとに最新状態を読み込む。表示が残る場合は `done-status show Qnn` で他の未解消チェックを確認し、台帳と表示が違えば案件フォルダの `dashboard.err` と `dashboard-now.err` を確認する。
 
     python3 /path/to/agent-relay/dashboard/build.py <案件>   # 作り直す（数秒）

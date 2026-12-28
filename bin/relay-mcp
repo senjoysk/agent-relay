@@ -59,7 +59,8 @@ PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
   - 明白な不具合・意図ズレ → `relay_queue_insert` で修正キューを積み、`relay_done_link` で元項目へ紐づける（修正項目が完全 done になると自動で連鎖解消される）
   - `publish_pending` の公開作業完了後 → `relay_done_resolve_publish` でチェック済み分のみ一括消化して完全 done へ進める
 - 必ず人へ確認する作業：
-  - 仮決め（provisional_decision）の採否・仕様変更判断
+  - 仮決め（provisional_decision）・未届け（undeclared_decision）の採否・仕様変更判断
+  - これらと hearing_added は人の回答を human_answer に記録。維持なら resolve で outcome=kept、変更なら link で cause を指定する。回答を推測しない。
   - 未回答のヒアリング（hearing_added）への回答や、要件解釈が割れる点
 """
 
@@ -137,7 +138,9 @@ TOOL_DEFS: List[Dict[str, Any]] = [
                 "project": {"type": "string"},
                 "item": {"type": "string", "pattern": "^Q\\d+$"},
                 "check_id": {"type": "string", "description": "特定のチェック番号（例: C1）。省略時は唯一の未解消チェックを対象"},
-                "all_checks": {"type": "boolean", "default": False, "description": "未解消の要確認チェックをすべて解消"},
+                "human_answer": {"type": "string", "description": "業務判断・ヒアリングには人の回答が必須"},
+                "outcome": {"type": "string", "enum": ["kept"], "description": "変更なら relay_done_link を使用"},
+                "all_checks": {"type": "boolean", "default": False, "description": "人の回答が必要なものを除いて一括解消"},
                 "note": {"type": "string", "description": "確認結果メモ"},
             },
         },
@@ -152,6 +155,9 @@ TOOL_DEFS: List[Dict[str, Any]] = [
             "properties": {
                 "project": {"type": "string"},
                 "origin_item": {"type": "string", "pattern": "^Q\\d+$"},
+                "human_answer": {"type": "string", "description": "業務判断・ヒアリングには人の回答と原因が必須"},
+                "outcome": {"type": "string", "enum": ["changed"]},
+                "cause": {"type": "string", "enum": ["未決定を手本にした", "決まっている手本を探さなかった", "業務の意味を確かめなかった", "考え方が書かれていなかった", "その他"]},
                 "target_item": {"type": "string", "pattern": "^Q\\d+$"},
                 "check_id": {"type": "string"},
                 "note": {"type": "string"},
@@ -332,38 +338,32 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
         rc, out, err = _run_relay(cmd, timeout=30)
         return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
 
-    if name == "relay_done_resolve":
-        item = str(a.get("item") or "").strip()
+    if name in ("relay_done_resolve", "relay_done_link"):
+        linking = name == "relay_done_link"
+        item = str(a.get("origin_item" if linking else "item") or "").strip()
         if not QID_RE.match(item):
             return False, f"不正な項目番号：{item!r}"
-        cmd = [proj, "done-status", "resolve", item]
+        cmd = [proj, "done-status", "link" if linking else "resolve", item]
+        if linking:
+            target = str(a.get("target_item") or "").strip()
+            if not QID_RE.match(target):
+                return False, f"不正な項目番号：{target!r}"
+            cmd.append(target)
         cid = str(a.get("check_id") or "").strip()
         if cid:
             if not CID_RE.match(cid):
                 return False, f"不正なチェック番号：{cid!r}"
             cmd.append(cid)
-        if a.get("all_checks"):
+        note = str(a.get("note") or "").strip()
+        if note:
+            cmd.append(note)
+        if not linking and a.get("all_checks"):
             cmd.append("--all")
-        note = str(a.get("note") or "").strip()
-        if note:
-            cmd.append(note)
-        rc, out, err = _run_relay(cmd, timeout=30)
-        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
-
-    if name == "relay_done_link":
-        origin = str(a.get("origin_item") or "").strip()
-        target = str(a.get("target_item") or "").strip()
-        if not QID_RE.match(origin) or not QID_RE.match(target):
-            return False, f"不正な項目番号：{origin!r} -> {target!r}"
-        cmd = [proj, "done-status", "link", origin, target]
-        cid = str(a.get("check_id") or "").strip()
-        if cid:
-            if not CID_RE.match(cid):
-                return False, f"不正なチェック番号：{cid!r}"
-            cmd.append(cid)
-        note = str(a.get("note") or "").strip()
-        if note:
-            cmd.append(note)
+        for field in ("human_answer", "outcome", "cause"):
+            if field in a:
+                if not isinstance(a[field], str):
+                    return False, f"{field} は文字列で指定してください"
+                cmd.append("--" + field.replace("_", "-") + "=" + a[field])
         rc, out, err = _run_relay(cmd, timeout=30)
         return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
 

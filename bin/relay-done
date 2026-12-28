@@ -48,6 +48,7 @@ SEVERITY_LABELS = {
     'missing': '未実装',
     'unintended': '意図外変更',
     'note': '補足',
+    'undeclared_decision': '未届けの業務判断',
 }
 BROWSER_SEVERITY_LABELS = {
     'bug': '不具合',
@@ -291,6 +292,26 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
                     'resolved_by': None,
                 })
                 seq += 1
+    if rec.get('decision_tracking'):
+        known = {c.get('fingerprint') for c in checks}
+        reported = {c.get('text', '').lstrip('- ') for c in checks
+                    if c['kind'] == 'provisional_decision' and c.get('completion_id') == completion_id}
+        for f in review_obj.get('findings') or []:
+            if not isinstance(f, dict) or f.get('severity') != 'undeclared_decision':
+                continue
+            title = dsv.clean_text(f.get('title'), 120)
+            actual = dsv.clean_text(f.get('actual'), 300)
+            location = dsv.clean_text(f.get('location'), 200)
+            text = f'{title} ／ {actual} ／ {location}'
+            fp = f'undeclared_decision:{completion_id}:{_sha16(text)}'
+            if fp in known or title in reported or actual in reported:
+                continue
+            known.add(fp)
+            checks.append(dict(id=f'C{seq}', fingerprint=fp, completion_id=completion_id,
+                               kind='undeclared_decision', source=src, hearing_ids=[], text=text,
+                               state='open', linked_item=None, note='', created_at=now_str,
+                               resolved_at=None, resolved_by=None))
+            seq += 1
     rec['next_check_seq'] = seq
 
 
@@ -478,6 +499,18 @@ def _detect_hearing_additions(relay_dir, repo, base_oid, head_oid):
     return out
 
 
+def author_decisions(text):
+    active = False
+    for line in text.splitlines():
+        heading = re.match(r'^\s*#{1,6}\s*(.+)', line)
+        if heading:
+            active = heading[1].strip(' #') == 'こちらで決めたこと'
+        elif active:
+            body = re.sub(r'^\s*(?:[-*+] |\d+[.)] )?', '', line).strip()
+            if body and body.rstrip('。') not in ('なし', '-', '*') and '了承済み' not in body:
+                yield body
+
+
 def _detect_checks(relay_dir, repo, payload, provisional_diff_paths='', check_summary_regex='', check_ignore_regex=''):
     """payload（done_payload）と repo から 3 条件のチェック候補を機械検出する。"""
     detected = []
@@ -497,6 +530,14 @@ def _detect_checks(relay_dir, repo, payload, provisional_diff_paths='', check_su
             'hearing_ids': hids,
             'text': line,
         })
+
+    known = {c['text'].lstrip('- ') for c in detected}
+    for body in author_decisions(payload.get('intent_snapshot') or ''):
+        line = dsv.clean_text(body)
+        if line and line not in known:
+            known.add(line)
+            detected.append(dict(fingerprint=f'author:{_sha16(line)}', kind='provisional_decision',
+                                 source='intent.md', hearing_ids=_extract_hearing_ids(line), text=line))
 
     base_oid = payload.get('base_oid') or ''
     head_oid = payload.get('head_oid') or ''
@@ -586,6 +627,8 @@ def _apply_transitions(data, before_statuses, now_str):
             changed = False
             for c in origin_rec.get('checks') or []:
                 if c.get('state') == 'linked' and c.get('linked_item') == target:
+                    if c['kind'] in dsv.HUMAN_KINDS and not c.get('human_answer'):
+                        continue
                     c['state'] = 'resolved'
                     c['resolved_at'] = now_str
                     c['resolved_by'] = target
@@ -723,6 +766,9 @@ def cmd_record(args):
 
     items = data['items']
     existing = items.get(qid)
+    new_event = not existing or existing.get('completion_id') != completion_id
+    if not new_event and not existing.get('decision_tracking'):
+        detected = [c for c in detected if c['source'] != 'intent.md']
     summary = dsv.clean_text(payload.get('done_line') or '')
     base_oid = payload.get('base_oid') or None
     head_oid = payload.get('head_oid') or None
@@ -836,6 +882,12 @@ def cmd_record(args):
             apply_ir = ir_obj is not None
         existing['next_check_seq'] = seq
 
+    if new_event:
+        items[qid]['decision_tracking'] = True
+        window = data.setdefault('decision_window', [])
+        window.append([qid, completion_id])
+        del window[:-20]
+
     if apply_ir and ir_obj is not None:
         rel_report, rep_err = _save_immutable_report(relay_dir, qid, ir_obj)
         if rep_err:
@@ -895,6 +947,11 @@ def cmd_list(args):
     if args.json:
         print(json.dumps(view, ensure_ascii=False, indent=2))
         return 0
+    if args.weekly:
+        print(json.dumps(view.get('decision_weeks', {}), ensure_ascii=False, indent=2))
+        return 0
+    if view.get('decision_warning'):
+        print(view['decision_warning'])
     rows = view['all_items'] if args.all else view['items']
     pub_rows = view.get('publish_pending_items') or []
     tasks = view.get('tasks') or []
@@ -1003,6 +1060,8 @@ def cmd_show(args):
     for c in target['checks']:
         print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}（source={c['source']}）")
         print(f"    内容：{c['display_text']}")
+        if c.get('human_answer'):
+            print(f"    人の回答（{c['outcome']} {c['cause']}）：{c['human_answer']}")
         if c['hearings']:
             for h in c['hearings']:
                 q = f"（{h['question']}）" if h['question'] else ''
@@ -1035,6 +1094,26 @@ def cmd_show(args):
     return 0
 
 
+CAUSES = ('未決定を手本にした', '決まっている手本を探さなかった',
+          '業務の意味を確かめなかった', '考え方が書かれていなかった', 'その他')
+
+
+def record_answer(check, args, outcome):
+    if check['kind'] not in dsv.HUMAN_KINDS:
+        return True
+    if outcome == 'kept' and check['state'] == 'linked':
+        print('修正項目の完了を待ってください。変更を取り消す場合は先に unlink してください', file=sys.stderr)
+        return False
+    answer = args.human_answer.strip()
+    if not answer or args.outcome != outcome or (outcome == 'changed' and not args.cause):
+        print('人の回答 --human-answer と、維持なら resolve --outcome kept、'
+              '変更なら link --cause 原因（--outcome changed）が必要です', file=sys.stderr)
+        return False
+    check.update(human_answer=answer, outcome=outcome, answered_at=_now_str(),
+                 cause=args.cause if outcome == 'changed' else '')
+    return True
+
+
 def cmd_resolve(args):
     relay_dir = Path(args.dir)
     data = _load_for_write(relay_dir)
@@ -1062,6 +1141,13 @@ def cmd_resolve(args):
         print(f'エラー：{err}', file=sys.stderr)
         return 1
 
+    if args.all:
+        selected = [c for c in selected if c['kind'] not in dsv.HUMAN_KINDS]
+        if not selected:
+            print('人の回答が必要なチェックは --all の対象外です', file=sys.stderr)
+            return 1
+    elif not record_answer(selected[0], args, 'kept'):
+        return 1
     before_statuses = _snapshot_statuses(data)
     now_str = _now_str()
     for c in selected:
@@ -1423,7 +1509,7 @@ def cmd_apply_browser_check(args):
         now_str = _now_str()
         before_statuses = _snapshot_statuses(data)
         raw_verdict = str(report_obj.get('verdict') or 'error')
-        allow_auto = bool(args.allow_auto_resolve and not args.reuse_running and exp_app_rev and exp_app_fp)
+        allow_auto = bool(target_c['kind'] not in dsv.HUMAN_KINDS and args.allow_auto_resolve and not args.reuse_running and exp_app_rev and exp_app_fp)
         if raw_verdict == 'ok' and not allow_auto:
             final_verdict = 'ok_unverified_rev'
         elif raw_verdict in ('ok', 'ok_unverified_rev', 'needs_fix', 'unclear', 'error'):
@@ -1795,7 +1881,7 @@ def cmd_takeover(args):
                 '代理引き継ぎ開始時の requester set による担当引き継ぎ記録',
             ],
             'ask_human': [
-                '仮決め（provisional_decision）の採否・仕様変更の判断',
+                '仮決め（provisional_decision）・未届けの業務判断（undeclared_decision）の採否・仕様変更の判断',
                 '未回答ヒアリング（hearing_added）への回答・要件解釈が割れる点',
                 '不具合か仕様変更かの判断が曖昧な点',
             ],
@@ -2043,6 +2129,8 @@ def cmd_link(args):
         return 1
 
     c = selected[0]
+    if not record_answer(c, args, 'changed'):
+        return 1
     c['state'] = 'linked'
     c['linked_item'] = target
     c['resolved_at'] = None
@@ -2260,6 +2348,7 @@ def build_parser():
 
     pl = sub.add_parser('list')
     pl.add_argument('dir')
+    pl.add_argument('--weekly', action='store_true')
     pl.add_argument('--all', action='store_true')
     pl.add_argument('--json', action='store_true')
     pl.add_argument('--repo', default='')
@@ -2278,6 +2367,8 @@ def build_parser():
     prs.add_argument('target', nargs='?', default='')
     prs.add_argument('note', nargs='*')
     prs.add_argument('--all', action='store_true')
+    prs.add_argument('--human-answer', default='')
+    prs.add_argument('--outcome', choices=('kept', 'changed'))
     prs.set_defaults(func=cmd_resolve)
 
     prt = sub.add_parser('resolve-tasks')
@@ -2320,6 +2411,9 @@ def build_parser():
     plk.add_argument('target_item')
     plk.add_argument('check_or_note', nargs='?', default='')
     plk.add_argument('note', nargs='*')
+    plk.add_argument('--human-answer', default='')
+    plk.add_argument('--outcome', choices=('changed',), default='changed')
+    plk.add_argument('--cause', choices=CAUSES)
     plk.set_defaults(func=cmd_link)
 
     pul = sub.add_parser('unlink')

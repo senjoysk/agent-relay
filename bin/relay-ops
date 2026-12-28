@@ -3125,6 +3125,7 @@ def cmd_finish_lane(argv):
                     "content_hash": content_hash,
                     "done_line": norm_done_line,
                     "decisions": dec_lines,
+                    "intent_snapshot": read_text(lane_dir / "intent.md"),
                     "state_tail": st_tail,
                     "base_oid": fstate.get("base_oid"),
                     "head_oid": fstate.get("head_oid"),

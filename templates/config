@@ -1,5 +1,7 @@
 # agent-relay の案件の設定（zsh で読み込む）
 REPO=/path/to/repo
+REQUIRE_DECISION_DECLARATION=0  # 1 で完了報告に業務判断の届け出か「なし」を必須にする
+# PRINCIPLES_FILE=docs/principles.md  # 作り手・意図レビューに毎回渡す。相対パスは REPO 基準
 MODEL=sonnet            # 書き手の既定。項目に [Opus] があれば opus
 PERMISSION_MODE=auto
 LANES=1                 # 1 でも lanes/1 の worktree で回す（2 以上で並列）

@@ -53,9 +53,11 @@ agent-relay <案件> done-status takeover --requester <tool>:<session_id>
   2. 明白な画面不具合・意図ズレ → 修正キューを積んで `agent-relay <案件> done-status link <元Qnn> <修正Qmm>`（修正 Q が完全 `done` になれば自動で連鎖解消）
   3. `publish_pending` 項目の公開作業（ビューア公開など案件の公開手順に従う）→ 公開後に `agent-relay <案件> done-status resolve-publish [ターゲット] --note "公開済"` でチェック済み分のみ一括消化して完全 `done` へ
 - **必ず人に確認すること**：
-  1. 仮決め（`provisional_decision`）の採否・仕様変更の判断
+  1. 仮決め（`provisional_decision`）・未届けの業務判断（`undeclared_decision`）の採否・仕様変更の判断
   2. 未回答ヒアリング（`hearing_added`）への回答、要件解釈が割れる点
   3. 挙動が「バグ」か「意図した仕様」か判定できない点
+
+仮決め・未届け・追加ヒアリングは人の回答を推測で埋めない。維持なら `resolve Qnn C番号 --human-answer "回答原文" --outcome kept`、変更なら `link Qnn Qmm C番号 --human-answer "回答原文" --cause "原因"` で修正項目に紐づける。MCP でも human_answer と outcome または cause を指定する。
 
 ## 5. 完了・停止の通知を受けたら
 - **仮完了（`provisional`）**：`takeover Qnn` で現在の担当・未解消チェックを再確認する。通知前に見た証跡は最新のものを読み直し、担当が一致し検証できたチェックごとに直ちに `agent-relay <案件> done-status resolve Qnn C番号 "確認結果"`（MCP は `relay_done_resolve`）を実行する。判断が必要なものは残し、最後に `done-status show Qnn` で残件を確認する。
