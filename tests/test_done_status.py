@@ -634,6 +634,56 @@ console.log(panelInner);
         self.assertIn('class="ds-card"', res.stdout)
         self.assertIn('<span class="ds-body">画面レイアウトを確認</span>', res.stdout)
 
+    def test_review_wake_and_resolve_after_loop_stops(self):
+        import time
+        env = dict(os.environ, AGENT_RELAY_HOME=str(self.home))
+        env.pop("RELAY_LANE", None)
+        cli = [str(BIN_DIR / 'agent-relay'), 'demo']
+        (self.proj / 'queue.md').write_text(
+            '次の番号：Q20\n\n## 次にやる\n- Q10 demo\n\n## 止めたもの（人が見る）\n\n## 済んだもの\n')
+        result = _run_cmd(cli + ['requester', 'set', 'Q10', 'claude:demo'], env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lane = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: demo\n', done_text='- Q10 demo\n')
+        for cmd in ([BIN_DIR / 'relay-ops', 'finish-lane', self.proj, lane, 'continue'],
+                    [BIN_DIR / 'relay-done', 'record', self.proj, self.repo, lane / 'finish-state.json'],
+                    [sys.executable, DASH_DIR / 'build.py', 'demo']):
+            result = _run_cmd(cmd, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def wake(sid='demo', mcp=False, **extra):
+            event = dict(session_id=sid, hook_event_name='PostToolUse', tool_name='Bash',
+                         tool_input={'command': 'agent-relay demo queue-edit insert --top "- Q? demo"'},
+                         tool_response={'stdout': 'queue.md を更新した\nQ10\n'})
+            if mcp:
+                event.update(tool_name='mcp__agent-relay__relay_queue_insert',
+                             tool_input={'project': 'demo'}, tool_response=[{'type': 'text', 'text': 'Q10'}])
+            return subprocess.run([sys.executable, '-I', BIN_DIR / 'relay-review-wake'],
+                                  input=json.dumps(event), env=dict(env, **extra), timeout=4,
+                                  text=True, capture_output=True)
+
+        self.assertEqual(wake('other').returncode, 0)
+        self.assertEqual(wake(RELAY_LANE='1').returncode, 0)
+        for mcp in (False, True):
+            notice = wake(mcp=mcp)
+            self.assertEqual(notice.returncode, 2, notice.stderr)
+            self.assertIn('done-status takeover Q10', notice.stderr)
+
+        def counts():
+            js = (self.proj / 'dashboard-now.js').read_text()
+            return json.loads(js.split(' = ', 1)[1].rstrip(';\n'))['done_status']['counts']
+
+        self.assertEqual(counts()['provisional'], 1)
+        result = _run_cmd(cli + ['done-status', 'resolve', 'Q10', 'C1', 'demo'], env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(wake().returncode, 0)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if counts()['done'] == 1 and '仮完了・要確認なし' in (self.proj / 'dashboard.html').read_text():
+                break
+            time.sleep(0.1)
+        self.assertEqual(counts()['provisional'], 0)
+        self.assertIn('仮完了・要確認なし', (self.proj / 'dashboard.html').read_text())
+
     def test_requester_tracking_handoff_and_publish_pending_cascade(self):
         env = {
             **os.environ,

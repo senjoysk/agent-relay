@@ -3638,6 +3638,12 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
             print(f"挿入できない依頼主指定：{rerr}", file=sys.stderr)
             return 2
         req_parsed = (rt, rs, requester_label)
+    elif not os.environ.get("RELAY_LANE"):
+        candidates = [(tool, os.environ[name]) for tool, name in (
+            ("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID")
+        ) if os.environ.get(name)]
+        if len(candidates) == 1 and REQUESTER_SESSION_RE.fullmatch(candidates[0][1]):
+            req_parsed = (*candidates[0], requester_label)
 
     intent_bytes = None
     if intent_file is not None or intent_stdin:
@@ -3788,6 +3794,8 @@ def _queue_edit_insert(d, q_path, edit_path, base_path, sha_path, args):
             _, rserr = _record_requester_entry(d, inserted_qid, req_parsed[0], req_parsed[1], req_parsed[2])
             if rserr:
                 print(f"警告：依頼主の記録に失敗した（{inserted_qid}：{rserr}）", file=sys.stderr)
+        elif not os.environ.get("RELAY_LANE"):
+            print(f"警告：依頼主なし。requester set {inserted_qid} <tool>:<session_id> で記録できる", file=sys.stderr)
         if assigned_id:
             print(assigned_id)
         if "[仕切り]" in line:

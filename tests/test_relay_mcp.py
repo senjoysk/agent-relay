@@ -162,6 +162,50 @@ class RelayMcpAndTakeoverTests(unittest.TestCase):
         replies = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
         return replies
 
+    def test_requester_inference_and_mcp_isolation(self):
+        claude = {"CLAUDE_CODE_SESSION_ID": "demo-1"}
+        codex = {"CODEX_THREAD_ID": "demo-2"}
+        cases = [
+            (claude, [], "claude:demo-1"),
+            (codex, [], "codex:demo-2"),
+            ({**claude, **codex}, [], None),
+            ({}, [], None),
+            ({**claude, **codex}, ["--requester", "agy:demo"], "agy:demo"),
+            ({**claude, "RELAY_LANE": "1"}, [], None),
+            ({"CODEX_THREAD_ID": "bad id"}, [], None),
+            ({"CLAUDE_CODE_SESSION_ID": "x" * 129}, [], None),
+        ]
+        store = self.proj / "requesters.json"
+        for env, options, expected in cases:
+            with self.subTest(env=env):
+                result = subprocess.run([RELAY_BIN, "demo", "queue-edit", "insert", "--top",
+                                         *options, "--", "- Q? demo"], env={**self.env, **env},
+                                        capture_output=True, text=True, check=True)
+                qid = result.stdout.strip().splitlines()[-1]
+                record = json.loads(store.read_text())["items"].get(qid)
+                self.assertEqual(expected, record and (record["tool"] + ":" + record["session_id"]))
+                self.assertEqual("依頼主なし" in result.stderr, not expected and "RELAY_LANE" not in env)
+        self.env.update(codex, RELAY_LANE="1")
+        reply = self._run_mcp_session([{
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "relay_queue_insert", "arguments": {"project": "demo", "line": "- Q? demo"}},
+        }])[0]["result"]
+        self.assertFalse(reply["isError"])
+        message = reply["content"][0]["text"]
+        qid = re.search(r"^Q[0-9]+$", message, re.M).group()
+        self.assertIn(f"依頼主なし。requester set {qid}", message)
+        self.assertNotIn(qid, json.loads(store.read_text())["items"])
+
+    def test_unassigned_takeover(self):
+        def get(*args):
+            result = subprocess.run([RELAY_BIN, "demo", "done-status", "takeover", "--json", *args],
+                                    capture_output=True, text=True, check=True, env=self.env)
+            return json.loads(result.stdout)
+        filtered = get("--requester", "claude:demo")
+        self.assertEqual(filtered["items"], [])
+        self.assertEqual(filtered["unassigned_counts"]["provisional"], 1)
+        self.assertEqual([item["id"] for item in get("--unassigned")["items"]], ["Q10"])
+
     def test_takeover_cli_bundles_context_and_rejects_traversal_report(self):
         r_md = subprocess.run(
             [str(RELAY_BIN), "demo", "done-status", "takeover"],

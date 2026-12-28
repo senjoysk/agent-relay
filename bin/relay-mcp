@@ -50,7 +50,7 @@ PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
    - `relay_takeover` は対象項目の意図メモ（intents/Qnn.md）、変更概要、未解消チェック、ヒアリング回答状況、ブラウザ検証の不具合詳細・スクショ絶対パス（Read 可）、案件共通ブラウザガイドを一括で返す。
 
 ## 3. 複数の親セッションがある場合・親が見つからない場合
-- 複数親セッションが並立しているときは、キュー投入時に `relay_queue_insert` へ `requester`（`<tool>:<session_id>`）と `requester_label` を渡すと担当が分離される。
+- キュー投入時には毎回、呼び出し元で確認した会話 ID を使い、 `relay_queue_insert` へ `requester`（`<tool>:<session_id>`）と `requester_label` を渡すと担当が分離される。
 - 親セッションが消えた・見つからない・未記録の場合は、どの新しいセッションからでも `relay_takeover` で文脈を取得して代理監督できる。引き継ぎを始めたら `relay_set_requester` で自分のセッションを記録してよい。
 
 ## 4. 代理・監督の判断基準
@@ -106,6 +106,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
                 "project": {"type": "string"},
                 "item": {"type": "string", "description": "特定項目 Qnn のみ取得する場合に指定"},
                 "requester": {"type": "string", "description": "特定依頼主（tool:session_id または ID 先頭）で絞り込む"},
+                "unassigned": {"type": "boolean", "description": "依頼主未設定のみ。requester と併用不可"},
                 "include_done": {"type": "boolean", "default": False},
                 "format": {"type": "string", "enum": ["markdown", "json"], "default": "markdown"},
             },
@@ -174,7 +175,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
     },
     {
         "name": "relay_queue_insert",
-        "description": "queue.md へ安全に新規項目を 1 行挿入する（- Q? で自動採番）。意図メモと依頼主セッション ID も同時記録できる。",
+        "description": "queue.md へ安全に新規項目を 1 行挿入する（- Q? で自動採番）。依頼主は呼び出し元で確認した requester を明示。省略時は自動推定せず警告する。未設定なら relay_set_requester で補う。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -187,7 +188,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
                 "exclusives": {"type": "array", "items": {"type": "string"}, "default": []},
                 "barrier": {"type": "boolean", "default": False},
                 "intent_markdown": {"type": "string", "description": "任意：intents/<Qnn>.md として保存する意図メモ本文"},
-                "requester": {"type": "string", "description": "任意：依頼主 '<tool>:<session_id>'（claude/codex/gemini/agy）"},
+                "requester": {"type": "string", "description": "呼び出した会話の依頼主（省略時は未記録） '<tool>:<session_id>'（claude/codex/gemini/agy）"},
                 "requester_label": {"type": "string", "description": "任意：依頼主の短い表示名"},
             },
         },
@@ -242,10 +243,11 @@ def _validate_project(project: Any) -> Tuple[str, str]:
     return name, ""
 
 
-def _run_relay(args: List[str], stdin_text: Optional[str] = None, timeout: int = 120) -> Tuple[int, str, str]:
+def _run_relay(args: List[str], stdin_text: Optional[str] = None, timeout: int = 120, *, env=None) -> Tuple[int, str, str]:
     proc = subprocess.run(
         [str(AGENT_RELAY_BIN), *args],
         input=stdin_text,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -308,6 +310,8 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
         req = str(a.get("requester") or "").strip()
         if req:
             cmd.extend(["--requester", req])
+        if a.get("unassigned"):
+            cmd.append("--unassigned")
         if a.get("include_done"):
             cmd.append("--all")
         if str(a.get("format") or "markdown").lower() == "json":
@@ -413,8 +417,15 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
             cmd.append("--intent-stdin")
             stdin_val = intent_md
         cmd.extend(["--", line])
-        rc, out, err = _run_relay(cmd, stdin_text=stdin_val, timeout=30)
-        return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
+        # 常駐サーバーの起動元は呼び出した会話と異なる場合がある。
+        env = os.environ.copy()
+        for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "RELAY_LANE"):
+            env.pop(key, None)
+        rc, out, err = _run_relay(cmd, stdin_text=stdin_val, timeout=30, env=env)
+        if rc:
+            return False, err.strip() or out.strip()
+        warnings = [line for line in err.splitlines() if line.startswith("警告：依頼主")]
+        return True, "\n".join([out.strip(), *warnings])
 
     if name == "relay_set_requester":
         item = str(a.get("item") or "").strip()

@@ -34,6 +34,8 @@ agent-relay <案件> done-status takeover --requester <tool>:<session_id>
 ※ MCP 接続時は `relay_takeover(project="<案件>")` を呼ぶ。
 これにより、意図メモ（`intents/<Qnn>.md`）・変更ファイル一覧・未解消チェック・ヒアリング回答状況・ブラウザ検証レポートとスクショ絶対パス・`browser-context.md` が 1 回で揃う。
 
+担当で絞り込んだときも依頼主未設定の件数を確認し、残件があれば `agent-relay <案件> done-status takeover --unassigned` または `relay_takeover` の `unassigned: true` で確認する。担当不明のまま自分の項目として解消しない。
+
 ## 3. 複数の親セッション並立・親不在時の扱い
 - **複数親セッションが同時にある場合**：
   - どの項目を自分が担当しているか識別できるよう、キュー投入時は `--requester <tool>:<session_id> --requester-label "<短い役割名>"` を付ける（`<tool>` は `claude` / `codex` / `gemini` / `agy`）。
@@ -55,7 +57,15 @@ agent-relay <案件> done-status takeover --requester <tool>:<session_id>
   2. 未回答ヒアリング（`hearing_added`）への回答、要件解釈が割れる点
   3. 挙動が「バグ」か「意図した仕様」か判定できない点
 
-## 5. 新規キュー投入の標準手順
+## 5. 仮完了の通知を受けたら
+- `takeover Qnn` で現在の担当・未解消チェックを再確認する。通知前に見た証跡は最新のものを読み直す。
+- 担当が一致し、検証できたチェックごとに、直ちに `agent-relay <案件> done-status resolve Qnn C番号 "確認結果"` を実行する。MCP では `relay_done_resolve` を使う。判断が必要なものは残す。
+- `done-status show Qnn` で状態と残件を確認する。レビューの報告だけでは仮完了は解消されない。
+
+## 6. 新規キュー投入の標準手順
+- 親が1つでも毎回依頼主を記録する。MCP はサーバーの会話 ID を使わず、呼び出した会話で確認した `requester` を明示する。未記録の警告があれば確認後に `relay_set_requester` で補う。
+- CLI は `CLAUDE_CODE_SESSION_ID` と `CODEX_THREAD_ID` の一方だけが有効な環境で自動記録する。両方ある場合は確認済みの ID を明示する。レーン内は自動記録しない。
+- Claude のレビュー通知 Hook を使う場合は、投入時に担当を記録し、Bash では単独コマンドで投入する。後付けでは監視は始まらない。
 ```bash
 agent-relay <案件> queue-edit insert --top \
   --intent-file /path/to/intent.md \

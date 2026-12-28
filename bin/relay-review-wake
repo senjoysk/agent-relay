@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Claude Code PostToolUse 用。自分が投入した項目の初回仮完了を待つ。"""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import time
+
+
+def target(event):
+    if event.get("hook_event_name") != "PostToolUse" or event.get("agent_id"):
+        return None
+    tool = event.get("tool_name")
+    args = event.get("tool_input") or {}
+    result = event.get("tool_response") or {}
+    line = ""
+    if tool == "Bash":
+        command = args.get("command", "")
+        if "queue-edit" not in command:
+            return None
+        parts = shlex.split(command)
+        if len(parts) < 5 or Path(parts[0]).name != "agent-relay" or parts[2:4] != ["queue-edit", "insert"]:
+            return None
+        project = parts[1]
+        line = parts[-1]
+        output = result.get("stdout", "")
+    elif tool == "mcp__agent-relay__relay_queue_insert":
+        project = args.get("project", "")
+        line = args.get("line", "")
+        if isinstance(result, str):
+            output = result
+        else:
+            blocks = result if isinstance(result, list) else result.get("content", [])
+            output = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+    else:
+        return None
+    ids = re.findall(r"^Q[0-9]+$", output, re.M)
+    explicit = re.match(r"^- (Q[0-9]+)(?:\s|[：:]|$)", line)
+    if not ids and explicit and "queue.md を更新した" in output:
+        ids = [explicit.group(1)]
+    if len(ids) != 1 or not re.fullmatch(r"[\w][\w.-]*", project):
+        return None
+    return project, ids[0]
+
+
+def watch(home, project, qid, sid, seconds=3600):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+    import done_status_view as view
+
+    directory = (home / project).resolve()
+    if directory.parent != home.resolve():
+        return 0
+    key = "claude:" + sid
+    deadline = time.monotonic() + seconds
+    previous = None
+    while time.monotonic() < deadline:
+        # 台帳が変わらなければ、項目ごとに全件の JSON を読み直さない。
+        stamp = tuple((path.stat().st_mtime_ns, path.stat().st_ino) if path.exists() else None
+                      for path in (directory / "requesters.json", directory / "done-status.json"))
+        if stamp == previous:
+            time.sleep(5)
+            continue
+        previous = stamp
+        owner = view.load_requesters(directory).get(qid)
+        if not owner or owner["key"] != key:
+            return 0
+        state, ledger, _ = view.load_ledger(directory)
+        if state not in ("ok", "missing"):
+            return 0
+        item = ledger["items"].get(qid)
+        if item:
+            recorded = view.normalize_requester(item.get("requester"))
+            if recorded and recorded["key"] == key and view.derive_status(item) == "provisional":
+                print(f"agent-relay {project} {qid} が仮完了しました。"
+                      f"agent-relay {project} done-status takeover {qid} で担当と内容を再確認し、"
+                      "自分の担当なら通知後に最新の証跡を読み直してレビューしてください。検証できたチェックごとに直ちに "
+                      f"agent-relay {project} done-status resolve {qid} C番号 '確認結果' を実行し、"
+                      f"agent-relay {project} done-status show {qid} で残件を確認してください。"
+                      "未検証・要判断の項目は残し、人に確認してください。",
+                      file=sys.stderr)
+                return 2
+            return 0
+        time.sleep(5)
+    return 0
+
+
+def main():
+    if os.environ.get("RELAY_LANE"):
+        return 0
+    try:
+        event = json.load(sys.stdin)
+        pair = target(event)
+        sid = event.get("session_id")
+        if pair and isinstance(sid, str) and sid:
+            return watch(Path(os.environ.get("AGENT_RELAY_HOME") or Path.home() / ".agent-relay"), *pair, sid)
+    except (ValueError, TypeError, AttributeError, OSError):
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

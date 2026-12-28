@@ -521,7 +521,45 @@ MERGE_BRANCH=feature/next agent-relay <案件> start
 - `INVENTORY_EVERY` 区切りごとに、`queue.md` の一番上に「`[Opus] [要承認] [排他:All]` memory の棚卸し」の項目を足す。区切りの会話は共通の指示の「memory の棚卸し」に従って一覧（`<案件>/memory-inventory-日付.md`）を作り、要承認で止まる（`SKIP_ON_STOP=1` なら「止めたもの」に移って次へ）
 - 監督は一覧を人に見せ、了承を得たものだけを消す（`trash`）・直す・リポジトリへ移す。済んだら項目を「済んだもの」へ。人の了承なしには消さない
 
+### 依頼主の記録と担当未設定の確認
+
+`queue-edit insert` は `--requester <tool>:<session_id>` を優先する。省略時は `CLAUDE_CODE_SESSION_ID` と `CODEX_THREAD_ID` の片方だけが設定され、既存の ID 形式に合うとき、それぞれ `claude:` または `codex:` を付けて記録する。両方ある・両方ない・不正な場合も挿入は成功し、標準エラーに後付け方法を表示する。`RELAY_LANE` 内は自動記録と省略警告を行わない。`queue-edit end` は対象外。
+
+MCP の `relay_queue_insert` はサーバーの会話 ID を使わない。呼び出し元で確認した `requester` を指定する。未指定なら結果の警告を確認し、`relay_set_requester` か `agent-relay demo requester set Q12 claude:<session_id>` で補う。
+
+`done-status takeover --requester <tool>:<session_id>` でも案件全体の依頼主未設定の残件数を確認できる。未設定分の詳細は `done-status takeover --unassigned` または `relay_takeover` の `unassigned: true` で確認する。
+
+### Claude Code の依頼主に仮完了を知らせる
+
+開いたままの Claude Code で、投入した項目が仮完了になったらレビューを促す。待機中でも新しいターンが始まり、モデル利用料が発生しうる。インストールだけでは無効。有効にするには Claude Code のユーザー設定の hooks に以下の PostToolUse を追加するか、次の JSON をファイルに保存し、パスを置き換えて `claude --settings /path/to/settings.json` で起動する。
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{
+      "matcher": "^(Bash|mcp__agent-relay__relay_queue_insert)$",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 -I /path/to/agent-relay/bin/relay-review-wake",
+        "asyncRewake": true,
+        "timeout": 3700
+      }]
+    }]
+  }
+}
+```
+
+Claude の Bash ツールで次のように単独コマンドとして投入する。投入時に依頼主を記録する。後付けでは監視は始まらない。
+
+```bash
+agent-relay demo queue-edit insert --top -- "- Q? 表示を確認する"
+```
+
+投入した1件ごとに Hook が最長1時間、5秒間隔で台帳を確認する。案件名は英数字・日本語・下線と、先頭以外のハイフン・ピリオドに対応。依頼主と Hook の会話 ID が一致し、最初の完了記録が仮完了なら1回だけ通知する。レーン内、会話終了後、監視期限後、再オープン時は通知しない。Hook 自体は台帳を変更しない。通知の有無にかかわらず、未解消の項目は `done-status takeover` で確認できる。
+
 ## ダッシュボード（案件の進み具合と、時間・費用）
+
+レビュー後、確認したチェックを `agent-relay <案件> done-status resolve Qnn C1 "確認結果"` で解消する。ループ停止中も `dashboard.json` があれば再生成が走り、開いている画面は約30秒ごとに最新状態を読み込む。表示が残る場合は `done-status show Qnn` で他の未解消チェックを確認し、台帳と表示が違えば案件フォルダの `dashboard.err` と `dashboard-now.err` を確認する。
 
     python3 /path/to/agent-relay/dashboard/build.py <案件>   # 作り直す（数秒）
     open ~/.agent-relay/<案件>/dashboard.html                       # 見る

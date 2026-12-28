@@ -1685,8 +1685,13 @@ def cmd_takeover(args):
             else:
                 req_key = req_filter
 
+    unassigned = {status: 0 for status in ('provisional', 'publish_pending')}
     selected = []
     for it in view.get('all_items') or []:
+        if not it.get('requester') and it['status'] in unassigned:
+            unassigned[it['status']] += 1
+        if args.unassigned and it.get('requester'):
+            continue
         if qid_filter and it['id'] != qid_filter:
             continue
         req = it.get('requester')
@@ -1771,6 +1776,7 @@ def cmd_takeover(args):
         'project': proj_name,
         'repo': str(repo) if repo else '',
         'counts': view['counts'],
+        'unassigned_counts': unassigned,
         'tasks': [
             {
                 'label': t['label'],
@@ -1805,6 +1811,9 @@ def cmd_takeover(args):
         f'# agent-relay 代理引き継ぎバンドル（{proj_name}）',
         f'- 状態集計：仮完了 {view["counts"]["provisional"]}件 ／ 公開待ち {view["counts"]["publish_pending"]}件 ／ 完全完了 {view["counts"]["done"]}件',
     ]
+    if req_key and any(unassigned.values()):
+        lines.append(f'- 依頼主未設定（案件全体）：仮完了 {unassigned["provisional"]}件 ／ '
+                     f'公開待ち {unassigned["publish_pending"]}件（done-status takeover --unassigned で確認）')
     if repo:
         lines.append(f'- リポジトリ：{repo}')
     if bundle['tasks']:
@@ -2297,7 +2306,9 @@ def build_parser():
     pto = sub.add_parser('takeover')
     pto.add_argument('dir')
     pto.add_argument('item', nargs='?', default='')
-    pto.add_argument('--requester', default='')
+    owner = pto.add_mutually_exclusive_group()
+    owner.add_argument('--requester', default='')
+    owner.add_argument('--unassigned', action='store_true')
     pto.add_argument('--all', action='store_true')
     pto.add_argument('--json', action='store_true')
     pto.add_argument('--repo', default='')
