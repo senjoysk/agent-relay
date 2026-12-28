@@ -57,15 +57,17 @@ agent-relay <案件> done-status takeover --requester <tool>:<session_id>
   2. 未回答ヒアリング（`hearing_added`）への回答、要件解釈が割れる点
   3. 挙動が「バグ」か「意図した仕様」か判定できない点
 
-## 5. 仮完了の通知を受けたら
-- `takeover Qnn` で現在の担当・未解消チェックを再確認する。通知前に見た証跡は最新のものを読み直す。
-- 担当が一致し、検証できたチェックごとに、直ちに `agent-relay <案件> done-status resolve Qnn C番号 "確認結果"` を実行する。MCP では `relay_done_resolve` を使う。判断が必要なものは残す。
-- `done-status show Qnn` で状態と残件を確認する。レビューの報告だけでは仮完了は解消されない。
+## 5. 完了・停止の通知を受けたら
+- **仮完了（`provisional`）**：`takeover Qnn` で現在の担当・未解消チェックを再確認する。通知前に見た証跡は最新のものを読み直し、担当が一致し検証できたチェックごとに直ちに `agent-relay <案件> done-status resolve Qnn C番号 "確認結果"`（MCP は `relay_done_resolve`）を実行する。判断が必要なものは残し、最後に `done-status show Qnn` で残件を確認する。
+- **公開待ち（`publish_pending`）**：公開手順に従って公開し、`done-status resolve-publish` で完全完了へ進める。
+- **完全完了（`done`）**：必要なら `done-status show Qnn` で結果を確認し、人へ報告する。
+- **止めたもの・HOLD・ループ停止**：原因と残件を確認し、自律対処または人への確認を行う。
+- **見張り時間の上限到達**：未完了の残件を確認し、応答して待機に戻れば見張りが自動で張り直される（`Stop` Hook 構成時）。
 
 ## 6. 新規キュー投入の標準手順
 - 親が1つでも毎回依頼主を記録する。MCP はサーバーの会話 ID を使わず、呼び出した会話で確認した `requester` を明示する。未記録の警告があれば確認後に `relay_set_requester` で補う。
 - CLI は `CLAUDE_CODE_SESSION_ID` と `CODEX_THREAD_ID` の一方だけが有効な環境で自動記録する。両方ある場合は確認済みの ID を明示する。レーン内は自動記録しない。
-- Claude のレビュー通知 Hook を使う場合は、投入時に担当を記録し、Bash では単独コマンドで投入する。後付けでは監視は始まらない。
+- Claude の見張り Hook（`bin/relay-review-wake`）は `requesters.json` を会話ごとに 1 プロセスで監視するため、複合コマンドやスクリプトからの投入、後付けの `requester set` でも監視対象になる（仮完了・公開待ち・完全完了・停止・ループ停止・見張り上限到達を通知）。
 ```bash
 agent-relay <案件> queue-edit insert --top \
   --intent-file /path/to/intent.md \

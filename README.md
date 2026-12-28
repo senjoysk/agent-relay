@@ -529,33 +529,29 @@ MCP の `relay_queue_insert` はサーバーの会話 ID を使わない。呼�
 
 `done-status takeover --requester <tool>:<session_id>` でも案件全体の依頼主未設定の残件数を確認できる。未設定分の詳細は `done-status takeover --unassigned` または `relay_takeover` の `unassigned: true` で確認する。
 
-### Claude Code の依頼主に仮完了を知らせる
+### Claude Code の依頼主に完了・停止を知らせる
 
-開いたままの Claude Code で、投入した項目が仮完了になったらレビューを促す。待機中でも新しいターンが始まり、モデル利用料が発生しうる。インストールだけでは無効。有効にするには Claude Code のユーザー設定の hooks に以下の PostToolUse を追加するか、次の JSON をファイルに保存し、パスを置き換えて `claude --settings /path/to/settings.json` で起動する。
+開いたままの Claude Code で、自分が担当（`requesters.json` に記録）している項目の変化を自動で知らせる。待機中でも新しいターンが始まり、モデル利用料が発生しうる。インストールだけでは無効。有効にするには Claude Code のユーザー設定の hooks に以下の `Stop` を追加するか、次の JSON をファイルに保存し、パスを置き換えて `claude --settings /path/to/settings.json` で起動する。
 
 ```json
 {
   "hooks": {
-    "PostToolUse": [{
-      "matcher": "^(Bash|mcp__agent-relay__relay_queue_insert)$",
+    "Stop": [{
       "hooks": [{
         "type": "command",
         "command": "python3 -I /path/to/agent-relay/bin/relay-review-wake",
         "asyncRewake": true,
-        "timeout": 3700
+        "timeout": 86400
       }]
     }]
   }
 }
 ```
 
-Claude の Bash ツールで次のように単独コマンドとして投入する。投入時に依頼主を記録する。後付けでは監視は始まらない。
-
-```bash
-agent-relay demo queue-edit insert --top -- "- Q? 表示を確認する"
-```
-
-投入した1件ごとに Hook が最長1時間、5秒間隔で台帳を確認する。案件名は英数字・日本語・下線と、先頭以外のハイフン・ピリオドに対応。依頼主と Hook の会話 ID が一致し、最初の完了記録が仮完了なら1回だけ通知する。レーン内、会話終了後、監視期限後、再オープン時は通知しない。Hook 自体は台帳を変更しない。通知の有無にかかわらず、未解消の項目は `done-status takeover` で確認できる。
+- **監視の仕組み**：`requesters.json` でこの会話（`claude:<session_id>`）が担当している全案件の未完了項目を、**会話ごとに 1 プロセス**で 5 秒間隔で監視する。`cd` 付きの複合コマンドやスクリプトからの投入、MCP 経由、あとから `requester set` で紐付けた項目もすべて対象になる（後方互換のため `PostToolUse` イベントも受け付けるが、応答後にツールを呼ばないターンでも切れ目なく継続できる `Stop` を推奨）。
+- **通知するイベント**：仮完了（`provisional`）・公開待ち（`publish_pending`）・完全完了（`done`）・「止めたもの（人が見る）」への移動・レーン HOLD・未完了が残った状態でのループ停止／異常終了。同じ完了・同じ停止は `~/.agent-relay/.wake-state/` の記録により二重に知らせない（仮完了通知後に自分で `resolve` した場合も再通知しない）。
+- **長時間キュー対応**：既定の見張り上限は 23 時間 55 分（`timeout: 86400`＝24 時間より 5 分手前、環境変数 `RELAY_WAKE_TIMEOUT` で変更可）。上限到達時に未完了が残っていれば黙って終了せず「見張りが上限時間に達した」と会話へ知らせ、応答して待機に戻ると次の見張りが自動で張り直される。
+- レーン内（`RELAY_LANE`）、サブエージェント内、会話終了後、担当項目が 0 件のときは監視を開始しない。Hook 自体は台帳を変更しない。通知の有無にかかわらず、未解消の項目は `done-status takeover` で確認できる。
 
 ## ダッシュボード（案件の進み具合と、時間・費用）
 

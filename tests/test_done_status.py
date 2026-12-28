@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def _run_cmd(cmd, env=None):
 class DoneStatusTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(lambda: shutil.rmtree(self._tmp.name, ignore_errors=True))
         self.tmp = Path(self._tmp.name)
         self.home = self.tmp / 'home'
         self.proj = self.home / 'demo'
@@ -663,10 +664,11 @@ console.log(panelInner);
 
         self.assertEqual(wake('other').returncode, 0)
         self.assertEqual(wake(RELAY_LANE='1').returncode, 0)
-        for mcp in (False, True):
-            notice = wake(mcp=mcp)
-            self.assertEqual(notice.returncode, 2, notice.stderr)
-            self.assertIn('done-status takeover Q10', notice.stderr)
+        # 1回目は通知し、同一セッションの2回目は二重通知しない
+        notice = wake(mcp=False)
+        self.assertEqual(notice.returncode, 2, notice.stderr)
+        self.assertIn('done-status takeover Q10', notice.stderr)
+        self.assertEqual(wake(mcp=True).returncode, 0)
 
         def counts():
             js = (self.proj / 'dashboard-now.js').read_text()

@@ -1,89 +1,583 @@
 #!/usr/bin/env python3
-"""Claude Code PostToolUse 用。自分が投入した項目の初回仮完了を待つ。"""
+"""Claude Code Stop / PostToolUse（asyncRewake）用の会話単位見張りスクリプト。
+
+requesters.json からこの会話（claude:<session_id>）が担当している全案件の項目を監視し、
+仮完了・公開待ち・完全完了・「止めたもの」への移動・レーン HOLD・ループ停止/異常終了・
+見張り時間の上限到達を検知したら stderr へ案内を出して exit 2 で会話を起こす。
+
+設計契約：
+- 会話（session_id）ごとにロックで単一見張りプロセスを保証する（大量キューでも 1 プロセス）。
+- 通知済み状態を ~/.agent-relay/.wake-state/<hash>.json に原子的に保存し、同じ結果を二重通知しない。
+- 台帳（done-status.json / requesters.json / queue.md）自体は変更しない。
+"""
+import datetime
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import sys
+import tempfile
 import time
 
 
-def target(event):
-    if event.get("hook_event_name") != "PostToolUse" or event.get("agent_id"):
-        return None
-    tool = event.get("tool_name")
-    args = event.get("tool_input") or {}
-    result = event.get("tool_response") or {}
-    line = ""
-    if tool == "Bash":
-        command = args.get("command", "")
-        if "queue-edit" not in command:
-            return None
-        parts = shlex.split(command)
-        if len(parts) < 5 or Path(parts[0]).name != "agent-relay" or parts[2:4] != ["queue-edit", "insert"]:
-            return None
-        project = parts[1]
-        line = parts[-1]
-        output = result.get("stdout", "")
-    elif tool == "mcp__agent-relay__relay_queue_insert":
-        project = args.get("project", "")
-        line = args.get("line", "")
-        if isinstance(result, str):
-            output = result
-        else:
-            blocks = result if isinstance(result, list) else result.get("content", [])
-            output = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-    else:
-        return None
-    ids = re.findall(r"^Q[0-9]+$", output, re.M)
-    explicit = re.match(r"^- (Q[0-9]+)(?:\s|[：:]|$)", line)
-    if not ids and explicit and "queue.md を更新した" in output:
-        ids = [explicit.group(1)]
-    if len(ids) != 1 or not re.fullmatch(r"[\w][\w.-]*", project):
-        return None
-    return project, ids[0]
+DEFAULT_WATCH_SECONDS = 86100.0  # 23時間55分（settings.json の timeout: 86400 より 5 分手前で予告）
+DEFAULT_POLL_INTERVAL = 5.0
+QID_RE = re.compile(r"^Q(\d+)$")
 
 
-def watch(home, project, qid, sid, seconds=3600):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
-    import done_status_view as view
+def _sha16(text):
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16]
 
-    directory = (home / project).resolve()
-    if directory.parent != home.resolve():
-        return 0
-    key = "claude:" + sid
-    deadline = time.monotonic() + seconds
-    previous = None
-    while time.monotonic() < deadline:
-        # 台帳が変わらなければ、項目ごとに全件の JSON を読み直さない。
-        stamp = tuple((path.stat().st_mtime_ns, path.stat().st_ino) if path.exists() else None
-                      for path in (directory / "requesters.json", directory / "done-status.json"))
-        if stamp == previous:
-            time.sleep(5)
+
+def _sid_hash(sid):
+    return hashlib.sha256(str(sid).encode("utf-8")).hexdigest()[:24]
+
+
+def _qid_sort_key(qid):
+    m = QID_RE.match(qid or "")
+    return (0, int(m.group(1))) if m else (1, qid or "")
+
+
+def _read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _read_json(path):
+    raw = _read_text(path)
+    if not raw.strip():
+        return None
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_pid(path):
+    s = _read_text(path).strip()
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+def _atomic_write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _load_wake_state(state_path, sid):
+    obj = _read_json(state_path)
+    if not isinstance(obj, dict):
+        return {
+            "schema_version": 1,
+            "session_id": sid,
+            "notified_items": {},
+            "notified_loops": {},
+        }
+    return {
+        "schema_version": 1,
+        "session_id": sid,
+        "notified_items": obj.get("notified_items") if isinstance(obj.get("notified_items"), dict) else {},
+        "notified_loops": obj.get("notified_loops") if isinstance(obj.get("notified_loops"), dict) else {},
+    }
+
+
+def _iter_project_dirs(home):
+    home_resolved = home.resolve()
+    try:
+        entries = sorted(home.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    out = []
+    for p in entries:
+        if p.name.startswith("."):
             continue
-        previous = stamp
-        owner = view.load_requesters(directory).get(qid)
-        if not owner or owner["key"] != key:
+        try:
+            if not p.is_dir():
+                continue
+            rp = p.resolve()
+            if rp.parent != home_resolved:
+                continue
+            if (rp / "requesters.json").is_file():
+                out.append(rp)
+        except OSError:
+            continue
+    return out
+
+
+def _stat_sig(path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _inspect_loop_health(proj_dir, stop_view):
+    """案件のループ稼働状態を軽量に判定する。
+    返り値: (status, reason, stop_sig)
+      status: 'ACTIVE' | 'STOPPED' | 'UNKNOWN' | 'DONE'
+    """
+    meta = _read_json(proj_dir / "service" / "status.json")
+    coord_pid = _read_pid(proj_dir / "running.pid")
+    coord_alive = _pid_alive(coord_pid)
+    svc_pid = meta.get("service_pid") if isinstance(meta, dict) else None
+    svc_alive = _pid_alive(svc_pid) if isinstance(svc_pid, int) else False
+    if meta and isinstance(meta.get("coordinator_pid"), int) and not coord_alive:
+        coord_alive = _pid_alive(meta["coordinator_pid"])
+
+    state_lines = _read_text(proj_dir / "state").splitlines()[:1]
+    state_first = state_lines[0].strip() if state_lines else ""
+    stop_mark = stop_view.read_mark(str(proj_dir))
+
+    if meta:
+        meta_status = str(meta.get("status") or "STOPPED")
+        upd = str(meta.get("updated_epoch") or meta.get("updated_at") or "")
+        if meta_status in ("DONE", "STOPPED"):
+            reason = str(meta.get("stop_reason") or meta.get("stop_code") or ("完了" if meta_status == "DONE" else "停止"))
+            return meta_status, reason, _sha16(f"{meta_status}|{reason}|{upd}")
+        if coord_alive or svc_alive:
+            return "ACTIVE", "", ""
+        reason = str(meta.get("stop_reason") or "実行管理プロセスが確認できない（異常終了または停止）")
+        return "UNKNOWN", reason, _sha16(f"UNKNOWN|{reason}|{upd}")
+
+    if coord_alive:
+        return "ACTIVE", "", ""
+    if state_first.startswith("DONE"):
+        return "DONE", "完了", _sha16(f"DONE|{state_first}")
+    if state_first.startswith("RUNNING"):
+        return "UNKNOWN", "state が RUNNING だが実行管理プロセスが確認できない", _sha16(f"UNKNOWN|{state_first}")
+    if state_first.startswith("STOP"):
+        reason = state_first[5:].strip() or state_first
+        return "STOPPED", reason, _sha16(f"STOPPED|{reason}")
+    if stop_mark:
+        reason = stop_view.request_text(stop_mark.get("kind"), stop_mark.get("at"))
+        return "STOPPED", reason, _sha16(f"STOPPED|mark|{stop_mark.get('kind')}|{stop_mark.get('epoch')}")
+    return "STOPPED", "未起動または停止済み", _sha16("STOPPED|not_running")
+
+
+def _find_held_lanes(proj_dir):
+    """レーン上で HOLD になっている項目 {qid: (lane_no, reason)} を返す。"""
+    lanes_dir = proj_dir / "lanes"
+    held = {}
+    try:
+        names = sorted((p.name for p in lanes_dir.iterdir() if p.name.isdigit()), key=int)
+    except OSError:
+        return held
+    for name in names:
+        ld = lanes_dir / name
+        item = _read_text(ld / "item").strip()
+        if not item:
+            continue
+        phase = _read_text(ld / "phase").strip()
+        if phase == "held" or (ld / "HOLD").exists():
+            why = _read_text(ld / "left_why").strip() or _read_text(ld / "HOLD").strip()
+            held[item] = (int(name), why)
+    return held
+
+
+def _build_stamp(home, proj_dirs):
+    parts = [tuple(p.name for p in proj_dirs)]
+    for d in proj_dirs:
+        p_sig = [
+            d.name,
+            _stat_sig(d / "requesters.json"),
+            _stat_sig(d / "done-status.json"),
+            _stat_sig(d / "queue.md"),
+            _stat_sig(d / "running.pid"),
+            _pid_alive(_read_pid(d / "running.pid")),
+            _stat_sig(d / "state"),
+            _stat_sig(d / "stop"),
+            _stat_sig(d / "service" / "status.json"),
+        ]
+        meta = _read_json(d / "service" / "status.json")
+        if meta and isinstance(meta.get("service_pid"), int):
+            p_sig.append(_pid_alive(meta["service_pid"]))
+        lanes_dir = d / "lanes"
+        if lanes_dir.is_dir():
+            try:
+                for ld in sorted(lanes_dir.iterdir(), key=lambda x: x.name):
+                    if ld.name.isdigit():
+                        p_sig.append((
+                            ld.name,
+                            _stat_sig(ld / "item"),
+                            _stat_sig(ld / "phase"),
+                            _stat_sig(ld / "HOLD"),
+                        ))
+            except OSError:
+                pass
+        parts.append(tuple(p_sig))
+    return tuple(parts)
+
+
+def _scan_once(home, sid, state, view, queue_view, stop_view):
+    """全案件を 1 回走査し、(events, pending_by_proj, state_dirty) を返す。"""
+    key = "claude:" + sid
+    proj_dirs = _iter_project_dirs(home)
+    events = []
+    pending_by_proj = {}
+    state_dirty = False
+    notified_items = state["notified_items"]
+    notified_loops = state["notified_loops"]
+
+    for proj_dir in proj_dirs:
+        proj = proj_dir.name
+        req_map = view.load_requesters(proj_dir)
+        my_qids = sorted(
+            (qid for qid, owner in req_map.items() if isinstance(owner, dict) and owner.get("key") == key),
+            key=_qid_sort_key,
+        )
+        if not my_qids:
+            continue
+
+        todo_lines, done_lines, stopped_lines = queue_view.parse_sections(proj_dir)
+        todo_map = {}
+        for line in todo_lines:
+            q = queue_view.item_id_of(line)
+            if q:
+                todo_map[q] = line
+        stopped_map = {}
+        for line in stopped_lines:
+            q = queue_view.item_id_of(line)
+            if q:
+                stopped_map[q] = line
+        done_map = {}
+        for line in done_lines:
+            q = queue_view.item_id_of(line)
+            if q:
+                done_map[q] = line
+
+        running_set = queue_view.running_items(proj_dir)
+        held_map = _find_held_lanes(proj_dir)
+        ledger_state, ledger, _ = view.load_ledger(proj_dir)
+        ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
+
+        proj_notified = notified_items.setdefault(proj, {})
+        pending_qids = []
+
+        for qid in my_qids:
+            prev = proj_notified.get(qid)
+            if not isinstance(prev, dict):
+                prev = {}
+            in_todo = qid in todo_map
+            in_running = qid in running_set
+            in_held = qid in held_map
+            in_stopped = qid in stopped_map
+            in_done_q = qid in done_map
+            item = ledger_items.get(qid) if isinstance(ledger_items, dict) else None
+
+            if in_held:
+                lane_no, why = held_map[qid]
+                hold_sig = _sha16(f"hold:{lane_no}:{why}")
+                if prev.get("hold_sig") != hold_sig:
+                    events.append({
+                        "kind": "held",
+                        "project": proj,
+                        "qid": qid,
+                        "lane": lane_no,
+                        "why": why,
+                    })
+                    prev["hold_sig"] = hold_sig
+                    proj_notified[qid] = prev
+                    state_dirty = True
+                continue
+
+            if in_stopped:
+                stop_line = stopped_map[qid]
+                stopped_sig = _sha16(stop_line)
+                if prev.get("stopped_sig") != stopped_sig:
+                    events.append({
+                        "kind": "stopped",
+                        "project": proj,
+                        "qid": qid,
+                        "line": stop_line,
+                    })
+                    prev["stopped_sig"] = stopped_sig
+                    proj_notified[qid] = prev
+                    state_dirty = True
+                continue
+
+            if isinstance(item, dict):
+                recorded = view.normalize_requester(item.get("requester"))
+                if not (recorded and recorded["key"] != key):
+                    status = view.derive_status(item)
+                    cid = str(item.get("completion_id") or "") or _sha16(
+                        f"{item.get('finished_at') or ''}|{item.get('summary') or ''}"
+                    )
+                    if prev.get("completion_id") != cid:
+                        events.append({
+                            "kind": status,  # provisional | publish_pending | done
+                            "project": proj,
+                            "qid": qid,
+                            "summary": str(item.get("summary") or "").strip(),
+                        })
+                        prev["completion_id"] = cid
+                        proj_notified[qid] = prev
+                        state_dirty = True
+                        continue
+
+            if in_todo or (in_running and not in_done_q):
+                if prev.pop("stopped_sig", None) is not None or prev.pop("hold_sig", None) is not None:
+                    proj_notified[qid] = prev
+                    state_dirty = True
+                pending_qids.append(qid)
+                continue
+
+            if isinstance(item, dict):
+                continue
+
+            if in_done_q:
+                line = done_map[qid]
+                done_sig = _sha16(line)
+                if prev.get("done_line_sig") != done_sig:
+                    events.append({
+                        "kind": "done",
+                        "project": proj,
+                        "qid": qid,
+                        "summary": line.strip(),
+                    })
+                    prev["done_line_sig"] = done_sig
+                    proj_notified[qid] = prev
+                    state_dirty = True
+                continue
+
+        if pending_qids:
+            pending_by_proj[proj] = pending_qids
+            loop_status, loop_reason, loop_sig = _inspect_loop_health(proj_dir, stop_view)
+            if loop_status == "ACTIVE":
+                if proj in notified_loops:
+                    del notified_loops[proj]
+                    state_dirty = True
+            else:
+                if notified_loops.get(proj) != loop_sig:
+                    events.append({
+                        "kind": "loop_stopped",
+                        "project": proj,
+                        "loop_status": loop_status,
+                        "reason": loop_reason,
+                        "pending": list(pending_qids),
+                    })
+                    notified_loops[proj] = loop_sig
+                    state_dirty = True
+        else:
+            if proj in notified_loops:
+                del notified_loops[proj]
+                state_dirty = True
+
+    return events, pending_by_proj, state_dirty
+
+
+def _format_pending_tail(pending_by_proj):
+    if not pending_by_proj:
+        return ""
+    total = sum(len(v) for v in pending_by_proj.values())
+    parts = []
+    for proj, qids in sorted(pending_by_proj.items()):
+        head = "・".join(qids[:6])
+        more = f" ほか{len(qids) - 6}件" if len(qids) > 6 else ""
+        parts.append(f"{proj}: {head}{more}")
+    return f"未完了の担当残り（計 {total}件）：{' / '.join(parts)}"
+
+
+def _format_notification(events, pending_by_proj, *, hook_event_name="Stop"):
+    lines = []
+    for ev in events:
+        kind = ev["kind"]
+        proj = ev["project"]
+        qid = ev.get("qid") or ""
+        if kind == "provisional":
+            lines.append(
+                f"agent-relay {proj} {qid} が仮完了しました。"
+                f"agent-relay {proj} done-status takeover {qid} で担当と内容を再確認し、"
+                "自分の担当なら通知後に最新の証跡を読み直してレビューしてください。検証できたチェックごとに直ちに "
+                f"agent-relay {proj} done-status resolve {qid} C番号 '確認結果' を実行し、"
+                f"agent-relay {proj} done-status show {qid} で残件を確認してください。"
+                "未検証・要判断の項目は残し、人に確認してください。"
+            )
+        elif kind == "publish_pending":
+            lines.append(
+                f"agent-relay {proj} {qid} が公開待ち（チェック済・publish_pending）になりました。"
+                f"agent-relay {proj} done-status show {qid} で内容を確認し、"
+                f"公開作業後に agent-relay {proj} done-status resolve-publish で完全完了にしてください。"
+            )
+        elif kind == "done":
+            summary = ev.get("summary") or ""
+            tail = f"（{summary[:120]}）" if summary else ""
+            lines.append(
+                f"agent-relay {proj} {qid} が完全完了（done）しました{tail}。"
+                f"必要なら agent-relay {proj} done-status show {qid} で結果を確認し、人へ報告してください。"
+            )
+        elif kind == "stopped":
+            line_txt = (ev.get("line") or "").strip()
+            lines.append(
+                f"agent-relay {proj} {qid} が「止めたもの（人が見る）」へ移りました。"
+                f"内容：{line_txt[:180]}。"
+                "状況を確認し、対処または人への確認を進めてください。"
+            )
+        elif kind == "held":
+            lane = ev.get("lane")
+            why = ev.get("why") or "理由記載なし"
+            lines.append(
+                f"agent-relay {proj} {qid} がレーン{lane}で HOLD（人が見る）になりました（{why[:160]}）。"
+                "状況を確認し、対処または人への確認を進めてください。"
+            )
+        elif kind == "loop_stopped":
+            st = ev.get("loop_status") or "STOPPED"
+            reason = ev.get("reason") or "詳細不明"
+            p_list = "・".join((ev.get("pending") or [])[:8])
+            lines.append(
+                f"agent-relay {proj} のループが停止しています（状態：{st}／理由：{reason}）。"
+                f"未完了の担当項目（{p_list}）が進みません。状況を確認してください。"
+            )
+    tail = _format_pending_tail(pending_by_proj)
+    if tail:
+        lines.append(tail)
+        if hook_event_name == "PostToolUse":
+            lines.append("※残件の見張りを継続するため、確認コマンド（done-status 等）を 1 回実行してください。")
+    return "\n".join(lines)
+
+
+def _format_timeout_notice(pending_by_proj, seconds, *, hook_event_name="Stop"):
+    hrs = seconds / 3600.0
+    span = f"約{hrs:.1f}時間" if hrs >= 1.0 else f"{int(seconds)}秒"
+    tail = _format_pending_tail(pending_by_proj)
+    if hook_event_name == "Stop":
+        action = "見張りが切れました。短く応答して待機に戻ると自動で張り直されます（必要なら進捗も確認してください）。"
+    else:
+        action = "見張りが切れました。張り直すため、確認コマンド（agent-relay <案件> done-status 等）を実行してください。"
+    return f"agent-relay の見張りが上限時間（{span}）に達しました。{tail}\n{action}"
+
+
+def _has_any_owned_item(home, sid, view):
+    key = "claude:" + sid
+    for proj_dir in _iter_project_dirs(home):
+        req_map = view.load_requesters(proj_dir)
+        for owner in req_map.values():
+            if isinstance(owner, dict) and owner.get("key") == key:
+                return True
+    return False
+
+
+def watch_session(home, sid, *, seconds=None, poll_interval=None, hook_event_name="Stop"):
+    dashboard_dir = str(Path(__file__).resolve().parents[1] / "dashboard")
+    if dashboard_dir not in sys.path:
+        sys.path.insert(0, dashboard_dir)
+    import done_status_view as view
+    import queue_view
+    import stop_view
+
+    # この会話が担当する項目が 1 件もなければロックも状態ファイルも作らず即終了する
+    if not _has_any_owned_item(home, sid, view):
+        return 0
+
+    if seconds is None:
+        env_sec = os.environ.get("RELAY_WAKE_TIMEOUT", "").strip()
+        try:
+            seconds = float(env_sec) if env_sec else DEFAULT_WATCH_SECONDS
+        except ValueError:
+            seconds = DEFAULT_WATCH_SECONDS
+    if poll_interval is None:
+        env_iv = os.environ.get("RELAY_WAKE_POLL_INTERVAL", "").strip()
+        try:
+            poll_interval = max(0.05, float(env_iv)) if env_iv else DEFAULT_POLL_INTERVAL
+        except ValueError:
+            poll_interval = DEFAULT_POLL_INTERVAL
+
+    state_dir = home / ".wake-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    h = _sid_hash(sid)
+    lock_path = state_dir / f"{h}.lock"
+    state_path = state_dir / f"{h}.json"
+
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # 同じ会話の見張りプロセスが既に稼働中なので二重起動せず譲る
             return 0
-        state, ledger, _ = view.load_ledger(directory)
-        if state not in ("ok", "missing"):
+        except OSError:
             return 0
-        item = ledger["items"].get(qid)
-        if item:
-            recorded = view.normalize_requester(item.get("requester"))
-            if recorded and recorded["key"] == key and view.derive_status(item) == "provisional":
-                print(f"agent-relay {project} {qid} が仮完了しました。"
-                      f"agent-relay {project} done-status takeover {qid} で担当と内容を再確認し、"
-                      "自分の担当なら通知後に最新の証跡を読み直してレビューしてください。検証できたチェックごとに直ちに "
-                      f"agent-relay {project} done-status resolve {qid} C番号 '確認結果' を実行し、"
-                      f"agent-relay {project} done-status show {qid} で残件を確認してください。"
-                      "未検証・要判断の項目は残し、人に確認してください。",
-                      file=sys.stderr)
-                return 2
-            return 0
-        time.sleep(5)
-    return 0
+
+        state = _load_wake_state(state_path, sid)
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        previous_stamp = None
+        last_pending = {}
+
+        while True:
+            proj_dirs = _iter_project_dirs(home)
+            stamp = _build_stamp(home, proj_dirs)
+            if stamp != previous_stamp:
+                previous_stamp = stamp
+                events, pending_by_proj, dirty = _scan_once(home, sid, state, view, queue_view, stop_view)
+                last_pending = pending_by_proj
+                if dirty:
+                    _atomic_write_json(state_path, state)
+                if events:
+                    print(
+                        _format_notification(events, pending_by_proj, hook_event_name=hook_event_name),
+                        file=sys.stderr,
+                    )
+                    return 2
+                if not pending_by_proj:
+                    return 0
+
+            now = time.monotonic()
+            if now >= deadline:
+                if last_pending:
+                    print(
+                        _format_timeout_notice(last_pending, seconds, hook_event_name=hook_event_name),
+                        file=sys.stderr,
+                    )
+                    return 2
+                return 0
+            time.sleep(min(poll_interval, max(0.05, deadline - now)))
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 def main():
@@ -91,13 +585,22 @@ def main():
         return 0
     try:
         event = json.load(sys.stdin)
-        pair = target(event)
+        if not isinstance(event, dict):
+            return 0
+        if event.get("agent_id"):
+            return 0
+        hook_name = event.get("hook_event_name")
+        if hook_name not in ("Stop", "PostToolUse"):
+            return 0
         sid = event.get("session_id")
-        if pair and isinstance(sid, str) and sid:
-            return watch(Path(os.environ.get("AGENT_RELAY_HOME") or Path.home() / ".agent-relay"), *pair, sid)
+        if not isinstance(sid, str) or not sid.strip():
+            return 0
+        home = Path(os.environ.get("AGENT_RELAY_HOME") or Path.home() / ".agent-relay")
+        if not home.is_dir():
+            return 0
+        return watch_session(home, sid.strip(), hook_event_name=hook_name)
     except (ValueError, TypeError, AttributeError, OSError):
         return 0
-    return 0
 
 
 if __name__ == "__main__":
