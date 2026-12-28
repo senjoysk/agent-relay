@@ -10,6 +10,7 @@ requesters.json からこの会話（claude:<session_id>）が担当している
 - 通知済み状態を ~/.agent-relay/.wake-state/<hash>.json に原子的に保存し、同じ結果を二重通知しない。
 - 台帳（done-status.json / requesters.json / queue.md）自体は変更しない。
 """
+import copy
 import datetime
 import fcntl
 import hashlib
@@ -25,7 +26,135 @@ import time
 DEFAULT_WATCH_SECONDS = 86100.0  # 23時間55分（settings.json の timeout: 86400 より 5 分手前で予告）
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_RECORD_GRACE_SECONDS = 60.0  # queue が済んだものに移ってから done-status.json 記録を待つ猶予
+WAKE_STATE_SCHEMA_VERSION = 2
 QID_RE = re.compile(r"^Q(\d+)$")
+OWNER_SCOPED_SIG_KEYS = (
+    "hold_sig",
+    "stopped_sig",
+    "missing_record_sig",
+    "missing_record_pending_cid",
+    "done_line_sig",
+    "canceled_sig",
+    "foreign_sync_sig",
+)
+TRANSIENT_ITEM_KEYS = ("owner_recorded_at", "expect_new_after_cid") + OWNER_SCOPED_SIG_KEYS
+
+
+def _is_canceled_done_line(line):
+    """apply_notes が末尾へ付与する全角の取り消し印（（取り消し）／（取り消し：理由））だけを判定する。
+    - 半角括弧・半角コロンは生成形式外なので取り消しとみなさない。
+    - 末尾から全角括弧の対応を辿り、通常説明の後ろに（abc1234）等が続く完了行を誤判定しない。
+    - 理由内に未対応の全角閉じ括弧（例：「1）仕様変更」「「）」は不要」）を含む正規生成行も判定する。
+    """
+    s = (line or "").rstrip()
+    if not s or not s.endswith("）"):
+        return False
+    if s.endswith("（取り消し）"):
+        return True
+    depth = 0
+    start_idx = -1
+    for i in range(len(s) - 1, -1, -1):
+        ch = s[i]
+        if ch == "）":
+            depth += 1
+        elif ch == "（":
+            depth -= 1
+            if depth == 0:
+                start_idx = i
+                break
+    if start_idx >= 0:
+        inner = s[start_idx + 1 : -1]
+        return inner.startswith("取り消し：")
+    # 末尾の閉じ括弧に対応する開き括弧がない（理由中に「1）」や「）」を含む）場合のみ、
+    # 末尾側の正規プレフィックス「（取り消し：」の存在を確認する
+    return s.rfind("（取り消し：") >= 0
+
+
+def _strip_owner_scoped_sigs(entry):
+    changed = False
+    if not isinstance(entry, dict):
+        return False
+    for k in OWNER_SCOPED_SIG_KEYS:
+        if entry.pop(k, None) is not None:
+            changed = True
+    return changed
+
+
+def _strip_transient_item_state(entry):
+    changed = False
+    if not isinstance(entry, dict):
+        return False
+    for k in TRANSIENT_ITEM_KEYS:
+        if entry.pop(k, None) is not None:
+            changed = True
+    return changed
+
+
+def _prune_unowned_state(state, owned_by_proj, awaiting_mono=None, active_by_proj=None):
+    """担当解除・案件消滅・担当0件になった項目の世代依存状態・猶予・ループ通知を掃除する。
+    同一完了の重複防止履歴（completion_id）は維持し、空になった項目・案件だけ削除する。
+    """
+    dirty = False
+    notified_items = state["notified_items"]
+    awaiting_records = state["awaiting_records"]
+    notified_loops = state["notified_loops"]
+
+    for proj in list(notified_items.keys()):
+        proj_map = notified_items.get(proj)
+        if not isinstance(proj_map, dict):
+            del notified_items[proj]
+            dirty = True
+            continue
+        owned_qids = owned_by_proj.get(proj) or set()
+        for qid in list(proj_map.keys()):
+            if qid not in owned_qids:
+                entry = proj_map.get(qid)
+                if isinstance(entry, dict):
+                    if _strip_transient_item_state(entry):
+                        dirty = True
+                    if not entry:
+                        del proj_map[qid]
+                        dirty = True
+                else:
+                    del proj_map[qid]
+                    dirty = True
+        if not proj_map:
+            del notified_items[proj]
+            dirty = True
+
+    for proj in list(awaiting_records.keys()):
+        owned_qids = owned_by_proj.get(proj)
+        if not owned_qids:
+            if awaiting_records[proj]:
+                dirty = True
+            del awaiting_records[proj]
+            continue
+        proj_aw = awaiting_records[proj]
+        if isinstance(proj_aw, dict):
+            for qid in list(proj_aw.keys()):
+                if qid not in owned_qids:
+                    del proj_aw[qid]
+                    dirty = True
+            if not proj_aw:
+                del awaiting_records[proj]
+                dirty = True
+        else:
+            del awaiting_records[proj]
+            dirty = True
+
+    if awaiting_mono is not None:
+        for k in list(awaiting_mono.keys()):
+            owned_qids = owned_by_proj.get(k[0])
+            if not owned_qids or k[1] not in owned_qids:
+                del awaiting_mono[k]
+
+    active_projs = active_by_proj or {}
+    for proj in list(notified_loops.keys()):
+        if proj not in active_projs:
+            del notified_loops[proj]
+            dirty = True
+
+    return dirty
 
 
 def _sha16(text):
@@ -103,18 +232,64 @@ def _load_wake_state(state_path, sid):
     obj = _read_json(state_path)
     if not isinstance(obj, dict):
         return {
-            "schema_version": 1,
+            "schema_version": WAKE_STATE_SCHEMA_VERSION,
             "session_id": sid,
             "notified_items": {},
             "notified_loops": {},
             "awaiting_records": {},
         }
+    notified_items = obj.get("notified_items") if isinstance(obj.get("notified_items"), dict) else {}
+    notified_loops = obj.get("notified_loops") if isinstance(obj.get("notified_loops"), dict) else {}
+    awaiting_records = obj.get("awaiting_records") if isinstance(obj.get("awaiting_records"), dict) else {}
+    ver = obj.get("schema_version")
+    if not isinstance(ver, int) or ver < WAKE_STATE_SCHEMA_VERSION:
+        # 旧形式（owner_recorded_at なし）の世代依存状態を移行掃除し、completion_id 履歴と
+        # 有効な awaiting_records に紐づく待機基準（base_cid）だけを引き継ぐ
+        for proj in list(notified_items.keys()):
+            proj_map = notified_items.get(proj)
+            if not isinstance(proj_map, dict):
+                del notified_items[proj]
+                continue
+            proj_aw = awaiting_records.get(proj) if isinstance(awaiting_records.get(proj), dict) else {}
+            for qid in list(proj_map.keys()):
+                entry = proj_map.get(qid)
+                if isinstance(entry, dict):
+                    if not entry.get("owner_recorded_at"):
+                        aw = proj_aw.get(qid) if isinstance(proj_aw.get(qid), dict) else None
+                        saved_base = str(aw.get("base_cid") or "") if aw else ""
+                        saved_owner = str(aw.get("owner_recorded_at") or "") if aw else ""
+                        keep_expect = bool(
+                            saved_base
+                            and saved_owner
+                            and entry.get("expect_new_after_cid") == saved_base
+                        )
+                        _strip_transient_item_state(entry)
+                        if keep_expect:
+                            entry["expect_new_after_cid"] = saved_base
+                            entry["owner_recorded_at"] = saved_owner
+                    if not entry:
+                        del proj_map[qid]
+                else:
+                    del proj_map[qid]
+            if not proj_map:
+                del notified_items[proj]
+        for proj in list(awaiting_records.keys()):
+            proj_aw = awaiting_records.get(proj)
+            if not isinstance(proj_aw, dict):
+                del awaiting_records[proj]
+                continue
+            for qid in list(proj_aw.keys()):
+                rec = proj_aw.get(qid)
+                if not (isinstance(rec, dict) and rec.get("owner_recorded_at")):
+                    del proj_aw[qid]
+            if not proj_aw:
+                del awaiting_records[proj]
     return {
-        "schema_version": 1,
+        "schema_version": WAKE_STATE_SCHEMA_VERSION,
         "session_id": sid,
-        "notified_items": obj.get("notified_items") if isinstance(obj.get("notified_items"), dict) else {},
-        "notified_loops": obj.get("notified_loops") if isinstance(obj.get("notified_loops"), dict) else {},
-        "awaiting_records": obj.get("awaiting_records") if isinstance(obj.get("awaiting_records"), dict) else {},
+        "notified_items": notified_items,
+        "notified_loops": notified_loops,
+        "awaiting_records": awaiting_records,
     }
 
 
@@ -192,24 +367,41 @@ def _inspect_loop_health(proj_dir, stop_view):
     return "STOPPED", "未起動または停止済み", _sha16("STOPPED|not_running")
 
 
-def _find_held_lanes(proj_dir):
-    """レーン上で HOLD になっている項目 {qid: (lane_no, reason)} を返す。"""
+def _inspect_lanes(proj_dir):
+    """レーン状態を走査し (held_map, finishing_unrecorded) を返す。
+    - held_map: {qid: (lane_no, reason, recorded_cid)}
+    - finishing_unrecorded: {qid: pending_cid_or_empty}（phase==finishing で done_recorded 未完了）
+    """
     lanes_dir = proj_dir / "lanes"
     held = {}
+    finishing_unrecorded = {}
     try:
         names = sorted((p.name for p in lanes_dir.iterdir() if p.name.isdigit()), key=int)
     except OSError:
-        return held
+        return held, finishing_unrecorded
     for name in names:
         ld = lanes_dir / name
         item = _read_text(ld / "item").strip()
         if not item:
             continue
         phase = _read_text(ld / "phase").strip()
+        fstate = _read_json(ld / "finish-state.json")
+        done_recorded = bool(isinstance(fstate, dict) and fstate.get("done_recorded"))
+        payload = fstate.get("done_payload") if isinstance(fstate, dict) and isinstance(fstate.get("done_payload"), dict) else {}
+        payload_cid = str(payload.get("completion_id") or "") if payload.get("recorded") else ""
         if phase == "held" or (ld / "HOLD").exists():
             why = _read_text(ld / "left_why").strip() or _read_text(ld / "HOLD").strip()
-            held[item] = (int(name), why)
-    return held
+            recorded_cid = payload_cid if done_recorded else ""
+            held[item] = (int(name), why, recorded_cid)
+        if phase == "finishing" and not done_recorded:
+            finishing_unrecorded[item] = payload_cid
+    return held, finishing_unrecorded
+
+
+def _find_held_lanes(proj_dir):
+    """互換ヘルパー：HOLD になっている項目 {qid: (lane_no, reason)} を返す。"""
+    held, _ = _inspect_lanes(proj_dir)
+    return {qid: (lane_no, why) for qid, (lane_no, why, _cid) in held.items()}
 
 
 def _build_stamp(home, proj_dirs):
@@ -239,6 +431,7 @@ def _build_stamp(home, proj_dirs):
                             _stat_sig(ld / "item"),
                             _stat_sig(ld / "phase"),
                             _stat_sig(ld / "HOLD"),
+                            _stat_sig(ld / "finish-state.json"),
                         ))
             except OSError:
                 pass
@@ -299,6 +492,12 @@ def _scan_once(
             continue
         owned_by_proj[proj] = set(my_qids)
 
+        # finish-lane は queue.md → done-status.json の順で書き込むため、
+        # 逆順（done-status.json → lanes → queue.md → running）で読み取り、
+        # 「新 completion_id と旧 todo/held 状態が同時に観測される」競合を防ぐ。
+        ledger_state, ledger, _ = view.load_ledger(proj_dir)
+        ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
+        held_map, finishing_unrecorded = _inspect_lanes(proj_dir)
         todo_lines, done_lines, stopped_lines = queue_view.parse_sections(proj_dir)
         todo_map = {}
         for line in todo_lines:
@@ -315,24 +514,20 @@ def _scan_once(
             q = queue_view.item_id_of(line)
             if q:
                 done_map[q] = line
-
         running_set = queue_view.running_items(proj_dir)
-        held_map = _find_held_lanes(proj_dir)
-        ledger_state, ledger, _ = view.load_ledger(proj_dir)
-        ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
 
-        proj_notified = notified_items.setdefault(proj, {})
-        proj_awaiting = awaiting_records.setdefault(proj, {})
         active_qids = []
         paused_qids = []
         awaiting_qids = []
 
         for qid in my_qids:
-            prev = proj_notified.get(qid)
-            if not isinstance(prev, dict):
-                prev = {}
+            proj_notified = notified_items.get(proj)
+            raw_prev = proj_notified.get(qid) if isinstance(proj_notified, dict) else None
+            prev = raw_prev if isinstance(raw_prev, dict) else {}
             owner_obj = req_map.get(qid) or {}
-            owner_recorded_at = str(owner_obj.get("recorded_at") or "")
+            # 同一担当のラベル更新（recorded_at のみ更新）と実際の担当交代を区別するため
+            # assignment_id を優先し、旧形式 requesters.json だけ recorded_at へフォールバックする
+            owner_recorded_at = str(owner_obj.get("assignment_id") or owner_obj.get("recorded_at") or "")
             in_todo = qid in todo_map
             in_running = qid in running_set
             in_held = qid in held_map
@@ -341,18 +536,122 @@ def _scan_once(
             item = ledger_items.get(qid) if isinstance(ledger_items, dict) else None
             item_cid = _item_cid(item) if isinstance(item, dict) else ""
 
+            def _get_proj_awaiting():
+                pa = awaiting_records.get(proj)
+                return pa if isinstance(pa, dict) else None
+
+            def _set_proj_awaiting(val):
+                nonlocal state_dirty
+                pa = awaiting_records.get(proj)
+                if not isinstance(pa, dict):
+                    pa = {}
+                    awaiting_records[proj] = pa
+                pa[qid] = val
+                state_dirty = True
+
             def _clear_awaiting():
                 nonlocal state_dirty
-                if qid in proj_awaiting:
-                    del proj_awaiting[qid]
+                pa = _get_proj_awaiting()
+                if pa is not None and qid in pa:
+                    del pa[qid]
+                    if not pa:
+                        del awaiting_records[proj]
                     state_dirty = True
-                for k in list(awaiting_mono.keys()):
-                    if k[0] == proj and k[1] == qid:
-                        del awaiting_mono[k]
+                awaiting_mono.pop((proj, qid), None)
+
+            def _save_prev():
+                nonlocal state_dirty
+                pn = notified_items.get(proj)
+                if not isinstance(pn, dict):
+                    pn = {}
+                    notified_items[proj] = pn
+                prev["owner_recorded_at"] = owner_recorded_at
+                pn[qid] = prev
+                state_dirty = True
+
+            def _record_expected_base_cid():
+                changed = False
+                if isinstance(item, dict):
+                    if prev.get("expect_new_after_cid") != item_cid:
+                        prev["expect_new_after_cid"] = item_cid
+                        changed = True
+                else:
+                    if prev.pop("expect_new_after_cid", None) is not None:
+                        changed = True
+                return changed
+
+            def _clear_pause_sigs():
+                changed = False
+                for pk in ("hold_sig", "stopped_sig"):
+                    if prev.pop(pk, None) is not None:
+                        changed = True
+                return changed
+
+            # 担当世代変更（解除未走査の再担当・ラベル更新・旧版移行）時の署名整理
+            # ※ expect_new_after_cid は進行中の再完了世代識別のためここでは保持し、
+            #    明示的な担当解除（_prune_unowned_state）や完了・猶予満了でのみ解除する。
+            prev_owner_at = prev.get("owner_recorded_at")
+            has_unscoped_sig = any(k in prev for k in OWNER_SCOPED_SIG_KEYS) and not prev_owner_at
+            if (prev_owner_at is not None and prev_owner_at != owner_recorded_at) or (
+                has_unscoped_sig and owner_recorded_at
+            ):
+                _strip_owner_scoped_sigs(prev)
+                if prev:
+                    _save_prev()
+                elif isinstance(notified_items.get(proj), dict) and qid in notified_items[proj]:
+                    del notified_items[proj][qid]
+                    if not notified_items[proj]:
+                        del notified_items[proj]
+                    state_dirty = True
+                _clear_awaiting()
 
             if in_held:
                 _clear_awaiting()
-                lane_no, why = held_map[qid]
+                changed_prev = False
+                for old_key in ("stopped_sig", "missing_record_sig", "done_line_sig", "canceled_sig"):
+                    if prev.pop(old_key, None) is not None:
+                        changed_prev = True
+                lane_no, why, held_recorded_cid = held_map[qid]
+                finishing_pending_cid = finishing_unrecorded.get(qid)
+                finishing_waiting_old = (
+                    finishing_pending_cid is not None
+                    and isinstance(item, dict)
+                    and not (finishing_pending_cid and item_cid == finishing_pending_cid)
+                )
+                if finishing_waiting_old:
+                    if _record_expected_base_cid():
+                        changed_prev = True
+                # 取り込み成功・finish-lane・台帳記録後に leftover 退避失敗で HOLD になった場合は
+                # 新完了 CID を待機基準に上書きせず、完了通知と HOLD 通知を両立させる
+                post_merge_new_done = (
+                    not finishing_waiting_old
+                    and in_done_q
+                    and isinstance(item, dict)
+                    and (
+                        (held_recorded_cid and item_cid == held_recorded_cid)
+                        or (
+                            prev.get("expect_new_after_cid") != item_cid
+                            and prev.get("completion_id") != item_cid
+                        )
+                    )
+                )
+                if post_merge_new_done:
+                    recorded = view.normalize_requester(item.get("requester"))
+                    if not (recorded and recorded["key"] != key):
+                        if prev.get("completion_id") != item_cid:
+                            status = view.derive_status(item)
+                            events.append({
+                                "kind": status,  # provisional | publish_pending | done
+                                "project": proj,
+                                "qid": qid,
+                                "summary": str(item.get("summary") or "").strip(),
+                            })
+                            prev["completion_id"] = item_cid
+                            prev.pop("expect_new_after_cid", None)
+                            changed_prev = True
+                elif not finishing_waiting_old and not in_done_q:
+                    if _record_expected_base_cid():
+                        changed_prev = True
                 hold_sig = _sha16(f"hold:{lane_no}:{why}")
                 if prev.get("hold_sig") != hold_sig:
                     events.append({
@@ -363,14 +662,21 @@ def _scan_once(
                         "why": why,
                     })
                     prev["hold_sig"] = hold_sig
-                    proj_notified[qid] = prev
-                    state_dirty = True
+                    changed_prev = True
+                if changed_prev:
+                    _save_prev()
                 # HOLD だけの状態でも見張りは継続する（ループ停止通知の対象には含めない）
                 paused_qids.append(qid)
                 continue
 
             if in_stopped:
                 _clear_awaiting()
+                changed_prev = False
+                for old_key in ("hold_sig", "missing_record_sig", "done_line_sig", "canceled_sig"):
+                    if prev.pop(old_key, None) is not None:
+                        changed_prev = True
+                if _record_expected_base_cid():
+                    changed_prev = True
                 stop_line = stopped_map[qid]
                 stopped_sig = _sha16(stop_line)
                 if prev.get("stopped_sig") != stopped_sig:
@@ -381,65 +687,160 @@ def _scan_once(
                         "line": stop_line,
                     })
                     prev["stopped_sig"] = stopped_sig
-                    proj_notified[qid] = prev
-                    state_dirty = True
+                    changed_prev = True
+                if changed_prev:
+                    _save_prev()
                 # 「止めたもの」だけの状態でも見張りは継続する（ループ停止通知の対象には含めない）
                 paused_qids.append(qid)
                 continue
 
-            if isinstance(item, dict):
-                recorded = view.normalize_requester(item.get("requester"))
-                if not (recorded and recorded["key"] != key):
-                    if prev.get("completion_id") != item_cid:
-                        _clear_awaiting()
-                        status = view.derive_status(item)
-                        events.append({
-                            "kind": status,  # provisional | publish_pending | done
-                            "project": proj,
-                            "qid": qid,
-                            "summary": str(item.get("summary") or "").strip(),
-                        })
-                        prev["completion_id"] = item_cid
-                        prev.pop("expect_new_after_cid", None)
-                        proj_notified[qid] = prev
-                        state_dirty = True
-                        continue
-
+            # 進行中（次にやる／実行中）は、未通知の旧完了レコードがあっても完了誤通知せず新世代を待つ
             if in_todo or (in_running and not in_done_q):
                 _clear_awaiting()
                 changed_prev = False
-                for old_key in ("stopped_sig", "hold_sig", "missing_record_sig", "done_line_sig"):
+                for old_key in ("stopped_sig", "hold_sig", "missing_record_sig", "done_line_sig", "canceled_sig"):
                     if prev.pop(old_key, None) is not None:
                         changed_prev = True
-                if isinstance(item, dict):
-                    if prev.get("expect_new_after_cid") != item_cid:
-                        prev["expect_new_after_cid"] = item_cid
-                        changed_prev = True
-                else:
-                    if prev.pop("expect_new_after_cid", None) is not None:
-                        changed_prev = True
+                if _record_expected_base_cid():
+                    changed_prev = True
                 if changed_prev:
-                    proj_notified[qid] = prev
-                    state_dirty = True
+                    _save_prev()
                 active_qids.append(qid)
                 continue
 
+            # notes.md 等による正規の取り消し（canceled）は残存する旧 CID より優先して取り消し確定する
+            # ただしレーンが通常完了（finishing・done_recorded=False）を処理中の項目は取り消し扱いしない
+            finishing_pending_cid = finishing_unrecorded.get(qid)
+            if in_done_q and finishing_pending_cid is None and _is_canceled_done_line(done_map[qid]):
+                line = done_map[qid]
+                done_sig = _sha16(line)
+                _clear_awaiting()
+                changed_prev = _clear_pause_sigs()
+                for old_key in (
+                    "missing_record_sig",
+                    "missing_record_pending_cid",
+                    "done_line_sig",
+                    "expect_new_after_cid",
+                    "foreign_sync_sig",
+                ):
+                    if prev.pop(old_key, None) is not None:
+                        changed_prev = True
+                if prev.get("canceled_sig") != done_sig:
+                    events.append({
+                        "kind": "canceled",
+                        "project": proj,
+                        "qid": qid,
+                        "summary": line.strip(),
+                    })
+                    prev["canceled_sig"] = done_sig
+                    if isinstance(item, dict):
+                        prev["completion_id"] = item_cid
+                    changed_prev = True
+                if changed_prev:
+                    _save_prev()
+                continue
+
+            # phase == finishing で done_recorded 未完了の間は、新 CID 未反映なら旧 CID を完了扱いしない
+            if finishing_pending_cid is not None and isinstance(item, dict):
+                if not (finishing_pending_cid and item_cid == finishing_pending_cid):
+                    if prev.get("expect_new_after_cid") != item_cid:
+                        prev["expect_new_after_cid"] = item_cid
+                        _save_prev()
+
             waiting_new_cid = isinstance(item, dict) and prev.get("expect_new_after_cid") == item_cid
             if isinstance(item, dict) and not waiting_new_cid:
+                recorded = view.normalize_requester(item.get("requester"))
+                if recorded and recorded["key"] != key:
+                    # requesters.json 更新直後で done-status.json への担当同期が未反映の可能性があるため
+                    # 猶予時間だけ待機し、恒久的な不一致なら無限待機せず抜ける
+                    if prev.get("completion_id") != item_cid:
+                        foreign_sig = _sha16(f"{item_cid}|{recorded['key']}")
+                        if prev.get("foreign_sync_sig") != foreign_sig:
+                            gen_key = (f"sync:{foreign_sig}", item_cid, owner_recorded_at)
+                            mkey = (proj, qid)
+                            pa = _get_proj_awaiting()
+                            saved = pa.get(qid) if pa is not None else None
+                            existing_mono = awaiting_mono.get(mkey)
+                            if not (isinstance(existing_mono, tuple) and existing_mono[0] == gen_key):
+                                if (
+                                    isinstance(saved, dict)
+                                    and saved.get("done_sig") == f"sync:{foreign_sig}"
+                                    and str(saved.get("base_cid") or "") == item_cid
+                                    and str(saved.get("owner_recorded_at") or "") == owner_recorded_at
+                                    and isinstance(saved.get("since_epoch"), (int, float))
+                                ):
+                                    elapsed_prev = max(0.0, now_epoch - float(saved["since_epoch"]))
+                                    awaiting_mono[mkey] = (gen_key, now_mono - elapsed_prev)
+                                else:
+                                    awaiting_mono[mkey] = (gen_key, now_mono)
+                                    _set_proj_awaiting({
+                                        "done_sig": f"sync:{foreign_sig}",
+                                        "base_cid": item_cid,
+                                        "owner_recorded_at": owner_recorded_at,
+                                        "since_epoch": now_epoch,
+                                    })
+                            started_mono = awaiting_mono[mkey][1]
+                            elapsed = max(0.0, now_mono - started_mono)
+                            grace = max(0.0, float(record_grace_seconds))
+                            if elapsed >= grace:
+                                prev["foreign_sync_sig"] = foreign_sig
+                                _save_prev()
+                                _clear_awaiting()
+                            else:
+                                awaiting_qids.append(qid)
+                                rem = grace - elapsed
+                                if next_recheck_sec is None or rem < next_recheck_sec:
+                                    next_recheck_sec = rem
+                            continue
+                    if _clear_pause_sigs():
+                        _save_prev()
+                    _clear_awaiting()
+                    continue
+                if prev.get("completion_id") != item_cid:
+                    _clear_awaiting()
+                    _strip_owner_scoped_sigs(prev)
+                    status = view.derive_status(item)
+                    events.append({
+                        "kind": status,  # provisional | publish_pending | done
+                        "project": proj,
+                        "qid": qid,
+                        "summary": str(item.get("summary") or "").strip(),
+                    })
+                    prev["completion_id"] = item_cid
+                    prev.pop("expect_new_after_cid", None)
+                    _save_prev()
+                    continue
+                if _clear_pause_sigs():
+                    _save_prev()
                 _clear_awaiting()
                 continue
 
             if in_done_q:
                 line = done_map[qid]
                 done_sig = _sha16(line)
-                if prev.get("missing_record_sig") == done_sig or prev.get("done_line_sig") == done_sig:
+                if _clear_pause_sigs():
+                    _save_prev()
+                base_cid = item_cid if waiting_new_cid else ""
+                missing_sig = _sha16(f"{done_sig}|{base_cid}")
+                same_missing_gen = (
+                    (prev.get("missing_record_sig") in (missing_sig, done_sig) and (
+                        not base_cid or prev.get("missing_record_sig") == missing_sig
+                    ))
+                    or prev.get("done_line_sig") == done_sig
+                )
+                if same_missing_gen and (
+                    not finishing_pending_cid
+                    or prev.get("missing_record_pending_cid") == finishing_pending_cid
+                ):
                     _clear_awaiting()
                     continue
                 # queue.md が先に「済んだもの」へ移ってから done-status.json へ記録（または新世代へ更新）されるまで猶予を置く
-                base_cid = item_cid if waiting_new_cid else ""
-                mkey = (proj, qid, done_sig, base_cid, owner_recorded_at)
-                saved = proj_awaiting.get(qid)
-                if mkey not in awaiting_mono:
+                gen_key = (done_sig, base_cid, owner_recorded_at)
+                mkey = (proj, qid)
+                pa = _get_proj_awaiting()
+                saved = pa.get(qid) if pa is not None else None
+                existing_mono = awaiting_mono.get(mkey)
+                if not (isinstance(existing_mono, tuple) and existing_mono[0] == gen_key):
                     if (
                         isinstance(saved, dict)
                         and saved.get("done_sig") == done_sig
@@ -448,17 +849,17 @@ def _scan_once(
                         and isinstance(saved.get("since_epoch"), (int, float))
                     ):
                         elapsed_prev = max(0.0, now_epoch - float(saved["since_epoch"]))
-                        awaiting_mono[mkey] = now_mono - elapsed_prev
+                        awaiting_mono[mkey] = (gen_key, now_mono - elapsed_prev)
                     else:
-                        awaiting_mono[mkey] = now_mono
-                        proj_awaiting[qid] = {
+                        awaiting_mono[mkey] = (gen_key, now_mono)
+                        _set_proj_awaiting({
                             "done_sig": done_sig,
                             "base_cid": base_cid,
                             "owner_recorded_at": owner_recorded_at,
                             "since_epoch": now_epoch,
-                        }
-                        state_dirty = True
-                elapsed = max(0.0, now_mono - awaiting_mono[mkey])
+                        })
+                started_mono = awaiting_mono[mkey][1]
+                elapsed = max(0.0, now_mono - started_mono)
                 grace = max(0.0, float(record_grace_seconds))
                 if elapsed >= grace:
                     events.append({
@@ -467,11 +868,17 @@ def _scan_once(
                         "qid": qid,
                         "summary": line.strip(),
                     })
-                    prev["missing_record_sig"] = done_sig
+                    prev["missing_record_sig"] = missing_sig
+                    if finishing_pending_cid:
+                        prev["missing_record_pending_cid"] = finishing_pending_cid
+                    else:
+                        prev.pop("missing_record_pending_cid", None)
+                    if waiting_new_cid:
+                        # 旧 CID が未通知のまま猶予満了しても次走査で旧完了誤通知しないよう抑止
+                        prev["completion_id"] = item_cid
                     prev.pop("expect_new_after_cid", None)
-                    proj_notified[qid] = prev
+                    _save_prev()
                     _clear_awaiting()
-                    state_dirty = True
                 else:
                     awaiting_qids.append(qid)
                     rem = grace - elapsed
@@ -509,30 +916,9 @@ def _scan_once(
         if awaiting_qids:
             awaiting_by_proj[proj] = awaiting_qids
 
-    # 担当から外れた QID・消滅/担当0件になった案件の awaiting_records / awaiting_mono / notified_loops を掃除
-    for proj in list(awaiting_records.keys()):
-        owned_qids = owned_by_proj.get(proj)
-        if not owned_qids:
-            if awaiting_records[proj]:
-                state_dirty = True
-            del awaiting_records[proj]
-            continue
-        proj_aw = awaiting_records[proj]
-        if isinstance(proj_aw, dict):
-            for qid in list(proj_aw.keys()):
-                if qid not in owned_qids:
-                    del proj_aw[qid]
-                    state_dirty = True
-            if not proj_aw:
-                del awaiting_records[proj]
-    for k in list(awaiting_mono.keys()):
-        owned_qids = owned_by_proj.get(k[0])
-        if not owned_qids or k[1] not in owned_qids:
-            del awaiting_mono[k]
-    for proj in list(notified_loops.keys()):
-        if proj not in active_by_proj:
-            del notified_loops[proj]
-            state_dirty = True
+    # 担当から外れた QID・消滅/担当0件になった案件の世代依存状態・猶予・ループ通知を掃除
+    if _prune_unowned_state(state, owned_by_proj, awaiting_mono=awaiting_mono, active_by_proj=active_by_proj):
+        state_dirty = True
 
     watch_items = {
         "active": active_by_proj,
@@ -605,6 +991,13 @@ def _format_notification(events, watch_items, *, hook_event_name="Stop"):
                 f"agent-relay {proj} {qid} は「済んだもの」に移りましたが、完了の記録（done-status.json）がありません{tail}。"
                 f"agent-relay {proj} done-status show {qid} や agent-relay {proj} done-status repair の要否を確認してください。"
             )
+        elif kind == "canceled":
+            summary = ev.get("summary") or ""
+            tail = f"（{summary[:120]}）" if summary else ""
+            lines.append(
+                f"agent-relay {proj} {qid} は取り消し（canceled）になりました{tail}。"
+                "内容を確認してください。"
+            )
         elif kind == "stopped":
             line_txt = (ev.get("line") or "").strip()
             lines.append(
@@ -639,6 +1032,8 @@ def _format_timeout_notice(watch_items, seconds, *, hook_event_name="Stop"):
     hrs = seconds / 3600.0
     span = f"約{hrs:.1f}時間" if hrs >= 1.0 else f"{int(seconds)}秒"
     tail = _format_pending_tail(watch_items)
+    if not tail:
+        tail = "状態更新が続いており最終確認を完了できませんでした。"
     if hook_event_name == "Stop":
         action = "見張りが切れました。短く応答して待機に戻ると自動で張り直されます（必要なら進捗も確認してください）。"
     else:
@@ -675,10 +1070,9 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
                 lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    raw_ver = (_read_json(state_path) or {}).get("schema_version")
                     st = _load_wake_state(state_path, sid)
-                    if st.get("awaiting_records") or st.get("notified_loops"):
-                        st["awaiting_records"] = {}
-                        st["notified_loops"] = {}
+                    if _prune_unowned_state(st, {}) or raw_ver != WAKE_STATE_SCHEMA_VERSION:
                         _atomic_write_json(state_path, st)
                 finally:
                     try:
@@ -733,6 +1127,7 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
         deadline = time.monotonic() + max(0.0, float(seconds))
         previous_stamp = None
         last_watch_items = {"active": {}, "paused": {}, "awaiting": {}}
+        had_consistent_scan = False
         awaiting_mono = {}
         next_recheck_sec = None
 
@@ -740,34 +1135,59 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
             proj_dirs = _iter_project_dirs(home)
             stamp = _build_stamp(home, proj_dirs)
             # 完了記録の猶予待ちがある間は、ファイルに変化がなくても再評価する
-            need_scan = (stamp != previous_stamp) or bool(last_watch_items["awaiting"])
+            need_scan = (stamp != previous_stamp) or bool(last_watch_items["awaiting"]) or (not had_consistent_scan)
             if need_scan:
-                previous_stamp = stamp
-                events, watch_items, next_recheck_sec, dirty = _scan_once(
-                    home,
-                    sid,
-                    state,
-                    view,
-                    queue_view,
-                    stop_view,
-                    record_grace_seconds=record_grace,
-                    awaiting_mono=awaiting_mono,
-                )
-                last_watch_items = watch_items
-                if dirty:
-                    _atomic_write_json(state_path, state)
-                if events:
-                    print(
-                        _format_notification(events, watch_items, hook_event_name=hook_event_name),
-                        file=sys.stderr,
+                consistent = False
+                events = []
+                watch_items = last_watch_items
+                dirty = False
+                for _attempt in range(4):
+                    stamp_before = _build_stamp(home, _iter_project_dirs(home))
+                    cand_state = copy.deepcopy(state)
+                    cand_mono = dict(awaiting_mono)
+                    events, watch_items, next_recheck_sec, dirty = _scan_once(
+                        home,
+                        sid,
+                        cand_state,
+                        view,
+                        queue_view,
+                        stop_view,
+                        record_grace_seconds=record_grace,
+                        awaiting_mono=cand_mono,
                     )
-                    return 2
-                if not _has_watch_items(watch_items):
-                    return 0
+                    stamp_after = _build_stamp(home, _iter_project_dirs(home))
+                    if stamp_after == stamp_before:
+                        state = cand_state
+                        awaiting_mono = cand_mono
+                        previous_stamp = stamp_after
+                        consistent = True
+                        had_consistent_scan = True
+                        break
+                    # 走査中に台帳・queue・レーンが変化した（引き裂き読み取り）→ 確定せず再走査
+                    previous_stamp = None
+                if not consistent:
+                    now = time.monotonic()
+                    if now < deadline:
+                        time.sleep(min(0.05, max(0.01, deadline - now)))
+                        continue
+                else:
+                    last_watch_items = watch_items
+                    if dirty:
+                        _atomic_write_json(state_path, state)
+                    if events:
+                        print(
+                            _format_notification(events, watch_items, hook_event_name=hook_event_name),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    if not _has_watch_items(watch_items):
+                        return 0
 
             now = time.monotonic()
             if now >= deadline:
-                if _has_watch_items(last_watch_items):
+                if _has_watch_items(last_watch_items) or (
+                    not had_consistent_scan and _has_any_owned_item(home, sid, view)
+                ):
                     print(
                         _format_timeout_notice(last_watch_items, seconds, hook_event_name=hook_event_name),
                         file=sys.stderr,

@@ -354,11 +354,21 @@ def _record_requester_entry(d, qid, tool, sid, label=""):
     if err or store is None:
         return None, err
     now_str = datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y-%m-%d %H:%M:%S")
+    prev = (store.get("items") or {}).get(qid)
+    if isinstance(prev, dict) and prev.get("tool") == tool and prev.get("session_id") == sid:
+        assignment_id = (
+            str(prev.get("assignment_id") or "").strip()
+            or str(prev.get("recorded_at") or "").strip()
+            or secrets.token_hex(8)
+        )
+    else:
+        assignment_id = secrets.token_hex(8)
     rec = {
         "tool": tool,
         "session_id": sid,
         "label": _clean_requester_label(label),
         "recorded_at": now_str,
+        "assignment_id": assignment_id,
     }
     store["items"][qid] = rec
     _save_requesters_store(d, store)

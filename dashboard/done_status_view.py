@@ -226,6 +226,7 @@ def normalize_requester(raw):
         'key': key,
         'resume_cmd': resume_command_for(tool, sid),
         'recorded_at': clean_text(raw.get('recorded_at') or '', 32),
+        'assignment_id': clean_text(raw.get('assignment_id') or '', 48),
     }
 
 
