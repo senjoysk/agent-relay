@@ -24,6 +24,7 @@ import time
 
 DEFAULT_WATCH_SECONDS = 86100.0  # 23時間55分（settings.json の timeout: 86400 より 5 分手前で予告）
 DEFAULT_POLL_INTERVAL = 5.0
+DEFAULT_RECORD_GRACE_SECONDS = 60.0  # queue が済んだものに移ってから done-status.json 記録を待つ猶予
 QID_RE = re.compile(r"^Q(\d+)$")
 
 
@@ -106,12 +107,14 @@ def _load_wake_state(state_path, sid):
             "session_id": sid,
             "notified_items": {},
             "notified_loops": {},
+            "awaiting_records": {},
         }
     return {
         "schema_version": 1,
         "session_id": sid,
         "notified_items": obj.get("notified_items") if isinstance(obj.get("notified_items"), dict) else {},
         "notified_loops": obj.get("notified_loops") if isinstance(obj.get("notified_loops"), dict) else {},
+        "awaiting_records": obj.get("awaiting_records") if isinstance(obj.get("awaiting_records"), dict) else {},
     }
 
 
@@ -243,15 +246,47 @@ def _build_stamp(home, proj_dirs):
     return tuple(parts)
 
 
-def _scan_once(home, sid, state, view, queue_view, stop_view):
-    """全案件を 1 回走査し、(events, pending_by_proj, state_dirty) を返す。"""
+def _item_cid(item):
+    return str(item.get("completion_id") or "") or _sha16(
+        f"{item.get('finished_at') or ''}|{item.get('summary') or ''}"
+    )
+
+
+def _scan_once(
+    home,
+    sid,
+    state,
+    view,
+    queue_view,
+    stop_view,
+    *,
+    record_grace_seconds=DEFAULT_RECORD_GRACE_SECONDS,
+    awaiting_mono=None,
+    now_mono=None,
+    now_epoch=None,
+):
+    """全案件を 1 回走査し、(events, watch_items, next_recheck_sec, state_dirty) を返す。
+    watch_items: {"active": {proj: [qid]}, "paused": {proj: [qid]}, "awaiting": {proj: [qid]}}
+    """
     key = "claude:" + sid
+    if awaiting_mono is None:
+        awaiting_mono = {}
+    if now_mono is None:
+        now_mono = time.monotonic()
+    if now_epoch is None:
+        now_epoch = time.time()
+
     proj_dirs = _iter_project_dirs(home)
     events = []
-    pending_by_proj = {}
+    active_by_proj = {}
+    paused_by_proj = {}
+    awaiting_by_proj = {}
+    owned_by_proj = {}
+    next_recheck_sec = None
     state_dirty = False
     notified_items = state["notified_items"]
     notified_loops = state["notified_loops"]
+    awaiting_records = state["awaiting_records"]
 
     for proj_dir in proj_dirs:
         proj = proj_dir.name
@@ -262,6 +297,7 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
         )
         if not my_qids:
             continue
+        owned_by_proj[proj] = set(my_qids)
 
         todo_lines, done_lines, stopped_lines = queue_view.parse_sections(proj_dir)
         todo_map = {}
@@ -286,20 +322,36 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
         ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
 
         proj_notified = notified_items.setdefault(proj, {})
-        pending_qids = []
+        proj_awaiting = awaiting_records.setdefault(proj, {})
+        active_qids = []
+        paused_qids = []
+        awaiting_qids = []
 
         for qid in my_qids:
             prev = proj_notified.get(qid)
             if not isinstance(prev, dict):
                 prev = {}
+            owner_obj = req_map.get(qid) or {}
+            owner_recorded_at = str(owner_obj.get("recorded_at") or "")
             in_todo = qid in todo_map
             in_running = qid in running_set
             in_held = qid in held_map
             in_stopped = qid in stopped_map
             in_done_q = qid in done_map
             item = ledger_items.get(qid) if isinstance(ledger_items, dict) else None
+            item_cid = _item_cid(item) if isinstance(item, dict) else ""
+
+            def _clear_awaiting():
+                nonlocal state_dirty
+                if qid in proj_awaiting:
+                    del proj_awaiting[qid]
+                    state_dirty = True
+                for k in list(awaiting_mono.keys()):
+                    if k[0] == proj and k[1] == qid:
+                        del awaiting_mono[k]
 
             if in_held:
+                _clear_awaiting()
                 lane_no, why = held_map[qid]
                 hold_sig = _sha16(f"hold:{lane_no}:{why}")
                 if prev.get("hold_sig") != hold_sig:
@@ -313,9 +365,12 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
                     prev["hold_sig"] = hold_sig
                     proj_notified[qid] = prev
                     state_dirty = True
+                # HOLD だけの状態でも見張りは継続する（ループ停止通知の対象には含めない）
+                paused_qids.append(qid)
                 continue
 
             if in_stopped:
+                _clear_awaiting()
                 stop_line = stopped_map[qid]
                 stopped_sig = _sha16(stop_line)
                 if prev.get("stopped_sig") != stopped_sig:
@@ -328,54 +383,106 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
                     prev["stopped_sig"] = stopped_sig
                     proj_notified[qid] = prev
                     state_dirty = True
+                # 「止めたもの」だけの状態でも見張りは継続する（ループ停止通知の対象には含めない）
+                paused_qids.append(qid)
                 continue
 
             if isinstance(item, dict):
                 recorded = view.normalize_requester(item.get("requester"))
                 if not (recorded and recorded["key"] != key):
-                    status = view.derive_status(item)
-                    cid = str(item.get("completion_id") or "") or _sha16(
-                        f"{item.get('finished_at') or ''}|{item.get('summary') or ''}"
-                    )
-                    if prev.get("completion_id") != cid:
+                    if prev.get("completion_id") != item_cid:
+                        _clear_awaiting()
+                        status = view.derive_status(item)
                         events.append({
                             "kind": status,  # provisional | publish_pending | done
                             "project": proj,
                             "qid": qid,
                             "summary": str(item.get("summary") or "").strip(),
                         })
-                        prev["completion_id"] = cid
+                        prev["completion_id"] = item_cid
+                        prev.pop("expect_new_after_cid", None)
                         proj_notified[qid] = prev
                         state_dirty = True
                         continue
 
             if in_todo or (in_running and not in_done_q):
-                if prev.pop("stopped_sig", None) is not None or prev.pop("hold_sig", None) is not None:
+                _clear_awaiting()
+                changed_prev = False
+                for old_key in ("stopped_sig", "hold_sig", "missing_record_sig", "done_line_sig"):
+                    if prev.pop(old_key, None) is not None:
+                        changed_prev = True
+                if isinstance(item, dict):
+                    if prev.get("expect_new_after_cid") != item_cid:
+                        prev["expect_new_after_cid"] = item_cid
+                        changed_prev = True
+                else:
+                    if prev.pop("expect_new_after_cid", None) is not None:
+                        changed_prev = True
+                if changed_prev:
                     proj_notified[qid] = prev
                     state_dirty = True
-                pending_qids.append(qid)
+                active_qids.append(qid)
                 continue
 
-            if isinstance(item, dict):
+            waiting_new_cid = isinstance(item, dict) and prev.get("expect_new_after_cid") == item_cid
+            if isinstance(item, dict) and not waiting_new_cid:
+                _clear_awaiting()
                 continue
 
             if in_done_q:
                 line = done_map[qid]
                 done_sig = _sha16(line)
-                if prev.get("done_line_sig") != done_sig:
+                if prev.get("missing_record_sig") == done_sig or prev.get("done_line_sig") == done_sig:
+                    _clear_awaiting()
+                    continue
+                # queue.md が先に「済んだもの」へ移ってから done-status.json へ記録（または新世代へ更新）されるまで猶予を置く
+                base_cid = item_cid if waiting_new_cid else ""
+                mkey = (proj, qid, done_sig, base_cid, owner_recorded_at)
+                saved = proj_awaiting.get(qid)
+                if mkey not in awaiting_mono:
+                    if (
+                        isinstance(saved, dict)
+                        and saved.get("done_sig") == done_sig
+                        and str(saved.get("base_cid") or "") == base_cid
+                        and str(saved.get("owner_recorded_at") or "") == owner_recorded_at
+                        and isinstance(saved.get("since_epoch"), (int, float))
+                    ):
+                        elapsed_prev = max(0.0, now_epoch - float(saved["since_epoch"]))
+                        awaiting_mono[mkey] = now_mono - elapsed_prev
+                    else:
+                        awaiting_mono[mkey] = now_mono
+                        proj_awaiting[qid] = {
+                            "done_sig": done_sig,
+                            "base_cid": base_cid,
+                            "owner_recorded_at": owner_recorded_at,
+                            "since_epoch": now_epoch,
+                        }
+                        state_dirty = True
+                elapsed = max(0.0, now_mono - awaiting_mono[mkey])
+                grace = max(0.0, float(record_grace_seconds))
+                if elapsed >= grace:
                     events.append({
-                        "kind": "done",
+                        "kind": "missing_done_record",
                         "project": proj,
                         "qid": qid,
                         "summary": line.strip(),
                     })
-                    prev["done_line_sig"] = done_sig
+                    prev["missing_record_sig"] = done_sig
+                    prev.pop("expect_new_after_cid", None)
                     proj_notified[qid] = prev
+                    _clear_awaiting()
                     state_dirty = True
+                else:
+                    awaiting_qids.append(qid)
+                    rem = grace - elapsed
+                    if next_recheck_sec is None or rem < next_recheck_sec:
+                        next_recheck_sec = rem
                 continue
 
-        if pending_qids:
-            pending_by_proj[proj] = pending_qids
+            _clear_awaiting()
+
+        if active_qids:
+            active_by_proj[proj] = active_qids
             loop_status, loop_reason, loop_sig = _inspect_loop_health(proj_dir, stop_view)
             if loop_status == "ACTIVE":
                 if proj in notified_loops:
@@ -388,7 +495,7 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
                         "project": proj,
                         "loop_status": loop_status,
                         "reason": loop_reason,
-                        "pending": list(pending_qids),
+                        "pending": list(active_qids),
                     })
                     notified_loops[proj] = loop_sig
                     state_dirty = True
@@ -397,22 +504,73 @@ def _scan_once(home, sid, state, view, queue_view, stop_view):
                 del notified_loops[proj]
                 state_dirty = True
 
-    return events, pending_by_proj, state_dirty
+        if paused_qids:
+            paused_by_proj[proj] = paused_qids
+        if awaiting_qids:
+            awaiting_by_proj[proj] = awaiting_qids
+
+    # 担当から外れた QID・消滅/担当0件になった案件の awaiting_records / awaiting_mono / notified_loops を掃除
+    for proj in list(awaiting_records.keys()):
+        owned_qids = owned_by_proj.get(proj)
+        if not owned_qids:
+            if awaiting_records[proj]:
+                state_dirty = True
+            del awaiting_records[proj]
+            continue
+        proj_aw = awaiting_records[proj]
+        if isinstance(proj_aw, dict):
+            for qid in list(proj_aw.keys()):
+                if qid not in owned_qids:
+                    del proj_aw[qid]
+                    state_dirty = True
+            if not proj_aw:
+                del awaiting_records[proj]
+    for k in list(awaiting_mono.keys()):
+        owned_qids = owned_by_proj.get(k[0])
+        if not owned_qids or k[1] not in owned_qids:
+            del awaiting_mono[k]
+    for proj in list(notified_loops.keys()):
+        if proj not in active_by_proj:
+            del notified_loops[proj]
+            state_dirty = True
+
+    watch_items = {
+        "active": active_by_proj,
+        "paused": paused_by_proj,
+        "awaiting": awaiting_by_proj,
+    }
+    return events, watch_items, next_recheck_sec, state_dirty
 
 
-def _format_pending_tail(pending_by_proj):
-    if not pending_by_proj:
+def _merge_watch_by_proj(watch_items):
+    merged = {}
+    for bucket in ("active", "paused", "awaiting"):
+        for proj, qids in (watch_items.get(bucket) or {}).items():
+            dst = merged.setdefault(proj, [])
+            for q in qids:
+                if q not in dst:
+                    dst.append(q)
+    return merged
+
+
+def _has_watch_items(watch_items):
+    return bool(watch_items.get("active") or watch_items.get("paused") or watch_items.get("awaiting"))
+
+
+def _format_pending_tail(watch_items):
+    by_proj = _merge_watch_by_proj(watch_items) if isinstance(watch_items, dict) and "active" in watch_items else (watch_items or {})
+    if not by_proj:
         return ""
-    total = sum(len(v) for v in pending_by_proj.values())
+    total = sum(len(v) for v in by_proj.values())
     parts = []
-    for proj, qids in sorted(pending_by_proj.items()):
+    for proj, qids in sorted(by_proj.items()):
         head = "・".join(qids[:6])
         more = f" ほか{len(qids) - 6}件" if len(qids) > 6 else ""
         parts.append(f"{proj}: {head}{more}")
-    return f"未完了の担当残り（計 {total}件）：{' / '.join(parts)}"
+    return f"見張り中の担当残り（計 {total}件）：{' / '.join(parts)}"
 
 
-def _format_notification(events, pending_by_proj, *, hook_event_name="Stop"):
+def _format_notification(events, watch_items, *, hook_event_name="Stop"):
     lines = []
     for ev in events:
         kind = ev["kind"]
@@ -440,6 +598,13 @@ def _format_notification(events, pending_by_proj, *, hook_event_name="Stop"):
                 f"agent-relay {proj} {qid} が完全完了（done）しました{tail}。"
                 f"必要なら agent-relay {proj} done-status show {qid} で結果を確認し、人へ報告してください。"
             )
+        elif kind == "missing_done_record":
+            summary = ev.get("summary") or ""
+            tail = f"（{summary[:120]}）" if summary else ""
+            lines.append(
+                f"agent-relay {proj} {qid} は「済んだもの」に移りましたが、完了の記録（done-status.json）がありません{tail}。"
+                f"agent-relay {proj} done-status show {qid} や agent-relay {proj} done-status repair の要否を確認してください。"
+            )
         elif kind == "stopped":
             line_txt = (ev.get("line") or "").strip()
             lines.append(
@@ -462,7 +627,7 @@ def _format_notification(events, pending_by_proj, *, hook_event_name="Stop"):
                 f"agent-relay {proj} のループが停止しています（状態：{st}／理由：{reason}）。"
                 f"未完了の担当項目（{p_list}）が進みません。状況を確認してください。"
             )
-    tail = _format_pending_tail(pending_by_proj)
+    tail = _format_pending_tail(watch_items)
     if tail:
         lines.append(tail)
         if hook_event_name == "PostToolUse":
@@ -470,10 +635,10 @@ def _format_notification(events, pending_by_proj, *, hook_event_name="Stop"):
     return "\n".join(lines)
 
 
-def _format_timeout_notice(pending_by_proj, seconds, *, hook_event_name="Stop"):
+def _format_timeout_notice(watch_items, seconds, *, hook_event_name="Stop"):
     hrs = seconds / 3600.0
     span = f"約{hrs:.1f}時間" if hrs >= 1.0 else f"{int(seconds)}秒"
-    tail = _format_pending_tail(pending_by_proj)
+    tail = _format_pending_tail(watch_items)
     if hook_event_name == "Stop":
         action = "見張りが切れました。短く応答して待機に戻ると自動で張り直されます（必要なら進捗も確認してください）。"
     else:
@@ -491,7 +656,7 @@ def _has_any_owned_item(home, sid, view):
     return False
 
 
-def watch_session(home, sid, *, seconds=None, poll_interval=None, hook_event_name="Stop"):
+def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=None, hook_event_name="Stop"):
     dashboard_dir = str(Path(__file__).resolve().parents[1] / "dashboard")
     if dashboard_dir not in sys.path:
         sys.path.insert(0, dashboard_dir)
@@ -499,8 +664,30 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, hook_event_nam
     import queue_view
     import stop_view
 
-    # この会話が担当する項目が 1 件もなければロックも状態ファイルも作らず即終了する
+    # この会話が担当する項目が 1 件もなければ即終了する（既存の stale awaiting_records があれば掃除）
     if not _has_any_owned_item(home, sid, view):
+        state_dir = home / ".wake-state"
+        h = _sid_hash(sid)
+        state_path = state_dir / f"{h}.json"
+        lock_path = state_dir / f"{h}.lock"
+        if state_path.is_file():
+            try:
+                lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    st = _load_wake_state(state_path, sid)
+                    if st.get("awaiting_records") or st.get("notified_loops"):
+                        st["awaiting_records"] = {}
+                        st["notified_loops"] = {}
+                        _atomic_write_json(state_path, st)
+                finally:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lock_fd)
+            except OSError:
+                pass
         return 0
 
     if seconds is None:
@@ -515,6 +702,12 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, hook_event_nam
             poll_interval = max(0.05, float(env_iv)) if env_iv else DEFAULT_POLL_INTERVAL
         except ValueError:
             poll_interval = DEFAULT_POLL_INTERVAL
+    if record_grace is None:
+        env_gr = os.environ.get("RELAY_WAKE_RECORD_GRACE", "").strip()
+        try:
+            record_grace = max(0.0, float(env_gr)) if env_gr else DEFAULT_RECORD_GRACE_SECONDS
+        except ValueError:
+            record_grace = DEFAULT_RECORD_GRACE_SECONDS
 
     state_dir = home / ".wake-state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -539,36 +732,52 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, hook_event_nam
         state = _load_wake_state(state_path, sid)
         deadline = time.monotonic() + max(0.0, float(seconds))
         previous_stamp = None
-        last_pending = {}
+        last_watch_items = {"active": {}, "paused": {}, "awaiting": {}}
+        awaiting_mono = {}
+        next_recheck_sec = None
 
         while True:
             proj_dirs = _iter_project_dirs(home)
             stamp = _build_stamp(home, proj_dirs)
-            if stamp != previous_stamp:
+            # 完了記録の猶予待ちがある間は、ファイルに変化がなくても再評価する
+            need_scan = (stamp != previous_stamp) or bool(last_watch_items["awaiting"])
+            if need_scan:
                 previous_stamp = stamp
-                events, pending_by_proj, dirty = _scan_once(home, sid, state, view, queue_view, stop_view)
-                last_pending = pending_by_proj
+                events, watch_items, next_recheck_sec, dirty = _scan_once(
+                    home,
+                    sid,
+                    state,
+                    view,
+                    queue_view,
+                    stop_view,
+                    record_grace_seconds=record_grace,
+                    awaiting_mono=awaiting_mono,
+                )
+                last_watch_items = watch_items
                 if dirty:
                     _atomic_write_json(state_path, state)
                 if events:
                     print(
-                        _format_notification(events, pending_by_proj, hook_event_name=hook_event_name),
+                        _format_notification(events, watch_items, hook_event_name=hook_event_name),
                         file=sys.stderr,
                     )
                     return 2
-                if not pending_by_proj:
+                if not _has_watch_items(watch_items):
                     return 0
 
             now = time.monotonic()
             if now >= deadline:
-                if last_pending:
+                if _has_watch_items(last_watch_items):
                     print(
-                        _format_timeout_notice(last_pending, seconds, hook_event_name=hook_event_name),
+                        _format_timeout_notice(last_watch_items, seconds, hook_event_name=hook_event_name),
                         file=sys.stderr,
                     )
                     return 2
                 return 0
-            time.sleep(min(poll_interval, max(0.05, deadline - now)))
+            sleep_sec = min(poll_interval, max(0.05, deadline - now))
+            if next_recheck_sec is not None:
+                sleep_sec = min(sleep_sec, max(0.05, next_recheck_sec))
+            time.sleep(sleep_sec)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
