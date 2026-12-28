@@ -647,12 +647,21 @@ class TestIntentReviewStep2A(unittest.TestCase):
         # config でモデル指定していても環境変数 INTENT_REVIEW_MODEL="" で空に戻せる（B-06）
         with (self.proj / "config").open("a", encoding="utf-8") as fh:
             fh.write('INTENT_REVIEW_MODEL="some-model"\n')
+        (self.proj / "dashboard.json").write_text('{"goal": "demo"}\n', encoding="utf-8")
         r_rev = self._run_relay(
             "done-status", "review", "Q1", "--backend", "codex",
             env_extra={"CODEX_BIN": str(mock_codex), "INTENT_REVIEW_MODEL": ""},
         )
         self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
         self.assertIn("ok", r_rev.stdout)
+        # 単発 CLI 終了時点で dashboard-now.js が同期更新済み（裏ジョブ打ち切りによる反映遅延なし）
+        now_js = self.proj / "dashboard-now.js"
+        self.assertTrue(now_js.is_file())
+        self.assertFalse((self.proj / "dashboard-now.err").exists())
+        now_raw = now_js.read_text(encoding="utf-8")
+        self.assertTrue(now_raw.startswith("window.RELAY_NOW = "))
+        now_obj = json.loads(now_raw[len("window.RELAY_NOW = ") :].rstrip(";\n"))
+        self.assertEqual(now_obj["done_status"]["counts"]["intent_ok"], 1)
 
         # 2回目（--force なし）はスキップ
         r_skip = self._run_relay("done-status", "review", "Q1", env_extra={"CODEX_BIN": "/nonexistent"})
