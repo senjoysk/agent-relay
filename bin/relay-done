@@ -296,6 +296,8 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
         known = {c.get('fingerprint') for c in checks}
         reported = {c.get('text', '').lstrip('- ') for c in checks
                     if c['kind'] == 'provisional_decision' and c.get('completion_id') == completion_id}
+        previous = {c['id']: c for c in checks if c['kind'] == 'undeclared_decision'
+                    and c.get('completion_id') == completion_id}
         for f in review_obj.get('findings') or []:
             if not isinstance(f, dict) or f.get('severity') != 'undeclared_decision':
                 continue
@@ -307,6 +309,13 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
             if fp in known or title in reported or actual in reported:
                 continue
             known.add(fp)
+            # 再レビューで既存番号を明示した場合だけ同一判断として扱う。
+            # 今回挙がらなかった未回答分も、人の回答までは残す。
+            prior = previous.pop(str(f.get('id')), None)
+            if prior:
+                if prior['state'] == 'open' and not prior.get('human_answer'):
+                    prior.update(text=text, fingerprint=fp, source=src)
+                continue
             checks.append(dict(id=f'C{seq}', fingerprint=fp, completion_id=completion_id,
                                kind='undeclared_decision', source=src, hearing_ids=[], text=text,
                                state='open', linked_item=None, note='', created_at=now_str,
@@ -500,15 +509,30 @@ def _detect_hearing_additions(relay_dir, repo, base_oid, head_oid):
 
 
 def author_decisions(text):
-    active = False
-    for line in text.splitlines():
-        heading = re.match(r'^\s*#{1,6}\s*(.+)', line)
-        if heading:
-            active = heading[1].strip(' #') == 'こちらで決めたこと'
-        elif active:
-            body = re.sub(r'^\s*(?:[-*+] |\d+[.)] )?', '', line).strip()
-            if body and body.rstrip('。') not in ('なし', '-', '*') and '了承済み' not in body:
+    """箇条書きの続きは同じ判断にまとめ、箇条書き以外は1行1件とする。"""
+    active = in_list = False
+    pending = []
+    for raw in [*text.splitlines(), '']:
+        line = raw.strip()
+        heading = re.match(r'^#{1,6}(?:\s+|(?=こちらで決めたこと))(.+)', line)
+        bullet = re.match(r'^(?:[-*+]|\d+[.)])(?:\s+|$)', line)
+        continuation = in_list or raw[:1].isspace()
+        if pending and (heading or bullet or not line or not continuation):
+            body = ' '.join(pending)
+            if not re.fullmatch(r'なし\s*(?:（.*）|\(.*\))?。?', body) and '了承済み' not in body:
                 yield body
+            pending = []
+        if heading:
+            active = bool(re.fullmatch(r'こちらで決めたこと\s*(?:（.*）|\(.*\))?', heading[1].strip(' #')))
+            in_list = False
+        elif not line:
+            in_list = False
+        elif active:
+            if bullet:
+                in_list = True
+                line = line[bullet.end():].strip()
+            if line:
+                pending.append(line)
 
 
 def _detect_checks(relay_dir, repo, payload, provisional_diff_paths='', check_summary_regex='', check_ignore_regex=''):
@@ -884,6 +908,7 @@ def cmd_record(args):
 
     if new_event:
         items[qid]['decision_tracking'] = True
+        items[qid]['item_line'] = payload.get('item_line') or ''
         window = data.setdefault('decision_window', [])
         window.append([qid, completion_id])
         del window[:-20]
@@ -2303,7 +2328,7 @@ def cmd_refresh_cache(args):
     return 0
 
 
-def build_parser():
+def build_parser(command=None):
     p = argparse.ArgumentParser(description='agent-relay 完了ステータス台帳 CLI')
     sub = p.add_subparsers(dest='cmd', required=True)
 
@@ -2444,12 +2469,17 @@ def build_parser():
     prc.add_argument('--json', action='store_true')
     prc.set_defaults(func=cmd_refresh_cache)
 
+    if command in ('resolve', 'link'):
+        return sub.choices[command]
     return p
 
 
 def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ('resolve', 'link'):
+        args = build_parser(argv[0]).parse_intermixed_args(argv[1:])
+    else:
+        args = build_parser().parse_args(argv)
     return int(args.func(args))
 
 

@@ -839,6 +839,7 @@ cid = str(rec.get("completion_id") or "")
 base = str(rec.get("base_oid") or "")
 head = str(rec.get("head_oid") or "")
 summary = str(rec.get("summary") or "")
+queue_line = rec.get("item_line") or summary
 ir = rec.get("intent_review") if isinstance(rec.get("intent_review"), dict) else {}
 cur_gen = int(ir.get("review_generation") or 0)
 cur_st = str(ir.get("status") or "")
@@ -854,14 +855,14 @@ if ip.is_file() and not ip.is_symlink():
     src = "intent_file"
     ih = hashlib.sha256(raw).hexdigest()[:16]
 elif fb:
-    if not summary.strip():
+    if not queue_line.strip():
         print(f"ERR\t{qid} に意図メモも要約本文もないため実行できない", file=sys.stderr); sys.exit(1)
     src = "queue_line"
-    ih = hashlib.sha256(summary.strip().encode("utf-8")).hexdigest()[:16]
+    ih = hashlib.sha256(queue_line.strip().encode("utf-8")).hexdigest()[:16]
 else:
     print(f"ERR\t{qid} の意図メモがない（agent-relay ... intent set {qid} または --fallback-queue を指定）", file=sys.stderr); sys.exit(1)
 print(json.dumps({
-    "cid": cid, "base": base, "head": head, "summary": summary,
+    "cid": cid, "base": base, "head": head, "summary": summary, "queue_line": queue_line,
     "cur_gen": cur_gen, "cur_st": cur_st, "cur_ih": cur_ih,
     "cur_base": cur_base, "cur_head": cur_head, "src": src, "ih": ih,
 }, ensure_ascii=False))
@@ -911,7 +912,7 @@ PY
         if [ "$rv_src" = "intent_file" ]; then
           rv_args+=(--intent-file "$rv_tmp_dir/intent_snap.md")
         else
-          rv_args+=(--queue-line "$rv_sum")
+          rv_args+=(--queue-line "$(print -r -- "$rv_info" | jq -r '.queue_line')")
         fi
         "$INTENT_REVIEW_BIN" "${rv_args[@]}"
         with_lock "$DIR/lock" "$DONE" apply-review "$DIR" "$rv_qid" "$rv_tmp_dir/result.json" \

@@ -107,6 +107,33 @@ class DoneStatusTest(unittest.TestCase):
         (ld / 'notes.md').write_text(notes_text, encoding='utf-8')
         return ld
 
+    def test_author_decision_variants(self):
+        module = _load_module('relay_done_author', BIN_DIR / 'relay-done')
+        memo = ("## こちらで決めたこと（了承待ち）\n- なし（該当なし）\n"
+                "- 通知先は\n  担当者のみ\n- 締め日を変更\n  （了承済み）\n"
+                "## 次の節\n- 補足\n## こちらで決めたこと (確認中)\n1. 集計は翌日\n")
+        self.assertEqual(list(module.author_decisions(memo)), ['通知先は 担当者のみ', '集計は翌日'])
+
+    def test_review_reuses_checks_without_losing_unanswered_items(self):
+        module = _load_module('relay_done_repeat', BIN_DIR / 'relay-done')
+        rec = dict(checks=[], next_check_seq=1, completion_id='demo', decision_tracking=True)
+        def review(gen, rows):
+            findings = [dict(severity='undeclared_decision', id=i, title=t, actual=t, location='demo.py')
+                        for i, t in rows]
+            module._apply_intent_review_checks(rec, 'demo', dict(status='ok', findings=findings), gen, '')
+        review(1, [('F1', '当月のみ'), ('F2', '管理者のみ'), ('F3', '未入力はゼロ')])
+        first, second, third = rec['checks']
+        second.update(state='resolved', human_answer='承認')
+        third.update(state='linked', human_answer='変更', linked_item='Q2')
+        review(2, [('C1', '今月に限る'), ('C2', '管理者限定'), ('C3', '空なら0'), ('F1', '切り捨て')])
+        review(3, [])
+        self.assertEqual(len(rec['checks']), 4)
+        self.assertEqual(first['state'], 'open')
+        self.assertIn('今月に限る', first['text'])
+        self.assertIn('管理者のみ', second['text'])
+        self.assertEqual(second['human_answer'], '承認')
+        self.assertEqual(third['linked_item'], 'Q2')
+
     def test_no_retroactive_decisions(self):
         module = _load_module('relay_done_legacy', BIN_DIR / 'relay-done')
         old = dict(checks=[], next_check_seq=1, completion_id='demo')
@@ -119,6 +146,7 @@ class DoneStatusTest(unittest.TestCase):
         ld = self._make_lane(1, 'Q10', 'CONTINUE\nCHECK: 外観\n', '- Q10 完了',
                              '整数に丸める')
         (ld / 'intent.md').write_text('## こちらで決めたこと\n- 非公開にする\n- なし\n- 了承済み 通知する\n## 注意\n- 補足')
+        (ld / 'line').write_text('Q10 当月分を集計')
         findings = [dict(severity='undeclared_decision', title=title, actual='一覧にも表示',
                          location='demo.py') for title in ('整数に丸める', '終了分も含める')]
         findings.append(dict(severity='note', title='配色'))
@@ -130,6 +158,7 @@ class DoneStatusTest(unittest.TestCase):
         for _ in range(2):
             r = run('record', str(self.repo), str(ld / 'finish-state.json'))
             self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(dsv.load_ledger(self.proj)[1]['items']['Q10']['item_line'], 'Q10 当月分を集計')
         self.assertEqual(run('resolve', 'Q10', '--all').returncode, 0)
         item = json.loads(run('show', 'Q10', '--json').stdout)
         checks = [c for c in item['checks'] if c['state'] == 'open']
@@ -140,11 +169,13 @@ class DoneStatusTest(unittest.TestCase):
                      ['--human-answer', '承認'], ['--human-answer', '変更', '--outcome', 'changed']):
             self.assertNotEqual(run('resolve', 'Q10', 'C1', *opts).returncode, 0)
         self.assertEqual(run('resolve', 'Q10', 'C1', '--human-answer', '端数処理を承認',
-                             '--outcome', 'kept').returncode, 0)
+                             '--outcome', 'kept', '確認メモ').returncode, 0)
+        self.assertIn('確認メモ', run('show', 'Q10').stdout)
         self.assertIn('端数処理を承認', run('show', 'Q10').stdout)
         self.assertNotEqual(run('link', 'Q10', 'Q11', 'C2', '--cause', 'その他').returncode, 0)
         self.assertEqual(run('link', 'Q10', 'Q11', 'C2', '--human-answer', '公開する',
-                             '--cause', 'その他').returncode, 0)
+                             '--cause', 'その他', '修正メモ').returncode, 0)
+        self.assertIn('修正メモ', run('show', 'Q10').stdout)
         week = next(iter(json.loads(run('list', '--weekly').stdout).values()))
         self.assertEqual(week['causes'], {'その他': 1})
         self.assertEqual(week['kept_percent'], 50)

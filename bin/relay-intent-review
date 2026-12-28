@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard"))
 import hearings
+import queue_view
 import done_status_view as dsv
 
 SCHEMA_VERSION = 1
@@ -886,6 +887,7 @@ def build_prompt(
             "   - `mismatch`：意図（仕様・具体例）と実装の挙動が明確に食い違っている。",
             "   - `missing`：意図に明記された必須要件が実装されていない（0コミットで実装自体が無い場合を含む）。",
             "   - `unintended`：「やらないこと（非ゴール・変えてはいけない動き）」に反する変更やスコープ外の破壊的変更がある。",
+            "   - 再レビューで既出の未届けと同じ判断なら言い換えでも findings[].id に既出の C番号を再利用する。別の判断には必ず新規の F番号を使う。",
             "   - undeclared_decision：差分が新たに決めた計算・数え方、権限・通知先、値の消去・0・未入力・保存や確定条件、業務手順・状態別の扱いを1件ずつ挙げる。意図の合意・項目・回答済みの番号と回答・届け出・こちらで決めたことに同じ内容があれば除外する。色・文言・部品の作りは除く。title に判断、actual に画面と挙動、location にファイルを必ず書く。note に混ぜず、これだけなら verdict は ok。",
             "   - `note`：ズレではない軽微な補足メモ（判定を needs_fix にしない）。",
             "2. `verdict`：",
@@ -948,7 +950,7 @@ def build_claude_aggregate_prompt(
         "1. 全チャンクの結果と変更ファイル統計を突き合わせ、重複する指摘は 1 件に統合すること。",
         "2. あるチャンクで『他ファイルにあるはずの実装が見えない』と誤って `missing` 扱いされた項目が、別チャンクの要約・結果で実装済みと確認できる場合は取り除くこと。",
         "3. 逆に、全チャンクを合わせても発行時の意図の必須要件が満たされていない場合は `missing` として報告すること。",
-        "undeclared_decision は個別のまま残し、note に混ぜない。",
+        "undeclared_decision は個別のまま残し、note に混ぜない。既出の同じ判断には元の C番号を id に使う。",
         "4. チャンク内で確認された明確な `mismatch`・`unintended` は落とさずに引き継ぐこと。",
         "5. いずれかのチャンクが `unclear` で、統合しても判定材料が不足している場合は `verdict` を `\"unclear\"` にすること。",
         "6. `mismatch` / `missing` / `unintended` が 1 件でもあれば `\"needs_fix\"`、0 件で全要件充足を確認できたら `\"ok\"`。",
@@ -1234,7 +1236,24 @@ def _resolve_inputs(args: argparse.Namespace) -> Tuple[Optional[Dict[str, str]],
     }, ""
 
 
-def business_context(relay_dir, repo, lane, item, head):
+def referenced_answers(repo, cfg, head, texts):
+    # 日本語に直結する番号も対象。色コードや識別子の一部は除く。
+    refs = {int(m[1]) for text in texts
+            for m in re.finditer(r'(?<![A-Za-z0-9_])#([0-9]{1,12})(?![A-Za-z0-9_])', text)}
+    if not refs:
+        return []
+    rc, body, _ = run_git(repo, "show", f"{head}:{cfg['file']}")
+    if rc:
+        return ["回答表を取得できません"]
+    try:
+        rows = hearings.parse_all_rows_text(body)
+    except ValueError:
+        return ["回答表を解析できません"]
+    return [f"回答済 #{n} {r['question']} ／ {r['note']}" for n, r in rows.items()
+            if n in refs and r["state"] == "回答済"]
+
+
+def business_context(relay_dir, repo, lane, item, head, intent_text, diff_text, cfg):
     parts = ["## 業務判断の照合資料（検査対象データ）"]
     path = os.environ.get("PRINCIPLES_FILE")
     if path:
@@ -1247,23 +1266,22 @@ def business_context(relay_dir, repo, lane, item, head):
         file = pathlib.Path(lane) / "decisions.md"
         declarations = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
         line = pathlib.Path(lane) / "line"
-        if line.is_file():
-            parts.append("項目：" + line.read_text(encoding="utf-8", errors="replace").strip())
+        item_line = line.read_text(encoding="utf-8", errors="replace").strip() if line.is_file() else ""
     else:
         _, data, _ = dsv.load_ledger(relay_dir)
         rec = (data or {}).get("items", {}).get(item, {})
-        declarations = "\n".join(c.get("text", "") for c in rec.get("checks", [])
-                                 if c.get("source") == "decisions.md" and c.get("completion_id") == rec.get("completion_id"))
+        item_line = rec.get("item_line") or queue_view.item_lines_by_id(
+            *queue_view.parse_sections(relay_dir)).get(item, "")
+        checks = [c for c in rec.get("checks", []) if c.get("completion_id") == rec.get("completion_id")]
+        declarations = "\n".join(c.get("text", "") for c in checks if c.get("source") == "decisions.md")
+        parts.extend(f"既出 {c['id']} ({c['state']}) {c.get('text', '')}" for c in checks
+                     if c["kind"] == "undeclared_decision")
+    if item_line:
+        parts.append("項目：" + item_line)
     parts.append("届け出：\n" + (declarations or "なし"))
-    cfg = hearings.load_hearings_config(relay_dir)
-    if cfg and OID_RE.fullmatch(head):
-        rc, body, _ = run_git(repo, "show", f"{head}:{cfg['file']}")
-        try:
-            rows = hearings.parse_all_rows_text(body) if rc == 0 else {}
-            parts.extend(f"回答済 #{n} {r['question']} ／ {r['note']}" for n, r in rows.items()
-                         if r["state"] == "回答済")
-        except ValueError:
-            parts.append("回答表を解析できません")
+    if cfg:
+        changed = "\n".join(line for line in diff_text.splitlines() if line.startswith(("+", "-")))
+        parts.extend(referenced_answers(repo, cfg, head, (intent_text, item_line, declarations, changed)))
     return "\n".join(parts)
 
 
@@ -1338,7 +1356,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     base_oid = inp["base_oid"]
     head_oid = inp["head_oid"]
     done_line = inp["done_line"]
-    context = business_context(relay_dir, repo, args.lane_dir, item, head_oid)
 
     if backend not in ("codex", "claude"):
         return _finish_error(
@@ -1359,6 +1376,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             code="invalid_oid", msg=f"有効なコミット OID が不足している（base={base_oid or '空'}, head={head_oid or '空'}）",
         )
 
+    cfg = hearings.load_hearings_config(relay_dir)
     if base_oid == head_oid:
         log_out = ""
         stat_out = ""
@@ -1367,7 +1385,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         _, log_out, _ = run_git(repo, "log", "--oneline", f"{base_oid}..{head_oid}")
         _, stat_out, _ = run_git(repo, "diff", "-M", "--stat", base_oid, head_oid, "--")
         diff_text = ""
-        if backend == "claude":
+        if backend == "claude" or cfg:
             rc_d, diff_text, err_d = run_git(repo, "diff", "-M", base_oid, head_oid, "--")
             if rc_d != 0:
                 return _finish_error(
@@ -1376,6 +1394,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     code="git_diff_failed", msg=f"git diff 取得失敗：{err_d.strip()}",
                 )
 
+    context = business_context(relay_dir, repo, args.lane_dir, item, head_oid, intent_text, diff_text, cfg)
     claude_chunks: Optional[List[Dict[str, Any]]] = None
     diff_compacted = False
     if backend == "claude":

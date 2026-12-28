@@ -70,7 +70,7 @@ def _write_executable(path, content):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def _make_mock_codex(bin_dir, verdict="ok", findings=None, summary="問題なし", missing_flag=False):
+def _make_mock_codex(bin_dir, verdict="ok", findings=None, summary="問題なし", missing_flag=False, capture=False):
     findings = findings or []
     p = bin_dir / "mock-codex"
     help_flags = (
@@ -96,7 +96,9 @@ out_path = None
 for i, a in enumerate(args):
     if a == "--output-last-message" and i + 1 < len(args):
         out_path = pathlib.Path(args[i + 1])
-_ = sys.stdin.read()
+prompt = sys.stdin.read()
+if {capture!r}:
+    pathlib.Path(__file__).with_suffix(".prompt").write_text(prompt)
 print(json.dumps({{"type": "thread.started", "thread_id": "t1"}}))
 print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "cached_input_tokens": 50, "output_tokens": 20}}}}))
 if out_path is not None:
@@ -319,21 +321,24 @@ class TestIntentReviewStep2A(unittest.TestCase):
     def test_business_review_prompt_and_finding(self):
         lane = self.tmp / "lane"
         lane.mkdir()
-        (lane / "intent.md").write_text("## 合意した仕様・具体例\n- 一覧を作る")
-        (lane / "decisions.md").write_text("未入力はゼロ")
+        (lane / "line").write_text("Q1 #1の単位で表示")
+        (lane / "decisions.md").write_text("未入力はゼロ #2")
+        (lane / "intent.md").write_text("## 合意した仕様・具体例\n- 一覧を作る #3、#5")
+        (self.repo / "app.txt").write_text("参照 #4")
         (self.repo / "rules.md").write_text("集計対象は当月")
         (self.repo / "answers.md").write_text(
             "| # | 質問 | 相手 | 優先 | 状態 | 回答・メモ |\n"
-            "| 1 | 単位 | 担当 | A | 回答済 | 個数 |\n")
-        _git(self.repo, "add", "answers.md")
+            "| 1 | 単位 | 担当 | A | 回答済 | 個数 |\n"
+            "| 5 | 質問 | 担当 | A | 未回答 | 保留 |\n"
+            + "".join(f"| {n} | 質問 | 担当 | A | 回答済 | {'説明' * 200} |\n"
+                      for n in range(2, 502) if n != 5))
+        _git(self.repo, "add", "answers.md", "app.txt")
         _git(self.repo, "commit", "-m", "add answers")
         (self.proj / "dashboard.json").write_text('{"hearings":{"file":"answers.md"}}')
         head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
-        mock = _make_mock_codex(self.tmp, findings=[dict(
+        mock = _make_mock_codex(self.tmp, capture=True, findings=[dict(
             id="F1", severity="undeclared_decision", title="終了分も含める",
             expected="", actual="一覧にも表示", location="app.txt")])
-        mock.write_text(mock.read_text().replace("_ = sys.stdin.read()",
-            "pathlib.Path(__file__).with_suffix('.prompt').write_text(sys.stdin.read())"))
         out = self.tmp / "review.json"
         r = subprocess.run([str(RELAY_INTENT_REVIEW), "run", "--dir", str(self.proj),
             "--repo", str(self.repo), "--item", "Q1", "--lane-dir", str(lane),
@@ -345,6 +350,11 @@ class TestIntentReviewStep2A(unittest.TestCase):
         prompt = mock.with_suffix(".prompt").read_text()
         for part in ("集計対象は当月", "未入力はゼロ", "回答済 #1 単位 ／ 個数", "undeclared_decision"):
             self.assertIn(part, prompt)
+        self.assertEqual(prompt.count("回答済 #"), 4)
+        for number in range(1, 5):
+            self.assertIn(f"回答済 #{number} ", prompt)
+        self.assertNotIn("回答済 #5 ", prompt)
+        self.assertLess(len(prompt), 10000)
         result = json.loads(out.read_text())
         self.assertEqual(result["findings"][0]["severity"], "undeclared_decision")
 
@@ -644,6 +654,24 @@ class TestIntentReviewStep2A(unittest.TestCase):
         self.assertEqual(view2["counts"]["tasks_ready"], 0)
         self.assertEqual(view2["counts"]["tasks_blocked"], 2)
 
+    def test_manual_review_reuses_decision_id(self):
+        self._run_relay("intent", "set", "Q1", input_text="一覧を作る")
+        payload = self.tmp / "done.json"
+        payload.write_text(json.dumps(dict(recorded=True, item="Q1", completion_id="demo",
+            base_oid=self.c1, head_oid=self.c2, item_line="Q1 当月分", done_line="Q1 完了")))
+        subprocess.run([str(RELAY_DONE), "record", str(self.proj), str(self.repo), str(payload)], check=True)
+        for number, title in [("F1", "終了分も含める"), ("C1", "終了済みも対象")]:
+            mock = _make_mock_codex(self.tmp, capture=True, findings=[dict(
+                id=number, severity="undeclared_decision", title=title,
+                expected="", actual="一覧にも表示", location="app.txt")])
+            result = self._run_relay("done-status", "review", "Q1", "--force",
+                                     env_extra={"CODEX_BIN": str(mock)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("既出 C1 (open) 終了分も含める", mock.with_suffix(".prompt").read_text())
+        checks = dsv.load_ledger(self.proj)[1]["items"]["Q1"]["checks"]
+        self.assertEqual(len(checks), 1)
+        self.assertIn("終了済みも対象", checks[0]["text"])
+
     def test_service_env_passthrough_and_e2e_manual_review(self):
         # B-06：INTENT_REVIEW_MODEL=""（空文字）の透過と unset の区別
         svc = _load_module("relay_service_mod", RELAY_SERVICE)
@@ -666,12 +694,12 @@ class TestIntentReviewStep2A(unittest.TestCase):
         # E2E：agent-relay done-status review Q1 + show + 破損 report_path 耐性
         bin_dir = self.tmp / "bin_e2e"
         bin_dir.mkdir()
-        mock_codex = _make_mock_codex(bin_dir, verdict="ok", summary="完全に一致")
+        mock_codex = _make_mock_codex(bin_dir, verdict="ok", summary="完全に一致", capture=True)
         self._run_relay("intent", "set", "Q1", input_text="# 意図\n- v2 へ更新\n")
         p1 = self.tmp / "p1_e2e.json"
         p1.write_text(json.dumps({
             "recorded": True, "item": "Q1", "completion_id": "Q1:eeee",
-            "done_line": "Q1 v2 へ更新", "decisions": [], "state_tail": [],
+            "item_line": "Q1 当月分だけを対象", "done_line": "Q1 v2 へ更新", "decisions": [], "state_tail": [],
             "base_oid": self.c1, "head_oid": self.c2, "commits": [self.c2],
         }), encoding="utf-8")
         subprocess.run([str(RELAY_DONE), "record", str(self.proj), str(self.repo), str(p1)], check=True)
@@ -686,6 +714,7 @@ class TestIntentReviewStep2A(unittest.TestCase):
         )
         self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
         self.assertIn("ok", r_rev.stdout)
+        self.assertIn("項目：Q1 当月分だけを対象", mock_codex.with_suffix(".prompt").read_text())
         # 単発 CLI 終了時点で dashboard-now.js が同期更新済み（裏ジョブ打ち切りによる反映遅延なし）
         now_js = self.proj / "dashboard-now.js"
         self.assertTrue(now_js.is_file())
