@@ -673,6 +673,230 @@ class TestIntentReviewStep2A(unittest.TestCase):
         for k in ("intent_mismatch", "intent_ok", "intent_error", "tasks_ready", "tasks_blocked"):
             self.assertEqual(v_miss["counts"][k], 0)
 
+    def test_claude_diff_compaction_and_chunked_review(self):
+        rir_mod = _load_module("relay_intent_review_compact_mod", RELAY_INTENT_REVIEW)
+        bin_dir = self.tmp / "bin_claude_chunk"
+        bin_dir.mkdir()
+        fake_sb = bin_dir / "fake-sb"
+        _write_executable(fake_sb, '#!/bin/sh\nshift; shift\nexec "$@"\n')
+        intent_f = self.tmp / "intent_chunk.md"
+        intent_f.write_text("# 意図\n- 仮印を外し、対象モジュールを更新する\n", encoding="utf-8")
+
+        # 1. 単体検証：超長大行コンテキスト・1対1変更行ペアの中略と、純粋追加・通常行の無変更
+        pad_a = "あ" * 1500
+        pad_b = "い" * 1500
+        ctx_long = f"- 見出しCTX：{pad_a}"
+        old_long = f"- 項目A：{pad_a}【仮】途中説明{pad_b}OLD_TAIL"
+        new_long = f"- 項目A：{pad_a}途中説明{pad_b}NEW_TAIL"
+        pure_add = "Z" * 800
+        sample_diff = (
+            "diff --git a/docs/spec.md b/docs/spec.md\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/docs/spec.md\n"
+            "+++ b/docs/spec.md\n"
+            "@@ -1,4 +1,5 @@\n"
+            f" {ctx_long}\n"
+            " short_ctx = 1\n"
+            f"-{old_long}\n"
+            f"+{new_long}\n"
+            f"+{pure_add}\n"
+        )
+        compacted, was_compacted = rir_mod.compact_unified_diff(sample_diff)
+        self.assertTrue(was_compacted)
+        self.assertLess(len(compacted.encode("utf-8")), len(sample_diff.encode("utf-8")) // 3)
+        self.assertIn("見出しCTX", compacted)
+        self.assertIn("無変更コンテキスト略", compacted)
+        self.assertIn(" short_ctx = 1\n", compacted)
+        self.assertIn("【仮】", compacted)
+        self.assertIn("OLD_TAIL", compacted)
+        self.assertIn("NEW_TAIL", compacted)
+        self.assertIn("同文", compacted)
+        # 純粋追加行は 1 文字も省略されない
+        self.assertIn(f"+{pure_add}\n", compacted)
+
+        # 呼び出し回数と各 stdin を記録するステートフルモック Claude
+        calls_log = self.tmp / "claude_calls.jsonl"
+        mock_claude_seq = bin_dir / "mock-claude-seq"
+        help_flags = (
+            "--safe-mode --restricted --tools --strict-mcp-config --mcp-config "
+            "--disable-slash-commands --permission-mode --permission-prompts "
+            "--no-session-persistence --output-format --json-schema --effort"
+        )
+        _write_executable(
+            mock_claude_seq,
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "--help" in args:
+    print({help_flags!r})
+    sys.exit(0)
+prompt = sys.stdin.read()
+log_p = pathlib.Path(os.environ["MOCK_CALLS_LOG"])
+fail_on = int(os.environ.get("MOCK_FAIL_ON_CALL", "0") or "0")
+idx = len(log_p.read_text(encoding="utf-8").splitlines()) + 1 if log_p.exists() else 1
+with log_p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"call": idx, "prompt": prompt}}, ensure_ascii=False) + "\\n")
+if fail_on and idx == fail_on:
+    sys.stderr.write("injected failure\\n")
+    sys.exit(7)
+if "## 各チャンクの個別レビュー結果" in prompt:
+    payload = {{
+        "schema_version": 1,
+        "verdict": "needs_fix",
+        "summary": "統合判定でチャンク1のズレを確定",
+        "findings": [{{
+            "id": "F1", "severity": "mismatch", "title": "仕様ズレ確認",
+            "expected": "v2", "actual": "v1", "location": "part1.txt:1",
+        }}],
+    }}
+elif "チャンク 1/" in prompt:
+    payload = {{
+        "schema_version": 1,
+        "verdict": "needs_fix",
+        "summary": "part1 にズレあり",
+        "findings": [{{
+            "id": "F1", "severity": "mismatch", "title": "part1 仕様ズレ",
+            "expected": "v2", "actual": "v1", "location": "part1.txt:1",
+        }}],
+    }}
+else:
+    payload = {{
+        "schema_version": 1,
+        "verdict": "ok",
+        "summary": "差分問題なし",
+        "findings": [],
+    }}
+print(json.dumps({{
+    "type": "result",
+    "is_error": False,
+    "usage": {{"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 30}},
+    "structured_output": payload,
+}}, ensure_ascii=False))
+""",
+        )
+
+        # 2. 生 diff は 150KB 超だが超長大 Markdown 行のためコンパクト化で 1 チャンク単発レビューになる
+        long_block = "あ" * 3500
+        doc_lines = [f"- 行{i}：{long_block}" + ("【仮】末尾" if i in (2, 8) else "末尾") for i in range(12)]
+        (self.repo / "long_doc.md").write_text("\n".join(doc_lines) + "\n", encoding="utf-8")
+        _git(self.repo, "add", "long_doc.md")
+        _git(self.repo, "commit", "-m", "add long_doc")
+        b_doc = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+        doc_lines_new = [ln.replace("【仮】", "") for ln in doc_lines]
+        (self.repo / "long_doc.md").write_text("\n".join(doc_lines_new) + "\n", encoding="utf-8")
+        _git(self.repo, "add", "long_doc.md")
+        _git(self.repo, "commit", "-m", "remove provisional mark")
+        h_doc = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        raw_doc_diff = _git(self.repo, "diff", b_doc, h_doc, "--").stdout
+        self.assertGreater(len(raw_doc_diff.encode("utf-8")), 120_000)
+
+        out_doc = self.tmp / "out_doc.json"
+        r_doc = subprocess.run(
+            [
+                str(RELAY_INTENT_REVIEW), "run",
+                "--dir", str(self.proj), "--repo", str(self.repo), "--item", "Q1",
+                "--base-oid", b_doc, "--head-oid", h_doc,
+                "--intent-file", str(intent_f), "--out", str(out_doc), "--backend", "claude",
+            ],
+            env=dict(os.environ, CLAUDE_BIN=str(mock_claude_seq), AGENT_RELAY_SANDBOX_EXEC=str(fake_sb), MOCK_CALLS_LOG=str(calls_log)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_doc.returncode, 0, r_doc.stderr)
+        res_doc = json.loads(out_doc.read_text(encoding="utf-8"))
+        self.assertEqual(res_doc["status"], "ok")
+        calls_doc = [json.loads(l) for l in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls_doc), 1)
+        self.assertIn("差分フォーマット注記", calls_doc[0]["prompt"])
+        self.assertIn("【仮】", calls_doc[0]["prompt"])
+
+        # 3. コンパクト化後も 120KB 超の複数ファイル差分 → 自動チャンク分割＋最終統合
+        calls_log.unlink()
+        for k in (1, 2, 3):
+            body = "\n".join(f"line_{k}_{j:04d} = '{'x' * 70}'" for j in range(900)) + "\n"
+            (self.repo / f"part{k}.txt").write_text(body, encoding="utf-8")
+        _git(self.repo, "add", "part1.txt", "part2.txt", "part3.txt")
+        _git(self.repo, "commit", "-m", "add three medium files")
+        h_multi = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        raw_multi_diff = _git(self.repo, "diff", h_doc, h_multi, "--").stdout
+        self.assertGreater(len(raw_multi_diff.encode("utf-8")), 180_000)
+
+        out_multi = self.tmp / "out_multi.json"
+        log_multi = self.tmp / "log_multi.txt"
+        r_multi = subprocess.run(
+            [
+                str(RELAY_INTENT_REVIEW), "run",
+                "--dir", str(self.proj), "--repo", str(self.repo), "--item", "Q1",
+                "--base-oid", h_doc, "--head-oid", h_multi,
+                "--intent-file", str(intent_f), "--out", str(out_multi),
+                "--log", str(log_multi), "--backend", "claude",
+            ],
+            env=dict(os.environ, CLAUDE_BIN=str(mock_claude_seq), AGENT_RELAY_SANDBOX_EXEC=str(fake_sb), MOCK_CALLS_LOG=str(calls_log)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_multi.returncode, 0, r_multi.stderr)
+        res_multi = json.loads(out_multi.read_text(encoding="utf-8"))
+        self.assertEqual(res_multi["status"], "needs_fix")
+        self.assertEqual(res_multi["findings_count"], 1)
+        calls_multi = [json.loads(l) for l in calls_log.read_text(encoding="utf-8").splitlines()]
+        # 3ファイル(各~75KB) → 3チャンク + 統合1回 = 計4回呼び出し
+        self.assertEqual(len(calls_multi), 4)
+        self.assertIn("最終統合フェーズ", calls_multi[-1]["prompt"])
+        self.assertIn("part1 仕様ズレ", calls_multi[-1]["prompt"])
+        self.assertIn("=== aggregate ===", log_multi.read_text(encoding="utf-8"))
+        # usage.tsv に 4 回分の合算トークン（input=400, cache=80, output=120）が記録される
+        tsv_last = (self.proj / "intent-review-usage.tsv").read_text(encoding="utf-8").splitlines()[-1].split("\t")
+        self.assertEqual(int(tsv_last[5]), 400)
+        self.assertEqual(int(tsv_last[6]), 80)
+        self.assertEqual(int(tsv_last[7]), 120)
+
+        # 3b. 途中チャンク失敗時は部分結果で ok にせず error 終了
+        calls_log.unlink()
+        out_fail = self.tmp / "out_chunk_fail.json"
+        subprocess.run(
+            [
+                str(RELAY_INTENT_REVIEW), "run",
+                "--dir", str(self.proj), "--repo", str(self.repo), "--item", "Q1",
+                "--base-oid", h_doc, "--head-oid", h_multi,
+                "--intent-file", str(intent_f), "--out", str(out_fail), "--backend", "claude",
+            ],
+            env=dict(
+                os.environ,
+                CLAUDE_BIN=str(mock_claude_seq),
+                AGENT_RELAY_SANDBOX_EXEC=str(fake_sb),
+                MOCK_CALLS_LOG=str(calls_log),
+                MOCK_FAIL_ON_CALL="2",
+            ),
+            check=True,
+        )
+        res_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+        self.assertEqual(res_fail["status"], "error")
+        self.assertEqual(res_fail["error_code"], "backend_nonzero")
+
+        # 4. 分割上限（4チャンク）超過時はモデルを 1 回も呼ばず即 unclear
+        for k in range(1, 6):
+            body = "\n".join(f"huge_{k}_{j:04d} = '{'y' * 85}'" for j in range(1000)) + "\n"
+            (self.repo / f"huge{k}.txt").write_text(body, encoding="utf-8")
+        _git(self.repo, "add", *[f"huge{k}.txt" for k in range(1, 6)])
+        _git(self.repo, "commit", "-m", "add five large files")
+        h_huge = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+        out_huge = self.tmp / "out_huge.json"
+        subprocess.run(
+            [
+                str(RELAY_INTENT_REVIEW), "run",
+                "--dir", str(self.proj), "--repo", str(self.repo), "--item", "Q1",
+                "--base-oid", h_multi, "--head-oid", h_huge,
+                "--intent-file", str(intent_f), "--out", str(out_huge), "--backend", "claude",
+            ],
+            env=dict(os.environ, CLAUDE_BIN="/nonexistent/should-not-run"),
+            check=True,
+        )
+        res_huge = json.loads(out_huge.read_text(encoding="utf-8"))
+        self.assertEqual(res_huge["status"], "unclear")
+        self.assertTrue(res_huge["diff_truncated"])
+        self.assertIn("分割上限", res_huge["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
