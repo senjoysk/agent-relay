@@ -256,6 +256,82 @@ class RelayMcpAndTakeoverTests(unittest.TestCase):
         self.assertEqual(c1["linked_item"], "Q13")
         self.assertEqual(c1["resolved_by"], "linked_done")
 
+    def test_mcp_not_applicable_and_unverified_outcomes(self):
+        path = self.proj / "done-status.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        base_c = dict(ledger["items"]["Q10"]["checks"][0])
+        # C1: manual_check のまま（非 HUMAN_KINDS 拒否テスト用）、C3/C4/C5: 仮決め等
+        ledger["items"]["Q10"]["checks"].extend([
+            dict(base_c, id="C3", kind="provisional_decision", source="decisions.md", fingerprint="fp3", text="仮決め1"),
+            dict(base_c, id="C4", kind="undeclared_decision", source="intent_review", fingerprint="fp4", text="未届け1"),
+            dict(base_c, id="C5", kind="hearing_added", source="git_diff:hearings", fingerprint="fp5", text="ヒアリング1"),
+        ])
+        ledger["items"]["Q10"]["next_check_seq"] = 6
+        path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def call(name, **args):
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "relay_done_" + name, "arguments": dict(project="demo", **args)},
+            }
+
+        replies = self._run_mcp_session([
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
+            # 必須欠け・非HUMAN_KINDSはエラー
+            call("resolve", item="Q10", check_id="C3", human_answer="起きない", outcome="not_applicable"),
+            call("resolve", item="Q10", check_id="C4", human_answer="進める", outcome="unverified"),
+            call("resolve", item="Q10", check_id="C1", human_answer="起きない", outcome="not_applicable", reason="不要"),
+            # 正常系：not_applicable / unverified x2
+            call("resolve", item="Q10", check_id="C3", human_answer="起きない", outcome="not_applicable", reason="空環境のみ"),
+            call("resolve", item="Q10", check_id="C4", human_answer="いったん進める", outcome="unverified", verify_when="本番移行時"),
+            call("resolve", item="Q10", check_id="C5", human_answer="あとで確認", outcome="unverified", verify_when="結合テスト時"),
+            # list(unverified=True)
+            call("list", unverified=True),
+            # 付け直し：C4 -> kept、C5 -> link(changed)
+            call("resolve", item="Q10", check_id="C4", human_answer="確認して認めた", outcome="kept"),
+            call("link", origin_item="Q10", target_item="Q11", check_id="C5", human_answer="やっぱり直す", cause="その他"),
+            call("list", unverified=True),
+            call("show", item="Q10"),
+        ])
+        (init_res, list_res, err_na, err_uv, err_non_human,
+         ok_na, ok_uv1, ok_uv2, unv_before, ok_rekept, ok_relink, unv_after, show_res) = replies
+
+        instr = init_res["result"]["instructions"]
+        self.assertIn("not_applicable", instr)
+        self.assertIn("unverified", instr)
+        resolve_tool = next(t for t in list_res["result"]["tools"] if t["name"] == "relay_done_resolve")
+        self.assertEqual(resolve_tool["inputSchema"]["properties"]["outcome"]["enum"], ["kept", "not_applicable", "unverified"])
+        self.assertIn("reason", resolve_tool["inputSchema"]["properties"])
+        self.assertIn("verify_when", resolve_tool["inputSchema"]["properties"])
+        list_tool = next(t for t in list_res["result"]["tools"] if t["name"] == "relay_done_list")
+        self.assertIn("unverified", list_tool["inputSchema"]["properties"])
+
+        self.assertTrue(err_na["result"]["isError"])
+        self.assertTrue(err_uv["result"]["isError"])
+        self.assertTrue(err_non_human["result"]["isError"])
+        self.assertFalse(ok_na["result"]["isError"], ok_na["result"]["content"][0]["text"])
+        self.assertFalse(ok_uv1["result"]["isError"], ok_uv1["result"]["content"][0]["text"])
+        self.assertFalse(ok_uv2["result"]["isError"], ok_uv2["result"]["content"][0]["text"])
+
+        before_items = json.loads(unv_before["result"]["content"][0]["text"])
+        self.assertEqual([(u["item_id"], u["check_id"]) for u in before_items], [("Q10", "C4"), ("Q10", "C5")])
+        self.assertFalse(ok_rekept["result"]["isError"], ok_rekept["result"]["content"][0]["text"])
+        self.assertFalse(ok_relink["result"]["isError"], ok_relink["result"]["content"][0]["text"])
+        self.assertEqual(json.loads(unv_after["result"]["content"][0]["text"]), [])
+
+        item = json.loads(show_res["result"]["content"][0]["text"])
+        by_cid = {c["id"]: c for c in item["checks"]}
+        self.assertEqual(by_cid["C3"]["outcome"], "not_applicable")
+        self.assertEqual(by_cid["C3"]["reason"], "空環境のみ")
+        self.assertEqual(by_cid["C4"]["outcome"], "kept")
+        self.assertEqual(by_cid["C4"]["answer_history"][0]["outcome"], "unverified")
+        self.assertEqual(by_cid["C4"]["answer_history"][0]["verify_when"], "本番移行時")
+        self.assertEqual(by_cid["C5"]["outcome"], "changed")
+        self.assertEqual(by_cid["C5"]["answer_history"][0]["verify_when"], "結合テスト時")
+
     def test_requester_inference_and_mcp_isolation(self):
         claude = {"CLAUDE_CODE_SESSION_ID": "demo-1"}
         codex = {"CODEX_THREAD_ID": "demo-2"}

@@ -57,7 +57,18 @@ agent-relay <案件> done-status takeover --requester <tool>:<session_id>
   2. 未回答ヒアリング（`hearing_added`）への回答、要件解釈が割れる点
   3. 挙動が「バグ」か「意図した仕様」か判定できない点
 
-仮決め・未届け・追加ヒアリングは人の回答を推測で埋めない。維持なら `resolve Qnn C番号 --human-answer "回答原文" --outcome kept`、変更なら `link Qnn Qmm C番号 --human-answer "回答原文" --cause "原因"` で修正項目に紐づける（紐づけ先 `Qmm` が既に完全完了済みでもそのまま `link` してその場で閉じられる。原因には作り手の判断誤り 5 種のほか `前提の機能・決まりが変わった` を選べる）。MCP でも `human_answer` と `outcome` または `cause` を指定する。
+仮決め・未届け・追加ヒアリングは、**4 種とも必ず人の回答を得た後にだけ記録する**（回答を推測・代筆しない。AI 単独で `not_applicable` や `unverified` にして閉じない）。人の答えは次の 4 つで分け、迷ったら `kept` にしない（人が中身を確かめて認めたと言えるときだけ `kept`）：
+
+| 人の答え | `outcome` | コマンド（MCP は `relay_done_resolve` / `relay_done_link`） |
+|---|---|---|
+| 中身を確かめて作り手の案を認めた | `kept` | `resolve Qnn C番号 --human-answer "回答原文" --outcome kept` |
+| 変えた | `changed` | `link Qnn Qmm C番号 --human-answer "回答原文" --cause "原因"`（`Qmm` が完全完了済みでもその場で閉じる。原因は作り手の誤り 5 種＋`前提の機能・決まりが変わった`） |
+| 前提上その場面は起きないので判断しない | `not_applicable` | `resolve Qnn C番号 --human-answer "回答原文" --outcome not_applicable --reason "起きない理由"` |
+| 中身を確かめないまま作り手の案で進める | `unverified` | `resolve Qnn C番号 --human-answer "回答原文" --outcome unverified --verify-when "いつ・何で確かめるか"` |
+
+- **人に聞く前の事前仕分け**：監督が先に「その場面は今の前提で起きるか」を確かめ、起きない候補は理由を添えて「起きないので判断しなくてよいか」とまとめて確認する。`unverified` になりそうなものは、確かめる時期（`verify_when`）の案も添えて 1 往復で確認する。
+- **`unverified` で閉じたときの記録の書き方**：案件の資料には「（日付 人の名前）が決めた」と書かず、「作り手の案（未確認）。○○のときに確かめる」と書く。
+- **あとで確かめたときの付け直し**：未確認のまま進めたチェックは `done-status list --unverified`（MCP は `relay_done_list(unverified=True)`）で完全完了済みも含めて一覧できる。確かめたら C番号を明示して `resolve`（`kept` / `not_applicable` / `unverified`）または `link`（`changed`）で付け直す（前の `unverified` 記録は履歴に残る）。
 
 ## 5. 完了・停止の通知を受けたら
 - **仮完了（`provisional`）**：`takeover Qnn` で現在の担当・未解消チェックを再確認する。通知前に見た証跡は最新のものを読み直し、担当が一致し検証できたチェックごとに直ちに `agent-relay <案件> done-status resolve Qnn C番号 "確認結果"`（MCP は `relay_done_resolve`）を実行する。判断が必要なものは残し、最後に `done-status show Qnn` で残件を確認する。

@@ -1,3 +1,4 @@
+import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -1064,6 +1065,212 @@ console.log(panelInner);
         view = dsv.build_view(self.proj)
         q11_view = next(it for it in view['all_items'] if it['id'] == 'Q11')
         self.assertEqual(q11_view['checks'][0]['badge_label'], '解消済（Q12に紐づけ）')
+
+    def test_not_applicable_and_unverified_outcomes(self):
+        (self.proj / 'queue.md').write_text(
+            '次の番号：Q25\n\n'
+            '## 次にやる\n'
+            '- Q10 仮決め複数（公開あり）\n'
+            '- Q11 仮決め（公開なし・該当なし）\n'
+            '- Q12 仮決め（公開なし・未確認）\n'
+            '- Q13 通常確認と未確認の付け直し対象\n'
+            '- Q14 Q12に依存する項目\n'
+            '- Q15 未完了の修正項目\n'
+            '- Q16 完全完了の修正項目\n'
+            '- Q17 未確認と該当なしだけの週\n'
+            '\n## 済んだもの\n',
+            encoding='utf-8',
+        )
+        clock = self.proj / 'clock'
+
+        def run(action, *args, epoch=None):
+            env = None
+            if epoch is not None:
+                clock.write_text(str(epoch), encoding='utf-8')
+                env = {'AGENT_RELAY_CLOCK_FILE': str(clock)}
+            return _run_cmd([str(BIN_DIR / 'relay-done'), action, str(self.proj), *args], env=env)
+
+        def finish_and_record(lane_n, qid, state_text, done_text, dec_text=''):
+            ld = self._make_lane(lane_n, qid, state_text, done_text=done_text, dec_text=dec_text)
+            r_fin = _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'])
+            self.assertEqual(r_fin.returncode, 0, r_fin.stderr)
+            r_rec = run('record', str(self.repo), str(ld / 'finish-state.json'))
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
+            (ld / 'phase').write_text('reaped\n', encoding='utf-8')
+
+        # 2026-12-14 (2026-W51) と 2026-12-21 (2026-W52) の 2 週に分けて検証
+        w51 = int(datetime.datetime(2026, 12, 14, 12, 0, 0).timestamp())
+        w52 = int(datetime.datetime(2026, 12, 21, 12, 0, 0).timestamp())
+
+        finish_and_record(1, 'Q10', 'CONTINUE\nPUBLISH: viewer\n', '- Q10 完了\n',
+                          '- 仮決めA\n- 仮決めB\n- 仮決めC\n')
+        finish_and_record(2, 'Q11', 'CONTINUE\n', '- Q11 完了\n', '- 仮決めD\n')
+        finish_and_record(3, 'Q12', 'CONTINUE\n', '- Q12 完了\n', '- 仮決めE\n')
+        finish_and_record(4, 'Q13', 'CONTINUE\nCHECK: 画面表示を確認\n', '- Q13 完了\n', '- 仮決めF\n- 仮決めG\n')
+        finish_and_record(5, 'Q14', 'CONTINUE\nCHECK: Q12完了待ち\n', '- Q14 完了\n')
+        finish_and_record(6, 'Q16', 'CONTINUE\n', '- Q16 修正完了\n')
+        finish_and_record(7, 'Q17', 'CONTINUE\n', '- Q17 完了\n', '- 仮決めH\n- 仮決めI\n')
+        self.assertEqual(run('link', 'Q14', 'Q12').returncode, 0)
+
+        # 1) 必須引数不足・不正組み合わせ・非HUMAN_KINDS・linked状態での拒否
+        self.assertNotEqual(run('resolve', 'Q10', 'C1', '--human-answer', '起きない', '--outcome', 'not_applicable').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C1', '--human-answer', '起きない', '--outcome', 'not_applicable', '--reason', '  ').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C1', '--human-answer', '起きない', '--outcome', 'not_applicable',
+                                '--reason', '空環境のみ', '--verify-when', '不要').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C2', '--human-answer', 'いったん進める', '--outcome', 'unverified').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C2', '--human-answer', 'いったん進める', '--outcome', 'unverified', '--verify-when', '  ').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C2', '--human-answer', 'いったん進める', '--outcome', 'unverified',
+                                '--verify-when', '移行後', '--reason', '不要').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C3', '--human-answer', '認めた', '--outcome', 'kept', '--reason', '不要').returncode, 0)
+        # 非 HUMAN_KINDS（Q13 C3 = manual_check）に outcome 等を渡すと拒否
+        self.assertNotEqual(run('resolve', 'Q13', 'C3', '--human-answer', '起きない', '--outcome', 'not_applicable', '--reason', '理由').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q13', 'C3', '--human-answer', '進める', '--outcome', 'unverified', '--verify-when', '後で').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q13', 'C3', '--outcome', 'kept').returncode, 0)
+        # linked 状態のチェックに not_applicable / unverified は拒否
+        self.assertEqual(run('link', 'Q10', 'Q15', 'C3', '--human-answer', '直す', '--cause', 'その他', epoch=w52).returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C3', '--human-answer', '起きない', '--outcome', 'not_applicable', '--reason', '理由').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C3', '--human-answer', '進める', '--outcome', 'unverified', '--verify-when', '後で').returncode, 0)
+        self.assertEqual(run('unlink', 'Q10', 'C3').returncode, 0)
+
+        # 2) W51 に not_applicable と unverified のみを記録（分母 0 の週）
+        r_na_w51 = run('resolve', 'Q17', 'C1', '--human-answer', '初回移行のみなので起きない',
+                       '--outcome', 'not_applicable', '--reason', '空の環境に1回だけ（#12）', epoch=w51)
+        self.assertEqual(r_na_w51.returncode, 0, r_na_w51.stderr)
+        r_uv_w51 = run('resolve', 'Q17', 'C2', '--human-answer', '自信がないがいったん進める',
+                       '--outcome', 'unverified', '--verify-when', '本番移行の結果一覧で確認', epoch=w51)
+        self.assertEqual(r_uv_w51.returncode, 0, r_uv_w51.stderr)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q17']), 'done')
+        c17_1, c17_2 = data['items']['Q17']['checks']
+        self.assertEqual(c17_1['outcome'], 'not_applicable')
+        self.assertEqual(c17_1['reason'], '空の環境に1回だけ（#12）')
+        self.assertTrue(c17_1['answered_at'])
+        self.assertEqual(c17_2['outcome'], 'unverified')
+        self.assertEqual(c17_2['verify_when'], '本番移行の結果一覧で確認')
+
+        # 3) W52 に各項目を閉じる（PUBLISH あり → publish_pending、PUBLISH なし → done＋連鎖解消）
+        self.assertEqual(run('resolve', 'Q10', 'C1', '--human-answer', '起きない',
+                             '--outcome', 'not_applicable', '--reason', '前提上発生しない', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q10', 'C2', '--human-answer', 'いったん進める',
+                             '--outcome', 'unverified', '--verify-when', '実データ確認時', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q10', 'C3', '--human-answer', '仕様どおりでよい',
+                             '--outcome', 'kept', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q11', 'C1', '--human-answer', '起きないケース',
+                             '--outcome', 'not_applicable', '--reason', '対象外フロー', epoch=w52).returncode, 0)
+        r_q12 = run('resolve', 'Q12', 'C1', '--human-answer', 'いったんそれでよし',
+                    '--outcome', 'unverified', '--verify-when', '移行テスト一覧で確認', epoch=w52)
+        self.assertEqual(r_q12.returncode, 0, r_q12.stderr)
+        self.assertIn('連鎖解消：Q14:C1', r_q12.stdout)
+        self.assertEqual(run('resolve', 'Q13', 'C1', '--human-answer', '未確認で進める',
+                             '--outcome', 'unverified', '--verify-when', '結合テスト時', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q13', 'C2', '--human-answer', '未確認で進める2',
+                             '--outcome', 'unverified', '--verify-when', '受入確認時', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q13', 'C3', '画面確認OK').returncode, 0)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'publish_pending')
+        self.assertEqual(dsv.derive_status(data['items']['Q11']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q12']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q13']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q14']), 'done')
+
+        # 4) list --unverified（完全完了の Q17/Q12/Q13 と publish_pending の Q10 の分のみ出る）
+        r_unv_json = run('list', '--unverified', '--json')
+        self.assertEqual(r_unv_json.returncode, 0, r_unv_json.stderr)
+        unv_list = json.loads(r_unv_json.stdout)
+        self.assertEqual({(u['item_id'], u['check_id']) for u in unv_list},
+                         {('Q17', 'C2'), ('Q10', 'C2'), ('Q12', 'C1'), ('Q13', 'C1'), ('Q13', 'C2')})
+        r_unv_txt = run('list', '--unverified')
+        self.assertIn('Q17 C2', r_unv_txt.stdout)
+        self.assertIn('本番移行の結果一覧で確認', r_unv_txt.stdout)
+        self.assertNotIn('Q11 C1', r_unv_txt.stdout)
+        # 通常 list にも未確認サマリーが出る
+        r_list = run('list')
+        self.assertIn('未確認のまま進行：5件', r_list.stdout)
+
+        # 5) show・takeover・ダッシュボード HTML で未確認を解消済と区別して出す
+        r_show = run('show', 'Q10')
+        self.assertIn('未確認のまま進行（確かめる時期：実データ確認時）', r_show.stdout)
+        self.assertIn('該当なし（起きない）', r_show.stdout)
+        self.assertIn('起きない理由：前提上発生しない', r_show.stdout)
+        r_to = run('takeover', 'Q10')
+        self.assertIn('未確認のまま進行（案件全体）：5件', r_to.stdout)
+        self.assertIn('未確認のまま進行（確かめる時期：実データ確認時）', r_to.stdout)
+        to_json = json.loads(run('takeover', 'Q10', '--json').stdout)
+        self.assertEqual(to_json['unverified_count'], 5)
+        self.assertEqual(len(to_json['items'][0]['unverified_checks']), 1)
+        view = dsv.build_view(self.proj)
+        html_out = dsv.html_of(view)
+        self.assertIn('class="ds-unverified"', html_out)
+        self.assertIn('未確認のまま進行（5件）', html_out)
+
+        # 6) unverified の付け直し：C番号省略は拒否、明示なら kept / not_applicable / unverified / link(changed) 可能＋履歴保持
+        self.assertNotEqual(run('resolve', 'Q13', '--human-answer', '確認OK', '--outcome', 'kept', epoch=w52).returncode, 0)
+        # Q13 C1: unverified -> unverified（時期更新）-> kept（履歴が 2 件残る）
+        self.assertEqual(run('resolve', 'Q13', 'C1', '--human-answer', '時期を延期',
+                             '--outcome', 'unverified', '--verify-when', '本番前確認', epoch=w52).returncode, 0)
+        self.assertEqual(run('resolve', 'Q13', 'C1', '--human-answer', '実データで確認して認めた',
+                             '--outcome', 'kept', epoch=w52).returncode, 0)
+        # Q13 C2: unverified -> not_applicable
+        self.assertEqual(run('resolve', 'Q13', 'C2', '--human-answer', 'やっぱり起きない',
+                             '--outcome', 'not_applicable', '--reason', '対象データなし', epoch=w52).returncode, 0)
+        # Q10 C2: unverified -> link to done item Q16 (changed)
+        self.assertEqual(run('link', 'Q10', 'Q16', 'C2', '--human-answer', '既存修正に合わせた',
+                             '--cause', '業務の意味を確かめなかった', epoch=w52).returncode, 0)
+        # Q12 C1: unverified -> link to incomplete Q15 (changed) => Q12 は provisional に戻り、Q14 も逆伝播で linked へ戻る
+        r_relink = run('link', 'Q12', 'Q15', 'C1', '--human-answer', '実データで違いが見つかったので直す',
+                       '--cause', '業務の意味を確かめなかった', epoch=w52)
+        self.assertEqual(r_relink.returncode, 0, r_relink.stderr)
+        self.assertIn('逆伝播：Q14:C1', r_relink.stdout)
+
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q12']), 'provisional')
+        self.assertEqual(dsv.derive_status(data['items']['Q14']), 'provisional')
+        self.assertEqual(data['items']['Q14']['checks'][0]['state'], 'linked')
+        c13_1 = next(c for c in data['items']['Q13']['checks'] if c['id'] == 'C1')
+        self.assertEqual(c13_1['outcome'], 'kept')
+        self.assertNotIn('verify_when', c13_1)
+        self.assertEqual(len(c13_1['answer_history']), 2)
+        self.assertEqual(c13_1['answer_history'][0]['outcome'], 'unverified')
+        self.assertEqual(c13_1['answer_history'][0]['verify_when'], '結合テスト時')
+        self.assertEqual(c13_1['answer_history'][1]['verify_when'], '本番前確認')
+        self.assertIn('過去の回答', run('show', 'Q13').stdout)
+        c12_1 = data['items']['Q12']['checks'][0]
+        self.assertEqual(c12_1['outcome'], 'changed')
+        self.assertEqual(c12_1['state'], 'linked')
+        self.assertEqual(c12_1['answer_history'][0]['verify_when'], '移行テスト一覧で確認')
+
+        # 7) kept / changed / not_applicable で閉じたチェックは付け直しできない
+        self.assertNotEqual(run('resolve', 'Q13', 'C1', '--human-answer', '再変更', '--outcome', 'kept').returncode, 0)
+        self.assertNotEqual(run('link', 'Q13', 'Q15', 'C1', '--human-answer', '変更', '--cause', 'その他').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q13', 'C2', '--human-answer', '再変更', '--outcome', 'kept').returncode, 0)
+        self.assertNotEqual(run('resolve', 'Q10', 'C2', '--human-answer', '再変更', '--outcome', 'kept').returncode, 0)
+
+        # 8) 週別集計：W51 は分母 0 で percent が None、W52 は kept/changed のみ分母
+        weeks = json.loads(run('list', '--weekly').stdout)
+        self.assertEqual(weeks['2026-W51']['kept'], 0)
+        self.assertEqual(weeks['2026-W51']['changed'], 0)
+        self.assertEqual(weeks['2026-W51']['not_applicable'], 1)
+        self.assertEqual(weeks['2026-W51']['unverified'], 1)
+        self.assertIsNone(weeks['2026-W51']['kept_percent'])
+        self.assertIsNone(weeks['2026-W51']['changed_percent'])
+        # W52: kept=2 (Q10:C3, Q13:C1), changed=2 (Q10:C2, Q12:C1), not_applicable=3 (Q10:C1, Q11:C1, Q13:C2), unverified=0
+        self.assertEqual(weeks['2026-W52']['kept'], 2)
+        self.assertEqual(weeks['2026-W52']['changed'], 2)
+        self.assertEqual(weeks['2026-W52']['not_applicable'], 3)
+        self.assertEqual(weeks['2026-W52']['unverified'], 0)
+        self.assertEqual(weeks['2026-W52']['kept_percent'], 50.0)
+        self.assertEqual(weeks['2026-W52']['changed_percent'], 50.0)
+
+        # 残る unverified は Q17:C2 のみ
+        self.assertEqual([(u['item_id'], u['check_id']) for u in json.loads(run('list', '--unverified', '--json').stdout)],
+                         [('Q17', 'C2')])
+        # agent-relay CLI ディスパッチ（done-status --unverified）
+        r_cli = _run_cmd(
+            [str(BIN_DIR / 'agent-relay'), 'demo', 'done-status', '--unverified', '--json'],
+            env={'AGENT_RELAY_HOME': str(self.home)},
+        )
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+        self.assertEqual([(u['item_id'], u['check_id']) for u in json.loads(r_cli.stdout)], [('Q17', 'C2')])
 
 
 if __name__ == '__main__':

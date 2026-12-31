@@ -23,6 +23,8 @@ CID_RE = re.compile(r'^C\d+$')
 VALID_REQUESTER_TOOLS = ('claude', 'codex', 'gemini', 'agy')
 REQUESTER_SESSION_RE = re.compile(r'^[A-Za-z0-9._:@/\-]{1,128}$')
 HUMAN_KINDS = ('provisional_decision', 'hearing_added', 'undeclared_decision')
+OUTCOMES = ('kept', 'changed', 'not_applicable', 'unverified')
+RESOLVE_OUTCOMES = ('kept', 'not_applicable', 'unverified')
 AUTHOR_ERROR_CAUSES = (
     '未決定を手本にした',
     '決まっている手本を探さなかった',
@@ -289,6 +291,22 @@ def derive_status(item_rec):
     return 'done'
 
 
+def _validate_answer_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    if (entry.get('outcome') not in OUTCOMES
+            or not isinstance(entry.get('human_answer'), str)
+            or not isinstance(entry.get('cause', ''), str)
+            or not isinstance(entry.get('reason', ''), str)
+            or not isinstance(entry.get('verify_when', ''), str)):
+        return False
+    try:
+        datetime.datetime.fromisoformat(entry.get('answered_at'))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _validate_check(c):
     if not isinstance(c, dict):
         return False
@@ -299,12 +317,11 @@ def _validate_check(c):
     if c.get('state') not in VALID_STATES:
         return False
     if 'answered_at' in c:
-        if (c.get('outcome') not in ('kept', 'changed') or not isinstance(c.get('human_answer'), str)
-                or not isinstance(c.get('cause', ''), str)):
+        if not _validate_answer_entry(c):
             return False
-        try:
-            datetime.datetime.fromisoformat(c['answered_at'])
-        except (TypeError, ValueError):
+    if 'answer_history' in c:
+        hist = c.get('answer_history')
+        if not isinstance(hist, list) or not all(_validate_answer_entry(h) for h in hist):
             return False
     hids = c.get('hearing_ids')
     if not isinstance(hids, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in hids):
@@ -437,8 +454,17 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
 
     if state == 'resolved':
         by = check.get('resolved_by') or 'manual'
+        outcome = check.get('outcome') or ''
+        badge_cls = 'ok'
         if by == 'manual':
-            badge_label = '完了' if is_task else '解消済'
+            if outcome == 'unverified':
+                badge_label = '未確認のまま進行'
+                badge_cls = 'mid'
+            elif outcome == 'not_applicable':
+                badge_label = '該当なし（起きない）'
+                badge_cls = 'out'
+            else:
+                badge_label = '完了' if is_task else '解消済'
         elif by == 'intent_review':
             badge_label = '解消済（意図レビューOK）'
         elif by == 'browser_check':
@@ -447,7 +473,6 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
             badge_label = f'解消済（{linked}に紐づけ）' if linked else '解消済（完了済項目に紐づけ）'
         else:
             badge_label = f'解消済（{by}完了）'
-        badge_cls = 'ok'
         category = 'resolved'
     elif is_task:
         _, p_label, _, _ = parse_task_display(check.get('text') or '', check.get('source') or '')
@@ -541,7 +566,10 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
         'human_answer': check.get('human_answer', ''),
         'outcome': check.get('outcome', ''),
         'cause': check.get('cause', ''),
+        'reason': check.get('reason', ''),
+        'verify_when': check.get('verify_when', ''),
         'answered_at': check.get('answered_at', ''),
+        'answer_history': list(check.get('answer_history') or []),
         'note': check.get('note') or '',
         'linked_item': linked,
         'linked_target_state': target_state,
@@ -631,6 +659,7 @@ def _empty_counts():
         'task_entries': 0,
         'tasks_ready': 0,
         'tasks_blocked': 0,
+        'unverified': 0,
     }
 
 
@@ -720,7 +749,16 @@ def decision_weeks(data):
             year, week, _ = datetime.date.fromisoformat(c['answered_at'][:10]).isocalendar()
             row = weeks.setdefault(
                 f'{year}-W{week:02}',
-                dict(kept=0, changed=0, changed_author_error=0, changed_premise=0, causes={}, author_error_causes={}),
+                dict(
+                    kept=0,
+                    changed=0,
+                    not_applicable=0,
+                    unverified=0,
+                    changed_author_error=0,
+                    changed_premise=0,
+                    causes={},
+                    author_error_causes={},
+                ),
             )
             outcome = c['outcome']
             row[outcome] += 1
@@ -737,8 +775,9 @@ def decision_weeks(data):
                     err_causes = row['author_error_causes']
                     err_causes[cause] = err_causes.get(cause, 0) + 1
     for row in weeks.values():
+        denom = row['kept'] + row['changed']
         for key in ('kept', 'changed'):
-            row[key + '_percent'] = round(100 * row[key] / (row['kept'] + row['changed']), 1)
+            row[key + '_percent'] = round(100 * row[key] / denom, 1) if denom else None
     return dict(sorted(weeks.items()))
 
 
@@ -756,6 +795,7 @@ def build_view(relay_dir):
             'tasks': [],
             'requesters': [],
             'all_items': [],
+            'unverified_checks': [],
             'recent_browser_checks': [],
             'summary_line': '',
             'related_by_hearing': {},
@@ -772,6 +812,7 @@ def build_view(relay_dir):
             'tasks': [],
             'requesters': [],
             'all_items': [],
+            'unverified_checks': [],
             'recent_browser_checks': [],
             'summary_line': msg,
             'related_by_hearing': {},
@@ -998,6 +1039,25 @@ def build_view(relay_dir):
     recent_browser_checks.sort(key=lambda r: (r.get('checked_at') or '', r.get('item_id') or '', r.get('check_id') or ''), reverse=True)
     recent_browser_checks = recent_browser_checks[:RECENT_BROWSER_CHECKS_LIMIT]
 
+    unverified_checks = []
+    for entry in all_items:
+        for c in entry.get('checks') or []:
+            if c.get('state') == 'resolved' and c.get('outcome') == 'unverified':
+                unverified_checks.append({
+                    'item_id': entry['id'],
+                    'item_status': entry['status'],
+                    'full_line': entry.get('full_line') or entry['id'],
+                    'summary': entry.get('summary_short') or entry.get('summary') or '',
+                    'check_id': c['id'],
+                    'kind': c['kind'],
+                    'kind_label': c['kind_label'],
+                    'display_text': c.get('display_text') or c.get('text') or '',
+                    'human_answer': c.get('human_answer') or '',
+                    'verify_when': c.get('verify_when') or '',
+                    'answered_at': c.get('answered_at') or '',
+                })
+    counts['unverified'] = len(unverified_checks)
+
     view_out = {
         'decision_warning': decision_warning(data),
         'decision_weeks': decision_weeks(data),
@@ -1011,6 +1071,7 @@ def build_view(relay_dir):
         'tasks': grouped_tasks,
         'requesters': [],
         'all_items': all_items,
+        'unverified_checks': unverified_checks,
         'recent_browser_checks': recent_browser_checks,
         'summary_line': '／'.join(parts),
         'related_by_hearing': {str(k): sorted(v, key=_qid_sort_key) for k, v in related_by_hearing.items()},
@@ -1126,6 +1187,27 @@ def _render_evidence_html(ev, evidence_url_prefix=''):
     return f'<div class="ds-ev"><span class="t {e(b_cls)}">{e(b_lbl)}</span>{summary_s}{shots_s}</div>'
 
 
+def _render_unverified_box(unverified):
+    if not unverified:
+        return ''
+    e = html.escape
+    lis = []
+    for u in unverified:
+        qid_html = queue_view.render_qid_link(u['item_id'], u.get('full_line') or u['item_id'])
+        when_s = f' <span class="t mid">確かめる時期：{e(u["verify_when"])}</span>' if u.get('verify_when') else ''
+        ans_s = f' <small>— 人の回答：{e(u["human_answer"])}</small>' if u.get('human_answer') else ''
+        at_s = f' <small>({e(u["answered_at"])})</small>' if u.get('answered_at') else ''
+        lis.append(
+            f'<li>{qid_html} <code class="ds-cid">{e(u["check_id"])}</code> '
+            f'<span class="t out">{e(u.get("kind_label") or "")}</span> '
+            f'<span class="ds-body">{e(u.get("display_text") or "")}</span>{when_s}{ans_s}{at_s}</li>'
+        )
+    return (
+        f'<details class="ds-unverified"><summary>未確認のまま進行（{len(unverified)}件）</summary>'
+        f'<ul>{"".join(lis)}</ul></details>'
+    )
+
+
 def _render_browser_history_box(recent, evidence_url_prefix=''):
     if not recent:
         return ''
@@ -1161,20 +1243,23 @@ def html_of(view, evidence_url_prefix=''):
     items = view.get('items') or []
     tasks = view.get('tasks') or []
     requesters = view.get('requesters') or []
+    unverified = view.get('unverified_checks') or []
     recent_bc = view.get('recent_browser_checks') or []
     counts = view.get('counts') or {}
     tasks_html = _render_tasks_box(tasks)
     if view.get('decision_warning'):
         tasks_html = f'<p class="t ng">{e(view["decision_warning"])}</p>' + tasks_html
     req_box_html = _render_requesters_box(requesters)
+    unverified_html = _render_unverified_box(unverified)
     history_html = _render_browser_history_box(recent_bc, evidence_url_prefix=evidence_url_prefix)
     if not items:
         if st == 'missing' and not tasks:
             note = 'まだ記録なし'
         else:
             pub_note = f'・公開待ち {counts.get("publish_pending", 0)}件' if counts.get('publish_pending') else ''
-            note = f'仮完了・要確認なし（完全完了 {counts.get("done", 0)}件{pub_note}）'
-        return f'{tasks_html}{req_box_html}<p><small>{e(note)}</small></p>{history_html}'
+            unv_note = f'・未確認のまま進行 {counts.get("unverified", 0)}件' if counts.get('unverified') else ''
+            note = f'仮完了・要確認なし（完全完了 {counts.get("done", 0)}件{pub_note}{unv_note}）'
+        return f'{tasks_html}{req_box_html}<p><small>{e(note)}</small></p>{unverified_html}{history_html}'
 
     summary_bits = [f'仮完了 {counts.get("provisional", 0)}件']
     if counts.get('intent_mismatch'):
@@ -1193,6 +1278,8 @@ def html_of(view, evidence_url_prefix=''):
         summary_bits.append(f'公開待ち {counts["publish_pending"]}件')
     if counts.get('done'):
         summary_bits.append(f'完全完了 {counts["done"]}件')
+    if counts.get('unverified'):
+        summary_bits.append(f'未確認のまま進行 {counts["unverified"]}件')
 
     cards = []
     for idx, it in enumerate(items):
@@ -1301,5 +1388,6 @@ def html_of(view, evidence_url_prefix=''):
         + filter_bar
         + f'<div class="ds-list">{"".join(head_cards)}</div>'
         + tail_html
+        + unverified_html
         + history_html
     )

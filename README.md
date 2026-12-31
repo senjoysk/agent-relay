@@ -567,12 +567,21 @@ MCP の `relay_queue_insert` はサーバーの会話 ID を使わない。呼�
 
 ```sh
 agent-relay demo done-status resolve Q10 C1 --human-answer "未入力はゼロでよい" --outcome kept
-agent-relay demo done-status link Q10 Q11 C2 --human-answer "未入力のまま保存する" --cause "業務の意味を確かめなかった"
+agent-relay demo done-status resolve Q10 C2 --human-answer "空環境に1回だけなので起きない" --outcome not_applicable --reason "初回移行は空の環境のみ（#12）"
+agent-relay demo done-status resolve Q10 C3 --human-answer "自信がないがいったん進める" --outcome unverified --verify-when "本番移行の結果一覧が出たときに確認"
+agent-relay demo done-status link Q10 Q11 C4 --human-answer "未入力のまま保存する" --cause "業務の意味を確かめなかった"
+agent-relay demo done-status list --unverified
 agent-relay demo done-status show Q10
 agent-relay demo done-status --weekly
 ```
 
-変更は link で changed として記録し、修正項目が未完了なら完了待ちにして完全完了で連鎖解消する。紐づけ先が既に完全完了（`done`・`legacy_done`）なら、その場でチェックを閉じて（`resolved_by=linked_done`）通常の状態遷移（公開待ち・完全完了）へ進める。原因は作り手の判断の誤り 5 種（「未決定を手本にした」「決まっている手本を探さなかった」「業務の意味を確かめなかった」「考え方が書かれていなかった」「その他」）と前提の変更（「前提の機能・決まりが変わった」）から選ぶ。MCP では human_answer、outcome、cause を使う。週別集計は各チェックの最新回答日を基準に維持・変更の件数と割合、全原因別件数に加え、作り手の誤りによる変更（`changed_author_error`・`author_error_causes`）と前提の変更（`changed_premise`）を分けて表示する。導入後の直近20完了で届け出と未届けの指摘がともに0件ならダッシュボードと担当者の見張り通知に警告が出る。
+人の回答が要るチェック（仮決め・未届け・追加ヒアリング）は、人の答えに応じて 4 つに分けて記録する（迷ったら `kept` にせず、4 種とも人の回答を得た後にだけ使う）：
+- `kept`（`resolve --outcome kept`）：人が中身を確かめて作り手の案を認めた
+- `changed`（`link --cause 原因`）：変えた。修正項目が未完了なら完了待ちにして完全完了で連鎖解消し、紐づけ先が既に完全完了（`done`・`legacy_done`）ならその場でチェックを閉じて（`resolved_by=linked_done`）通常の状態遷移（公開待ち・完全完了）へ進める。原因は作り手の判断の誤り 5 種（「未決定を手本にした」「決まっている手本を探さなかった」「業務の意味を確かめなかった」「考え方が書かれていなかった」「その他」）と前提の変更（「前提の機能・決まりが変わった」）から選ぶ
+- `not_applicable`（`resolve --outcome not_applicable --reason 理由`）：前提上その場面が起きないので判断しない（`--reason` 必須）
+- `unverified`（`resolve --outcome unverified --verify-when 時期`）：中身を確かめないまま作り手の案で進める（`--verify-when` 必須）。項目の完了は止めないが、`done-status list --unverified`（完全完了済みも含む）・`show`・`takeover`・ダッシュボードの「未確認のまま進行」折りたたみ枠で解消済と区別して見つけられる。あとで確かめたら C番号指定で `resolve`（`kept` / `not_applicable` / `unverified`）または `link`（`changed`）で答えを付け直せ、前の `unverified` 記録は `answer_history` に残る（未完了の修正項目へ `link` すると項目は `provisional` に戻り、必要なら逆伝播も働く）
+
+人の回答が不要なチェック（確認・画面不具合・意図ズレ等）に `--human-answer` / `--outcome` / `--reason` / `--verify-when` / `--cause` を渡すと拒否する。MCP では `relay_done_resolve` の `human_answer`・`outcome`・`reason`・`verify_when`、`relay_done_link` の `human_answer`・`cause`、`relay_done_list` の `unverified` を使う。週別集計は各チェックの最新回答日を基準に、`kept`・`changed` と別に `not_applicable`・`unverified` の件数を出し、`kept_percent`・`changed_percent` の分母は `kept + changed` のみとする（分母 0 の週は `null`）。全原因別件数に加え、作り手の誤りによる変更（`changed_author_error`・`author_error_causes`）と前提の変更（`changed_premise`）を分けて表示する。導入後の直近20完了で届け出と未届けの指摘がともに0件ならダッシュボードと担当者の見張り通知に警告が出る。
 
 ### 通常の確認チェック
 

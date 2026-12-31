@@ -60,8 +60,13 @@ PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
   - `publish_pending` の公開作業完了後 → `relay_done_resolve_publish` でチェック済み分のみ一括消化して完全 done へ進める
 - 必ず人へ確認する作業：
   - 仮決め（provisional_decision）・未届け（undeclared_decision）の採否・仕様変更判断
-  - これらと hearing_added は人の回答を human_answer に記録。維持なら resolve で outcome=kept、変更なら link で cause を指定する（紐づけ先が完全完了済みでもそのまま紐づけて閉じられる）。回答を推測しない。
   - 未回答のヒアリング（hearing_added）への回答や、要件解釈が割れる点
+  - これら 3 種類は 4 つの閉じ方で記録する（すべて人の回答を得た後にだけ使い、回答を推測・代筆しない。AI 単独で not_applicable や unverified にして閉じない）：
+    - 人が中身を確かめて作り手の案を認めた → `relay_done_resolve` で `outcome="kept"`（迷ったら kept にしない）
+    - 変えた → `relay_done_link` で `cause` を指定（紐づけ先が完全完了済みでもそのまま紐づけて閉じられる）
+    - その場面は起きないので判断しない → `relay_done_resolve` で `outcome="not_applicable"` と `reason`（起きない理由）を指定
+    - 中身を確かめないまま作り手の案で進める → `relay_done_resolve` で `outcome="unverified"` と `verify_when`（いつ・何で確かめるか）を指定（完了は止めず、`relay_done_list(unverified=True)` で後から見つけて C番号指定で付け直せる）
+  - 人に聞く前に監督が前提上起きるか確かめ、起きない候補は理由を添えてまとめて確認する。`unverified` になりそうなものは確認時期の案も添えて確認する。
 """
 
 TOOL_DEFS: List[Dict[str, Any]] = [
@@ -72,7 +77,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
     },
     {
         "name": "relay_done_list",
-        "description": "指定案件の仮完了（provisional）・公開待ち（publish_pending）・運用タスク（PUBLISH）一覧を JSON で返す。",
+        "description": "指定案件の仮完了（provisional）・公開待ち（publish_pending）・運用タスク（PUBLISH）・未確認のまま進行（unverified）一覧を JSON で返す。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -80,6 +85,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
             "properties": {
                 "project": {"type": "string", "description": "案件名"},
                 "include_all": {"type": "boolean", "default": False, "description": "完全完了（done）も含める"},
+                "unverified": {"type": "boolean", "default": False, "description": "未確認のまま進行（unverified）のチェック一覧のみを返す"},
             },
         },
     },
@@ -138,8 +144,14 @@ TOOL_DEFS: List[Dict[str, Any]] = [
                 "project": {"type": "string"},
                 "item": {"type": "string", "pattern": "^Q\\d+$"},
                 "check_id": {"type": "string", "description": "特定のチェック番号（例: C1）。省略時は唯一の未解消チェックを対象"},
-                "human_answer": {"type": "string", "description": "業務判断・ヒアリングには人の回答が必須"},
-                "outcome": {"type": "string", "enum": ["kept"], "description": "変更なら relay_done_link を使用"},
+                "human_answer": {"type": "string", "description": "業務判断・ヒアリングには人の回答原文が必須（4 種とも AI 推測不可）"},
+                "outcome": {
+                    "type": "string",
+                    "enum": ["kept", "not_applicable", "unverified"],
+                    "description": "人が中身を確かめて認めた=kept／起きない=not_applicable（reason必須）／確かめずに進める=unverified（verify_when必須）。変更なら relay_done_link を使用",
+                },
+                "reason": {"type": "string", "description": "outcome=not_applicable のとき必須（起きない理由）"},
+                "verify_when": {"type": "string", "description": "outcome=unverified のとき必須（いつ・何で確かめるか）"},
                 "all_checks": {"type": "boolean", "default": False, "description": "人の回答が必要なものを除いて一括解消"},
                 "note": {"type": "string", "description": "確認結果メモ"},
             },
@@ -282,6 +294,7 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
                 "provisional": int(counts.get("provisional") or 0),
                 "publish_pending": int(counts.get("publish_pending") or 0),
                 "done": int(counts.get("done") or 0),
+                "unverified": int(counts.get("unverified") or 0),
                 "tasks_ready": int(counts.get("tasks_ready") or 0),
                 "tasks_blocked": int(counts.get("tasks_blocked") or 0),
                 "summary_line": ds.get("summary_line") or "",
@@ -294,7 +307,9 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
 
     if name == "relay_done_list":
         cmd = [proj, "done-status", "list", "--json"]
-        if a.get("include_all"):
+        if a.get("unverified"):
+            cmd.append("--unverified")
+        elif a.get("include_all"):
             cmd.append("--all")
         rc, out, err = _run_relay(cmd, timeout=30)
         return (rc == 0), (out.strip() if rc == 0 else (err.strip() or out.strip()))
@@ -359,7 +374,8 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, str]:
             cmd.append(note)
         if not linking and a.get("all_checks"):
             cmd.append("--all")
-        for field in ("human_answer", "outcome", "cause"):
+        fields = ("human_answer", "outcome", "cause") if linking else ("human_answer", "outcome", "reason", "verify_when")
+        for field in fields:
             if field in a:
                 if not isinstance(a[field], str):
                     return False, f"{field} は文字列で指定してください"

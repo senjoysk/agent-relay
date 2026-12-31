@@ -716,14 +716,21 @@ def _has_cycle(items, origin_id, target_id):
     return False
 
 
-def _select_target_check(rec, check_id, allowed_states, allow_all=False, all_flag=False, include_tasks=False):
+def _select_target_check(rec, check_id, allowed_states, allow_all=False, all_flag=False, include_tasks=False,
+                         allow_unverified_reanswer=False):
     """対象チェックを選ぶ。エラー時は (None, error_msg)。
-    check_id が明示されたときは運用タスクも選択できるが、省略時・--all 時は既定で要確認チェックのみ対象。"""
+    check_id が明示されたときは運用タスクや unverified の付け直しも選択できるが、
+    省略時・--all 時は既定で未解決の要確認チェックのみ対象。"""
     checks = rec.get('checks') or []
     if check_id:
         for c in checks:
             if c['id'] == check_id:
-                if c['state'] not in allowed_states:
+                is_unverified_reanswer = (
+                    allow_unverified_reanswer
+                    and c.get('state') == 'resolved'
+                    and c.get('outcome') == 'unverified'
+                )
+                if c['state'] not in allowed_states and not is_unverified_reanswer:
                     return None, f'{check_id} の状態は {c["state"]} のため操作できない'
                 if not include_tasks and dsv.is_operational_task(c):
                     return None, f'{check_id} は運用タスクのためこの操作は使えない（resolve-tasks を使用）'
@@ -969,6 +976,22 @@ def cmd_list(args):
     if view['state'] in ('invalid', 'unsupported_schema'):
         print(view['error'], file=sys.stderr)
         return 1
+    if args.unverified:
+        unverified = view.get('unverified_checks') or []
+        if args.json:
+            print(json.dumps(unverified, ensure_ascii=False, indent=2))
+            return 0
+        if not unverified:
+            print('未確認のまま進行中のチェックなし')
+            return 0
+        st_labels = {'provisional': '仮完了', 'publish_pending': '公開待ち', 'done': '完全完了'}
+        print(f'[未確認のまま進行（{len(unverified)}件）]')
+        for u in unverified:
+            st_l = st_labels.get(u['item_status'], u['item_status'])
+            print(f"  - {u['item_id']} {u['check_id']} [{st_l}/{u['kind_label']}] {u['display_text']}")
+            print(f"      人の回答：{u['human_answer']}")
+            print(f"      確かめる時期：{u['verify_when']}")
+        return 0
     if args.json:
         print(json.dumps(view, ensure_ascii=False, indent=2))
         return 0
@@ -977,12 +1000,16 @@ def cmd_list(args):
         return 0
     if view.get('decision_warning'):
         print(view['decision_warning'])
+    unverified = view.get('unverified_checks') or []
+    unv_summary = f'未確認のまま進行：{len(unverified)}件（done-status list --unverified で確認）' if unverified else ''
     rows = view['all_items'] if args.all else view['items']
     pub_rows = view.get('publish_pending_items') or []
     tasks = view.get('tasks') or []
     if not rows and not tasks and not pub_rows:
         label = '記録なし' if view['state'] == 'missing' else '仮完了・要確認なし'
         print(label)
+        if unv_summary:
+            print(unv_summary)
         return 0
     if tasks:
         print('[運用タスク（公開・反映 ToDo）]')
@@ -999,6 +1026,8 @@ def cmd_list(args):
             print(f"仮完了・要確認なし（チェック済・公開待ち {len(pub_rows)}件：{'・'.join(x['id'] for x in pub_rows)}）")
         else:
             print('仮完了・要確認なし')
+        if unv_summary:
+            print(unv_summary)
         return 0
     for it in rows:
         st_label = {'provisional': '仮完了', 'publish_pending': '公開待ち', 'done': '完全完了'}.get(it['status'], it['status'])
@@ -1017,6 +1046,8 @@ def cmd_list(args):
         if args.all:
             for t in it.get('tasks') or []:
                 print(f"  - {t['id']} [{t['kind_label']}] {t['badge_label']} {t['text']}")
+    if unv_summary:
+        print(unv_summary)
     return 0
 
 
@@ -1083,10 +1114,29 @@ def cmd_show(args):
     if not target['checks']:
         print('  要確認チェック：なし')
     for c in target['checks']:
-        print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}（source={c['source']}）")
+        badge = c['badge_label']
+        if c.get('outcome') == 'unverified' and c.get('verify_when'):
+            badge = f"未確認のまま進行（確かめる時期：{c['verify_when']}）"
+        print(f"  - {c['id']} [{c['kind_label']}] {badge}（source={c['source']}）")
         print(f"    内容：{c['display_text']}")
         if c.get('human_answer'):
-            print(f"    人の回答（{c['outcome']} {c['cause']}）：{c['human_answer']}")
+            oc = c.get('outcome') or ''
+            tag = f"{oc} {c['cause']}" if oc == 'changed' and c.get('cause') else oc
+            print(f"    人の回答（{tag}）：{c['human_answer']}")
+        if c.get('reason'):
+            print(f"    起きない理由：{c['reason']}")
+        if c.get('verify_when'):
+            print(f"    確かめる時期：{c['verify_when']}")
+        for h in c.get('answer_history') or []:
+            h_oc = h.get('outcome') or ''
+            h_extra = ''
+            if h.get('verify_when'):
+                h_extra = f"／確かめる時期：{h['verify_when']}"
+            elif h.get('reason'):
+                h_extra = f"／理由：{h['reason']}"
+            elif h.get('cause'):
+                h_extra = f"／原因：{h['cause']}"
+            print(f"    過去の回答（{h.get('answered_at') or '-'} {h_oc}{h_extra}）：{h.get('human_answer') or ''}")
         if c['hearings']:
             for h in c['hearings']:
                 q = f"（{h['question']}）" if h['question'] else ''
@@ -1122,19 +1172,91 @@ def cmd_show(args):
 CAUSES = dsv.CAUSES
 
 
-def record_answer(check, args, outcome):
+def record_answer(check, args, allowed_outcomes):
+    answer = (getattr(args, 'human_answer', '') or '').strip()
+    raw_outcome = getattr(args, 'outcome', None)
+    cause = (getattr(args, 'cause', '') or '').strip()
+    reason = dsv.clean_text(getattr(args, 'reason', '') or '', 300)
+    verify_when = dsv.clean_text(getattr(args, 'verify_when', '') or '', 300)
+
     if check['kind'] not in dsv.HUMAN_KINDS:
+        if answer or raw_outcome is not None or cause or reason or verify_when:
+            kind_lbl = dsv.KIND_LABELS.get(check['kind'], check['kind'])
+            print(
+                f'人の回答が不要なチェック（{kind_lbl}）には '
+                '--human-answer / --outcome / --cause / --reason / --verify-when は指定できません',
+                file=sys.stderr,
+            )
+            return False
         return True
-    if outcome == 'kept' and check['state'] == 'linked':
+
+    linking = allowed_outcomes == ('changed',)
+    outcome = (raw_outcome or 'changed') if linking else raw_outcome
+    if outcome != 'changed' and check['state'] == 'linked':
         print('修正項目の完了を待ってください。変更を取り消す場合は先に unlink してください', file=sys.stderr)
         return False
-    answer = args.human_answer.strip()
-    if not answer or args.outcome != outcome or (outcome == 'changed' and not args.cause):
-        print('人の回答 --human-answer と、維持なら resolve --outcome kept、'
-              '変更なら link --cause 原因（--outcome changed）が必要です', file=sys.stderr)
+    if outcome not in allowed_outcomes or not answer:
+        print(
+            '人の回答 --human-answer と、確認して維持なら resolve --outcome kept、'
+            '起きないなら resolve --outcome not_applicable --reason 理由、'
+            '未確認のまま進めるなら resolve --outcome unverified --verify-when 時期、'
+            '変更なら link --cause 原因（--outcome changed）が必要です',
+            file=sys.stderr,
+        )
         return False
-    check.update(human_answer=answer, outcome=outcome, answered_at=_now_str(),
-                 cause=args.cause if outcome == 'changed' else '')
+    if outcome == 'changed':
+        if not cause:
+            print('変更（--outcome changed）には --cause 原因が必要です', file=sys.stderr)
+            return False
+        if reason or verify_when:
+            print('変更（--outcome changed）では --reason / --verify-when は指定できません', file=sys.stderr)
+            return False
+    elif outcome == 'not_applicable':
+        if not reason:
+            print('起きない（--outcome not_applicable）には --reason 起きない理由が必要です', file=sys.stderr)
+            return False
+        if verify_when or cause:
+            print('起きない（--outcome not_applicable）では --verify-when / --cause は指定できません', file=sys.stderr)
+            return False
+    elif outcome == 'unverified':
+        if not verify_when:
+            print('未確認のまま進める（--outcome unverified）には --verify-when 確かめる時期が必要です', file=sys.stderr)
+            return False
+        if reason or cause:
+            print('未確認のまま進める（--outcome unverified）では --reason / --cause は指定できません', file=sys.stderr)
+            return False
+    elif outcome == 'kept':
+        if reason or verify_when or cause:
+            print('維持（--outcome kept）では --reason / --verify-when / --cause は指定できません', file=sys.stderr)
+            return False
+
+    if check.get('answered_at') and check.get('outcome') == 'unverified':
+        prev = {
+            'outcome': check.get('outcome', ''),
+            'human_answer': check.get('human_answer', ''),
+            'answered_at': check.get('answered_at', ''),
+        }
+        if check.get('verify_when'):
+            prev['verify_when'] = check['verify_when']
+        if check.get('reason'):
+            prev['reason'] = check['reason']
+        if check.get('cause'):
+            prev['cause'] = check['cause']
+        check.setdefault('answer_history', []).append(prev)
+
+    check['human_answer'] = answer
+    check['outcome'] = outcome
+    check['answered_at'] = _now_str()
+    check['cause'] = cause if outcome == 'changed' else ''
+    if outcome == 'not_applicable':
+        check['reason'] = reason
+        check.pop('verify_when', None)
+    elif outcome == 'unverified':
+        check['verify_when'] = verify_when
+        check.pop('reason', None)
+    else:
+        check.pop('reason', None)
+        check.pop('verify_when', None)
     return True
 
 
@@ -1159,18 +1281,23 @@ def cmd_resolve(args):
     note = dsv.clean_text(' '.join(note_parts))
 
     selected, err = _select_target_check(
-        rec, check_id, ('open', 'linked'), allow_all=True, all_flag=args.all, include_tasks=bool(check_id)
+        rec, check_id, ('open', 'linked'), allow_all=True, all_flag=args.all, include_tasks=bool(check_id),
+        allow_unverified_reanswer=True,
     )
     if err:
         print(f'エラー：{err}', file=sys.stderr)
         return 1
 
     if args.all:
+        if (args.human_answer.strip() or args.outcome is not None
+                or args.reason.strip() or args.verify_when.strip()):
+            print('--all では --human-answer / --outcome / --reason / --verify-when は指定できません', file=sys.stderr)
+            return 1
         selected = [c for c in selected if c['kind'] not in dsv.HUMAN_KINDS]
         if not selected:
             print('人の回答が必要なチェックは --all の対象外です', file=sys.stderr)
             return 1
-    elif not record_answer(selected[0], args, 'kept'):
+    elif not record_answer(selected[0], args, dsv.RESOLVE_OUTCOMES):
         return 1
     before_statuses = _snapshot_statuses(data)
     now_str = _now_str()
@@ -1829,8 +1956,20 @@ def cmd_takeover(args):
             ir_detail = {'meta': ir, 'warning': warn, 'findings': (rep.get('findings') or [])[:10] if rep else []}
 
         open_checks_detail = []
+        unverified_checks_detail = []
         for c in it.get('checks') or []:
             if c.get('state') == 'resolved':
+                if c.get('outcome') == 'unverified':
+                    unverified_checks_detail.append({
+                        'id': c['id'],
+                        'kind': c['kind'],
+                        'kind_label': c['kind_label'],
+                        'badge_label': c['badge_label'],
+                        'display_text': c['display_text'],
+                        'human_answer': c.get('human_answer') or '',
+                        'verify_when': c.get('verify_when') or '',
+                        'answered_at': c.get('answered_at') or '',
+                    })
                 continue
             bc_detail = None
             ev = c.get('evidence')
@@ -1878,15 +2017,19 @@ def cmd_takeover(args):
             'git_stat': git_stat,
             'intent_review': ir_detail,
             'open_checks': open_checks_detail,
+            'unverified_checks': unverified_checks_detail,
             'open_tasks': open_tasks_detail,
         })
 
+    unverified_all = view.get('unverified_checks') or []
     bundle = {
         'schema_version': 1,
         'project': proj_name,
         'repo': str(repo) if repo else '',
         'counts': view['counts'],
         'unassigned_counts': unassigned,
+        'unverified_count': len(unverified_all),
+        'unverified_checks': unverified_all,
         'tasks': [
             {
                 'label': t['label'],
@@ -1921,6 +2064,8 @@ def cmd_takeover(args):
         f'# agent-relay 代理引き継ぎバンドル（{proj_name}）',
         f'- 状態集計：仮完了 {view["counts"]["provisional"]}件 ／ 公開待ち {view["counts"]["publish_pending"]}件 ／ 完全完了 {view["counts"]["done"]}件',
     ]
+    if unverified_all:
+        lines.append(f'- 未確認のまま進行（案件全体）：{len(unverified_all)}件（done-status list --unverified で確認）')
     if req_key and any(unassigned.values()):
         lines.append(f'- 依頼主未設定（案件全体）：仮完了 {unassigned["provisional"]}件 ／ '
                      f'公開待ち {unassigned["publish_pending"]}件（done-status takeover --unassigned で確認）')
@@ -1974,6 +2119,13 @@ def cmd_takeover(args):
                             lines.append(f'      - 指摘 [{f.get("severity")}] {f.get("title")}（再現：{f.get("repro") or "-"}）')
                     if bc.get('screenshot_paths'):
                         lines.append(f'    - 証跡スクショ（Read 可）：{", ".join(bc["screenshot_paths"])}')
+        if item.get('unverified_checks'):
+            lines.append('- 未確認のまま進行：')
+            for c in item['unverified_checks']:
+                lines.append(
+                    f'  - `{c["id"]}` [{c["kind_label"]}/未確認のまま進行（確かめる時期：{c["verify_when"]}）] '
+                    f'{c["display_text"]}（人の回答：{c["human_answer"]}）'
+                )
         if item['open_tasks']:
             t_desc = ', '.join(f'{t["id"]}:{t["text"]}({"公開可能" if t["ready"] else "先にチェック"})' for t in item['open_tasks'])
             lines.append(f'- 未消化タスク：{t_desc}')
@@ -2134,7 +2286,10 @@ def cmd_link(args):
         note_parts.extend(args.note)
     note = dsv.clean_text(' '.join(note_parts))
 
-    selected, err = _select_target_check(rec, check_id, ('open', 'linked'), allow_all=False, all_flag=False)
+    selected, err = _select_target_check(
+        rec, check_id, ('open', 'linked'), allow_all=False, all_flag=False,
+        allow_unverified_reanswer=True,
+    )
     if err:
         print(f'エラー：{err}', file=sys.stderr)
         return 1
@@ -2152,9 +2307,9 @@ def cmd_link(args):
         return 1
 
     c = selected[0]
-    if not record_answer(c, args, 'changed'):
-        return 1
     before_statuses = _snapshot_statuses(data)
+    if not record_answer(c, args, ('changed',)):
+        return 1
     now_str = _now_str()
     c['linked_item'] = target
     if note:
@@ -2174,8 +2329,12 @@ def cmd_link(args):
     c['state'] = 'linked'
     c['resolved_at'] = None
     c['resolved_by'] = None
+    _, rev = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
-    print(f"{origin} の {c['id']} を {target}（{dsv.LINK_TARGET_LABELS[t_state]}）に紐づけた")
+    out = f"{origin} の {c['id']} を {target}（{dsv.LINK_TARGET_LABELS[t_state]}）に紐づけた"
+    if rev:
+        out += '／逆伝播：' + '・'.join(f'{o}:{cid}' for o, cid, _ in rev)
+    print(out)
     return 0
 
 
@@ -2386,6 +2545,7 @@ def build_parser(command=None):
     pl = sub.add_parser('list')
     pl.add_argument('dir')
     pl.add_argument('--weekly', action='store_true')
+    pl.add_argument('--unverified', action='store_true')
     pl.add_argument('--all', action='store_true')
     pl.add_argument('--json', action='store_true')
     pl.add_argument('--repo', default='')
@@ -2405,7 +2565,9 @@ def build_parser(command=None):
     prs.add_argument('note', nargs='*')
     prs.add_argument('--all', action='store_true')
     prs.add_argument('--human-answer', default='')
-    prs.add_argument('--outcome', choices=('kept', 'changed'))
+    prs.add_argument('--outcome', choices=('kept', 'changed', 'not_applicable', 'unverified'))
+    prs.add_argument('--reason', default='')
+    prs.add_argument('--verify-when', default='')
     prs.set_defaults(func=cmd_resolve)
 
     prt = sub.add_parser('resolve-tasks')
@@ -2449,7 +2611,7 @@ def build_parser(command=None):
     plk.add_argument('check_or_note', nargs='?', default='')
     plk.add_argument('note', nargs='*')
     plk.add_argument('--human-answer', default='')
-    plk.add_argument('--outcome', choices=('changed',), default='changed')
+    plk.add_argument('--outcome', choices=('changed',), default=None)
     plk.add_argument('--cause', choices=CAUSES)
     plk.set_defaults(func=cmd_link)
 

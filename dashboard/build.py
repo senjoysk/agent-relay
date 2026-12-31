@@ -229,6 +229,8 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
 .ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
 .ds-ev{{margin-top:4px;padding:4px 8px;background:#f6f8fa;border-radius:6px;font-size:12px}}
 .ds-shot-link{{margin-left:6px;color:#0969da;text-decoration:none;font-size:12px}} .ds-shot-link:hover{{text-decoration:underline}}
+.ds-unverified{{margin-top:12px;border:1px solid #d4a72c;border-radius:8px;padding:8px 12px;background:#fffbeb}}
+.ds-unverified ul{{margin:6px 0 0;padding-left:18px}} .ds-unverified li{{margin:4px 0;font-size:12px;line-height:1.55}}
 .ds-browser-history{{margin-top:12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
 .ds-browser-history ul{{margin:6px 0 0;padding-left:18px}} .ds-browser-history li{{margin:4px 0;font-size:12px;line-height:1.55}}
 {hearings.CSS if cfg.get("hearings") else ""}
@@ -552,6 +554,17 @@ function renderEvidenceHtml(ev){{
   const sh=links?' <span class="ds-shots">'+links+'</span>':'';
   return '<div class="ds-ev"><span class="t '+esc(cls)+'">'+esc(lbl)+'</span>'+sum+sh+'</div>';
 }}
+function renderUnverifiedBox(unverified){{
+  if(!Array.isArray(unverified)||!unverified.length) return '';
+  const lis=unverified.map(u=>{{
+    const qlink='<a href="#" class="qid" data-full="'+esc(u.full_line||u.item_id)+'">'+esc(u.item_id)+'</a>';
+    const when=u.verify_when?' <span class="t mid">確かめる時期：'+esc(u.verify_when)+'</span>':'';
+    const ans=u.human_answer?' <small>— 人の回答：'+esc(u.human_answer)+'</small>':'';
+    const at=u.answered_at?' <small>('+esc(u.answered_at)+')</small>':'';
+    return '<li>'+qlink+' <code class="ds-cid">'+esc(u.check_id)+'</code> <span class="t out">'+esc(u.kind_label||'')+'</span> <span class="ds-body">'+esc(u.display_text||'')+'</span>'+when+ans+at+'</li>';
+  }}).join('');
+  return '<details class="ds-unverified"><summary>未確認のまま進行（'+unverified.length+'件）</summary><ul>'+lis+'</ul></details>';
+}}
 function renderBrowserHistoryBox(recent){{
   if(!Array.isArray(recent)||!recent.length) return '';
   const lis=recent.map(r=>{{
@@ -576,12 +589,14 @@ function rewriteEvidenceLinks(root){{
 function renderDoneStatusPanel(v){{
   const el=document.getElementById('done-status-panel');
   if(!el||!v) return;
-  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[],rq:v.requesters||[],r:v.recent_browser_checks||[]}});
+  const sig=JSON.stringify({{s:v.state,e:v.error,c:v.counts,i:v.items,t:v.tasks||[],rq:v.requesters||[],u:v.unverified_checks||[],r:v.recent_browser_checks||[]}});
   if(sig===_doneSig) return;
   _doneSig=sig;
   const openTasks=new Set([...el.querySelectorAll('details.ds-more-ids')].filter(x=>x.open).map(x=>x.dataset.tkey));
   const prevFold=el.querySelector('details.fold-more');
   const wasFoldOpen=!!(prevFold&&prevFold.open);
+  const prevUnv=el.querySelector('details.ds-unverified');
+  const wasUnvOpen=!!(prevUnv&&prevUnv.open);
   const prevHist=el.querySelector('details.ds-browser-history');
   const wasHistOpen=!!(prevHist&&prevHist.open);
   const prevReqBox=el.querySelector('details.ds-requesters');
@@ -594,16 +609,19 @@ function renderDoneStatusPanel(v){{
     el.innerHTML='<p><span class="t ng">⛔ '+esc(v.error||'台帳エラー')+'</span></p>';
     return;
   }}
-  const items=v.items||[], tasks=v.tasks||[], requesters=v.requesters||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
+  const items=v.items||[], tasks=v.tasks||[], requesters=v.requesters||[], unverified=v.unverified_checks||[], recentBc=v.recent_browser_checks||[], c=v.counts||{{}};
   const tasksHtml=(v.decision_warning?'<p class="t ng">'+esc(v.decision_warning)+'</p>':'')+renderDoneTasksBox(tasks);
   const reqBoxHtml=renderRequestersBox(requesters);
+  const unvHtml=renderUnverifiedBox(unverified);
   const histHtml=renderBrowserHistoryBox(recentBc);
   if(!items.length){{
     const pubNote=c.publish_pending?'・公開待ち '+c.publish_pending+'件':'';
-    const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（完全完了 '+(c.done||0)+'件'+pubNote+'）';
-    el.innerHTML=tasksHtml+reqBoxHtml+'<p><small>'+esc(note)+'</small></p>'+histHtml;
+    const unvNote=c.unverified?'・未確認のまま進行 '+c.unverified+'件':'';
+    const note=(v.state==='missing'&&!tasks.length)?'まだ記録なし':'仮完了・要確認なし（完全完了 '+(c.done||0)+'件'+pubNote+unvNote+'）';
+    el.innerHTML=tasksHtml+reqBoxHtml+'<p><small>'+esc(note)+'</small></p>'+unvHtml+histHtml;
     el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
     if(wasReqBoxOpen){{const rq=el.querySelector('details.ds-requesters'); if(rq) rq.open=true;}}
+    if(wasUnvOpen){{const u=el.querySelector('details.ds-unverified'); if(u) u.open=true;}}
     if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
     rewriteEvidenceLinks(el);
     return;
@@ -617,6 +635,7 @@ function renderDoneStatusPanel(v){{
   if(c.manual_waiting) bits.push('確認待ち '+c.manual_waiting+'件');
   if(c.publish_pending) bits.push('公開待ち '+c.publish_pending+'件');
   if(c.done) bits.push('完全完了 '+c.done+'件');
+  if(c.unverified) bits.push('未確認のまま進行 '+c.unverified+'件');
   const visible={done_status_view.VISIBLE_ITEMS};
   const cards=items.map((it,idx)=>{{
     const allCh=it.checks||[];
@@ -669,10 +688,11 @@ function renderDoneStatusPanel(v){{
     +'<option value="linked_waiting">別対処待ち</option>'
     +'<option value="manual_waiting">確認待ち</option>'
     +'</select>'+reqSelHtml+'</div>'
-    +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml+histHtml;
+    +'<div class="ds-list">'+headCards.join('')+'</div>'+tailHtml+unvHtml+histHtml;
   el.querySelectorAll('details.ds-more-ids').forEach(x=>{{x.open=openTasks.has(x.dataset.tkey);}});
   if(wasFoldOpen){{const d=el.querySelector('details.fold-more'); if(d) d.open=true;}}
   if(wasReqBoxOpen){{const rq=el.querySelector('details.ds-requesters'); if(rq) rq.open=true;}}
+  if(wasUnvOpen){{const u=el.querySelector('details.ds-unverified'); if(u) u.open=true;}}
   if(wasHistOpen){{const h=el.querySelector('details.ds-browser-history'); if(h) h.open=true;}}
   const sel=el.querySelector('select[data-ds-filter]');
   if(sel){{sel.value=prevVal; sel.onchange=()=>applyDoneStatusFilter(el);}}
