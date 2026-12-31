@@ -34,6 +34,11 @@ import sys
 import tempfile
 import time
 
+_DASHBOARD_DIR = pathlib.Path(__file__).resolve().parent.parent / "dashboard"
+if str(_DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(_DASHBOARD_DIR))
+import done_status_view as _dsv  # noqa: E402
+
 INTENT_MAX_BYTES = 65536
 LANE_INTENT_FILES = ("intent.md", "intent_meta.json", "intent_review_result.json", "intent_review.log")
 TRASH_BIN = "/usr/bin/trash"
@@ -3044,7 +3049,7 @@ def cmd_finish_lane(argv):
                 norm_done_line = done_lines[0]
                 if norm_done_line.startswith("- "):
                     norm_done_line = norm_done_line[2:].strip()
-                dec_lines = [l.strip() for l in raw_dec.splitlines() if l.strip()]
+                dec_lines = _dsv.split_decision_entries(raw_dec)
                 st_tail = [l.rstrip() for l in state_text.splitlines()[1:] if l.strip()]
                 commits = fstate.get("commits") or []
                 content_src = json.dumps([commits, norm_done_line], ensure_ascii=False)

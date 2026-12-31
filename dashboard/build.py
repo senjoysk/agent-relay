@@ -229,6 +229,11 @@ details.fold-more>summary::after{{content:"も出す"}} details.fold-more[open]>
 .ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
 .ds-ev{{margin-top:4px;padding:4px 8px;background:#f6f8fa;border-radius:6px;font-size:12px}}
 .ds-shot-link{{margin-left:6px;color:#0969da;text-decoration:none;font-size:12px}} .ds-shot-link:hover{{text-decoration:underline}}
+.ds-df{{margin:4px 0 2px;padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12px}}
+.ds-df-row{{display:flex;gap:8px;margin:2px 0;line-height:1.5}}
+.ds-df-row dt{{min-width:96px;color:#57606a;font-weight:600;flex-shrink:0}}
+.ds-df-row dd{{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}}
+.ds-subhead{{list-style:none;margin:8px 0 2px -18px;font-size:12px;font-weight:600;color:#57606a}}
 .ds-unverified{{margin-top:12px;border:1px solid #d4a72c;border-radius:8px;padding:8px 12px;background:#fffbeb}}
 .ds-unverified ul{{margin:6px 0 0;padding-left:18px}} .ds-unverified li{{margin:4px 0;font-size:12px;line-height:1.55}}
 .ds-browser-history{{margin-top:12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}
@@ -554,6 +559,16 @@ function renderEvidenceHtml(ev){{
   const sh=links?' <span class="ds-shots">'+links+'</span>':'';
   return '<div class="ds-ev"><span class="t '+esc(cls)+'">'+esc(lbl)+'</span>'+sum+sh+'</div>';
 }}
+const DECISION_FIELD_SPECS={json.dumps([[k, lbl] for k, lbl, _ in done_status_view.DECISION_FIELD_SPECS], ensure_ascii=False)};
+function renderDecisionFieldsHtml(df){{
+  if(!df||typeof df!=='object') return '';
+  const rows=[];
+  for(const [k,lbl] of DECISION_FIELD_SPECS){{
+    const val=df[k]?String(df[k]).trim():'';
+    if(val) rows.push('<div class="ds-df-row"><dt>'+esc(lbl)+'</dt><dd>'+esc(val)+'</dd></div>');
+  }}
+  return rows.length?'<dl class="ds-df">'+rows.join('')+'</dl>':'';
+}}
 function renderUnverifiedBox(unverified){{
   if(!Array.isArray(unverified)||!unverified.length) return '';
   const lis=unverified.map(u=>{{
@@ -657,12 +672,19 @@ function renderDoneStatusPanel(v){{
       }}).join('');
       const stTag=(isRes||openCh.length>1||x.category==='answered_ready'||x.category==='attention'||x.category==='linked_waiting'||x.category==='intent_mismatch')
         ?' <span class="t '+esc(x.badge_cls)+'">'+esc(x.badge_label)+'</span>':'';
+      const extraTags=(x.no_basis?' <span class="t mid">根拠なし</span>':'')+(x.likely_not_applicable?' <span class="t out">起きない見込み</span>':'');
+      const dfHtml=renderDecisionFieldsHtml(x.decision_fields);
       const body=x.display_text||stripDonePrefix(x.text);
+      const bodyHtml=dfHtml?'':' <span class="ds-body">'+esc(body)+'</span>';
       const nt=x.note?' <small>— '+esc(x.note)+'</small>':'';
       const evHtml=renderEvidenceHtml(x.evidence);
-      return '<li'+(isRes?' class="ds-resolved"':'')+'><span class="t out">'+esc(x.kind_label)+'</span>'+stTag+ht+' <span class="ds-body">'+esc(body)+'</span>'+nt+' <code class="ds-cid">'+esc(x.id)+'</code>'+evHtml+'</li>';
+      return '<li'+(isRes?' class="ds-resolved"':'')+'><span class="t out">'+esc(x.kind_label)+'</span>'+stTag+extraTags+ht+bodyHtml+nt+' <code class="ds-cid">'+esc(x.id)+'</code>'+dfHtml+evHtml+'</li>';
     }};
-    const lis=openCh.map(x=>renderLi(x,false)).concat(resolvedCh.map(x=>renderLi(x,true))).join('');
+    const normOpen=openCh.filter(x=>!x.likely_not_applicable);
+    const lnaOpen=openCh.filter(x=>x.likely_not_applicable);
+    const openLis=normOpen.map(x=>renderLi(x,false))
+      .concat(lnaOpen.length?['<li class="ds-subhead">起きない見込み（人の了承後に not_applicable で閉じる）</li>'].concat(lnaOpen.map(x=>renderLi(x,false))):[]);
+    const lis=openLis.concat(resolvedCh.map(x=>renderLi(x,true))).join('');
     const qlink='<a href="#" class="qid" data-full="'+esc(it.full_line||it.id)+'">'+esc(it.id)+'</a>';
     const sum=it.summary_short!=null?it.summary_short:shortDoneSummary(it.id,it.summary);
     const sumHtml=sum?'<span class="ds-summary">'+esc(sum)+'</span>':'';

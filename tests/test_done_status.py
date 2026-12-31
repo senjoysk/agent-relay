@@ -1272,6 +1272,168 @@ console.log(panelInner);
         self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
         self.assertEqual([(u['item_id'], u['check_id']) for u in json.loads(r_cli.stdout)], [('Q17', 'C2')])
 
+    def test_structured_decision_fields_validation_and_display(self):
+        (self.proj / 'queue.md').write_text(
+            '次の番号：Q30\n\n'
+            '## 次にやる\n'
+            '- Q20 欄付き届け出と起きない見込みと未届け\n'
+            '- Q21 古い形式の自由文届け出\n'
+            '\n## 済んだもの\n',
+            encoding='utf-8',
+        )
+
+        def run(action, *args):
+            return _run_cmd([str(BIN_DIR / 'relay-done'), action, str(self.proj), *args])
+
+        # 1) validate-decisions: 必須 6 欄がそろっていれば通過（値に／を含む長文・複数行・よりどころ：なし）
+        dec_f = self.proj / 'tmp_dec.md'
+        done_f = self.proj / 'tmp_done.md'
+        full_fields = {
+            '画面': '管理 → 取り込み → まとめて取り込む（画面なし（API／取り込み）兼用）',
+            'きっかけ': '管理者が旧CSVを選んで「取り込む」を押したとき',
+            '起きる条件': '上限16時間超えの行に0.01のような小さい人月があるとき。' + '詳細説明' * 25,
+            '決めたこと': '四捨五入で0になるときは0.01で入れる',
+            '例': '上限40時間、旧0.01 → 0.002 → 0.01（複数パターン：上限24時間、旧0.01 → 0.0033 → 0.01）',
+            'ほかの案': '0のまま入れない／誤りにする',
+            'よりどころ': 'なし',
+            '違ったら直す所': 'ImportBasis.py、R106',
+        }
+
+        def build_line(fmap):
+            return '- Q20 ' + ' ／ '.join(f'{k}：{v}' for k, v in fmap.items()) + '\n'
+
+        dec_f.write_text(build_line(full_fields), encoding='utf-8')
+        done_f.write_text('- Q20 完了\n', encoding='utf-8')
+        r_ok = _run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f), '--done', str(done_f)])
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # よりどころ：なし（作り手の案）も通る
+        f_paren = dict(full_fields, よりどころ='なし（作り手の案）')
+        dec_f.write_text(build_line(f_paren), encoding='utf-8')
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f)]).returncode, 0)
+
+        # 複数行形式でも通る
+        dec_f.write_text('\n'.join(f'{k}：{v}' for k, v in full_fields.items()) + '\n', encoding='utf-8')
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f)]).returncode, 0)
+
+        # 必須 6 欄を 1 つずつ欠落・空・「…」「同上」にしたケースすべてを拒否し、不足欄名を返す
+        required_labels = ('画面', 'きっかけ', '起きる条件', '決めたこと', '例', 'よりどころ')
+        for lbl in required_labels:
+            for bad_val in (None, '', '…', '同上'):
+                mod = dict(full_fields)
+                if bad_val is None:
+                    del mod[lbl]
+                else:
+                    mod[lbl] = bad_val
+                dec_f.write_text(build_line(mod), encoding='utf-8')
+                r_ng = _run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f)])
+                self.assertNotEqual(r_ng.returncode, 0, f'{lbl}={bad_val!r} should fail')
+                self.assertIn(lbl, r_ng.stderr)
+
+        # よりどころ以外の欄に「なし」は拒否
+        mod_ex_none = dict(full_fields, 例='なし')
+        dec_f.write_text(build_line(mod_ex_none), encoding='utf-8')
+        r_ex = _run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f)])
+        self.assertNotEqual(r_ex.returncode, 0)
+        self.assertIn('例', r_ex.stderr)
+
+        # 届け出：なし（計算・権限・データ・業務を見た）だけの区切りは通る
+        dec_f.write_text('', encoding='utf-8')
+        done_f.write_text('- Q20 完了 届け出：なし（計算・権限・データ・業務を見た）\n', encoding='utf-8')
+        self.assertEqual(
+            _run_cmd([str(BIN_DIR / 'relay-done'), 'validate-decisions', str(dec_f), '--done', str(done_f)]).returncode,
+            0,
+        )
+
+        # 2) finish-lane + record：長文（160字超え）・起きない見込み・古い自由文・未届け5欄
+        na_fields = {
+            '画面': '管理 → 取り込み',
+            'きっかけ': '管理者が一括取り込みを実行したとき',
+            '起きる条件': '今の前提では起きない：初回移行は空の環境に1回だけ行うため',
+            '決めたこと': 'すでに同じ案件がある場合は比較だけにして一覧に出さない',
+            '例': '既存案件Aがある状態でCSVにAが含まれる → 更新せず比較ログのみ',
+            'よりどころ': '#12',
+        }
+        ld20 = self._make_lane(
+            1, 'Q20', 'CONTINUE\n', done_text='- Q20 完了\n',
+            dec_text=build_line(full_fields) + build_line(na_fields),
+        )
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld20), 'continue']).returncode, 0)
+        # 意図レビュー結果（未届けの業務判断：一部欄が空 → 「差分からは不明」補完）を合成
+        fstate_p = ld20 / 'finish-state.json'
+        fstate = json.loads(fstate_p.read_text(encoding='utf-8'))
+        fstate['done_payload']['intent_review'] = {
+            'review_id': 'rev-structured-1',
+            'status': 'ok',
+            'source': 'intent_file',
+            'backend': 'codex',
+            'summary': '意図OK',
+            'findings': [
+                {
+                    'id': 'F1',
+                    'severity': 'undeclared_decision',
+                    'title': '0円の行を非表示にする',
+                    'expected': '',
+                    'actual': '集計表で0円の行を隠す',
+                    'location': 'SummaryView.py',
+                    'screen': '集計 → 月別一覧',
+                    'trigger': '月別一覧を開いたとき',
+                    'condition': '',
+                    'decision': '金額が0円の行を一覧から隠す',
+                    'example': '',
+                }
+            ],
+        }
+        fstate_p.write_text(json.dumps(fstate, ensure_ascii=False), encoding='utf-8')
+        r_rec20 = run('record', str(self.repo), str(fstate_p))
+        self.assertEqual(r_rec20.returncode, 0, r_rec20.stderr)
+
+        # Q21: 古い自由文 1 行
+        ld21 = self._make_lane(2, 'Q21', 'CONTINUE\n', done_text='- Q21 完了\n', dec_text='- Q21 旧形式の自由文による仮決め\n')
+        self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld21), 'continue']).returncode, 0)
+        self.assertEqual(run('record', str(self.repo), str(ld21 / 'finish-state.json')).returncode, 0)
+
+        # 台帳に160字超えの欄が欠損なく保存されていること
+        _, ledger, _ = dsv.load_ledger(self.proj)
+        c20_1, c20_2, c20_3 = ledger['items']['Q20']['checks']
+        self.assertEqual(c20_1['decision_fields']['condition'], full_fields['起きる条件'])
+        self.assertGreater(len(c20_1['text']), 160)
+        self.assertEqual(c20_1['decision_fields']['alternatives'], '0のまま入れない／誤りにする')
+        self.assertEqual(c20_1['decision_fields']['fix_target'], 'ImportBasis.py、R106')
+        self.assertEqual(c20_2['state'], 'open')  # 自動クローズされない
+        self.assertEqual(c20_3['decision_fields']['screen'], '集計 → 月別一覧')
+        self.assertEqual(c20_3['decision_fields']['condition'], '差分からは不明')
+        self.assertEqual(c20_3['decision_fields']['example'], '差分からは不明')
+        self.assertNotIn('decision_fields', ledger['items']['Q21']['checks'][0])
+
+        # show：欄ごとに分かれて出、[根拠なし]・[起きない見込み]・古い形式も出る
+        r_show20 = run('show', 'Q20')
+        self.assertIn('[根拠なし]', r_show20.stdout)
+        self.assertIn('[起きない見込み]', r_show20.stdout)
+        self.assertIn('    画面：管理 → 取り込み → まとめて取り込む', r_show20.stdout)
+        self.assertIn('    きっかけ：管理者が旧CSVを選んで「取り込む」を押したとき', r_show20.stdout)
+        self.assertIn('    よりどころ：なし', r_show20.stdout)
+        self.assertIn('    起きる条件：差分からは不明', r_show20.stdout)
+        self.assertIn('旧形式の自由文による仮決め', run('show', 'Q21').stdout)
+
+        # list / takeover：起きない見込みが分かれて出て、欄が1行に詰められない
+        r_list = run('list')
+        self.assertIn('起きない見込み', r_list.stdout)
+        self.assertIn('[根拠なし]', r_list.stdout)
+        r_to = run('takeover', 'Q20')
+        self.assertIn('- 起きない見込み（人の了承後に `--outcome not_applicable` で閉じる）：', r_to.stdout)
+        self.assertIn('    - 画面：管理 → 取り込み → まとめて取り込む', r_to.stdout)
+        self.assertIn('[根拠なし]', r_to.stdout)
+        self.assertIn('    - 起きる条件：差分からは不明', r_to.stdout)
+        self.assertIn('旧形式の自由文による仮決め', run('takeover', 'Q21').stdout)
+
+        # ダッシュボード HTML：欄表示・根拠なし・起きない見込み分離・古い形式すべて描画
+        html_out = dsv.html_of(dsv.build_view(self.proj))
+        self.assertIn('class="ds-df"', html_out)
+        self.assertIn('根拠なし', html_out)
+        self.assertIn('起きない見込み（人の了承後に not_applicable で閉じる）', html_out)
+        self.assertIn('旧形式の自由文による仮決め', html_out)
+
 
 if __name__ == '__main__':
     unittest.main()

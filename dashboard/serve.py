@@ -302,6 +302,11 @@ h1{{font-size:20px}} h2{{font-size:16px;margin-top:24px;border-bottom:1px solid 
 .ds-resolved{{opacity:.6}} .ds-resolved .ds-body{{text-decoration:line-through}}
 .ds-ev{{margin-top:4px;padding:4px 8px;background:#f6f8fa;border-radius:6px;font-size:12px}}
 .ds-shot-link{{margin-left:6px;color:#0969da;text-decoration:none;font-size:12px}} .ds-shot-link:hover{{text-decoration:underline}}
+.ds-df{{margin:4px 0 2px;padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12px}}
+.ds-df-row{{display:flex;gap:8px;margin:2px 0;line-height:1.5}}
+.ds-df-row dt{{min-width:96px;color:#57606a;font-weight:600;flex-shrink:0}}
+.ds-df-row dd{{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}}
+.ds-subhead{{list-style:none;margin:8px 0 2px -18px;font-size:12px;font-weight:600;color:#57606a}}
 .ds-unverified{{margin-top:12px;border:1px solid #d4a72c;border-radius:8px;padding:8px 12px;background:#fffbeb}}
 .ds-unverified ul{{margin:6px 0 0;padding-left:18px}} .ds-unverified li{{margin:4px 0;font-size:12px;line-height:1.55}}
 .ds-browser-history{{margin-top:12px;border:1px solid #d0d7de;border-radius:8px;padding:8px 12px;background:#f6f8fa}}

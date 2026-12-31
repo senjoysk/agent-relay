@@ -74,7 +74,19 @@ INTENT_REVIEW_SCHEMA: Dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "severity", "title", "expected", "actual", "location"],
+                "required": [
+                    "id",
+                    "severity",
+                    "title",
+                    "expected",
+                    "actual",
+                    "location",
+                    "screen",
+                    "trigger",
+                    "condition",
+                    "decision",
+                    "example",
+                ],
                 "properties": {
                     "id": {"type": "string", "maxLength": 24},
                     "severity": {"type": "string", "enum": ["mismatch", "missing", "unintended", "undeclared_decision", "note"]},
@@ -82,6 +94,11 @@ INTENT_REVIEW_SCHEMA: Dict[str, Any] = {
                     "expected": {"type": "string", "maxLength": 300},
                     "actual": {"type": "string", "maxLength": 300},
                     "location": {"type": "string", "maxLength": 200},
+                    "screen": {"type": "string", "maxLength": 1000},
+                    "trigger": {"type": "string", "maxLength": 1000},
+                    "condition": {"type": "string", "maxLength": 1000},
+                    "decision": {"type": "string", "maxLength": 1000},
+                    "example": {"type": "string", "maxLength": 1000},
                 },
             },
         },
@@ -888,7 +905,7 @@ def build_prompt(
             "   - `missing`：意図に明記された必須要件が実装されていない（0コミットで実装自体が無い場合を含む）。",
             "   - `unintended`：「やらないこと（非ゴール・変えてはいけない動き）」に反する変更やスコープ外の破壊的変更がある。",
             "   - 再レビューで既出の未届けと同じ判断なら言い換えでも findings[].id に既出の C番号を再利用する。別の判断には必ず新規の F番号を使う。",
-            "   - undeclared_decision：差分が新たに決めた計算・数え方、権限・通知先、値の消去・0・未入力・保存や確定条件、業務手順・状態別の扱いを1件ずつ挙げる。意図の合意・項目・回答済みの番号と回答・届け出・こちらで決めたことに同じ内容があれば除外する。色・文言・部品の作りは除く。title に判断、actual に画面と挙動、location にファイルを必ず書く。note に混ぜず、これだけなら verdict は ok。",
+            "   - undeclared_decision：差分が新たに決めた計算・数え方、権限・通知先、値の消去・0・未入力・保存や確定条件、業務手順・状態別の扱いを1件ずつ挙げる。意図の合意・項目・回答済みの番号と回答・届け出・こちらで決めたことに同じ内容があれば除外する。色・文言・部品の作りは除く。title に判断、actual に画面と挙動、location にファイルを必ず書き、さらに screen（画面）・trigger（きっかけ）・condition（起きる条件）・decision（決めたこと）・example（具体例）を埋める（差分から読み取れない欄は「差分からは不明」と書く）。undeclared_decision 以外の severity ではこれら5欄を空文字 \"\" にする。note に混ぜず、これだけなら verdict は ok。",
             "   - `note`：ズレではない軽微な補足メモ（判定を needs_fix にしない）。",
             "2. `verdict`：",
             "   - `mismatch` / `missing` / `unintended` が 1 件でもあれば `\"needs_fix\"`。",
@@ -950,7 +967,7 @@ def build_claude_aggregate_prompt(
         "1. 全チャンクの結果と変更ファイル統計を突き合わせ、重複する指摘は 1 件に統合すること。",
         "2. あるチャンクで『他ファイルにあるはずの実装が見えない』と誤って `missing` 扱いされた項目が、別チャンクの要約・結果で実装済みと確認できる場合は取り除くこと。",
         "3. 逆に、全チャンクを合わせても発行時の意図の必須要件が満たされていない場合は `missing` として報告すること。",
-        "undeclared_decision は個別のまま残し、note に混ぜない。既出の同じ判断には元の C番号を id に使う。",
+        "undeclared_decision は個別のまま残し、note に混ぜない。既出の同じ判断には元の C番号を id に使い、screen・trigger・condition・decision・example の5欄も落とさず引き継ぐ（読み取れない欄は「差分からは不明」）。",
         "4. チャンク内で確認された明確な `mismatch`・`unintended` は落とさずに引き継ぐこと。",
         "5. いずれかのチャンクが `unclear` で、統合しても判定材料が不足している場合は `verdict` を `\"unclear\"` にすること。",
         "6. `mismatch` / `missing` / `unintended` が 1 件でもあれば `\"needs_fix\"`、0 件で全要件充足を確認できたら `\"ok\"`。",
@@ -972,16 +989,21 @@ def normalize_model_result(raw_obj: Dict[str, Any], diff_truncated: bool) -> Tup
         sev = str(f.get("severity") or "note")
         if sev not in ("mismatch", "missing", "unintended", "undeclared_decision", "note"):
             sev = "note"
-        clean_findings.append(
-            {
-                "id": sanitize_text(f.get("id") or f"F{idx}", 24) or f"F{idx}",
-                "severity": sev,
-                "title": sanitize_text(f.get("title") or "", 120),
-                "expected": sanitize_text(f.get("expected") or "", 300),
-                "actual": sanitize_text(f.get("actual") or "", 300),
-                "location": sanitize_text(f.get("location") or "", 200),
-            }
-        )
+        entry = {
+            "id": sanitize_text(f.get("id") or f"F{idx}", 24) or f"F{idx}",
+            "severity": sev,
+            "title": sanitize_text(f.get("title") or "", 120),
+            "expected": sanitize_text(f.get("expected") or "", 300),
+            "actual": sanitize_text(f.get("actual") or "", 300),
+            "location": sanitize_text(f.get("location") or "", 200),
+        }
+        if sev == "undeclared_decision":
+            for fk in ("screen", "trigger", "condition", "decision", "example"):
+                entry[fk] = sanitize_text(f.get(fk) or "", 1000) or "差分からは不明"
+        else:
+            for fk in ("screen", "trigger", "condition", "decision", "example"):
+                entry[fk] = ""
+        clean_findings.append(entry)
 
     major = [f for f in clean_findings if f["severity"] in ("mismatch", "missing", "unintended")]
     if major and verdict == "ok":
@@ -998,6 +1020,11 @@ def normalize_model_result(raw_obj: Dict[str, Any], diff_truncated: bool) -> Tup
                 "expected": "発行時の意図どおりの実装",
                 "actual": sanitize_text(summary or "詳細はレビュー要約を参照", 300),
                 "location": "",
+                "screen": "",
+                "trigger": "",
+                "condition": "",
+                "decision": "",
+                "example": "",
             },
         )
     if diff_truncated and verdict == "ok":

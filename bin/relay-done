@@ -294,8 +294,13 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
                 seq += 1
     if rec.get('decision_tracking'):
         known = {c.get('fingerprint') for c in checks}
-        reported = {c.get('text', '').lstrip('- ') for c in checks
-                    if c['kind'] == 'provisional_decision' and c.get('completion_id') == completion_id}
+        reported = set()
+        for c in checks:
+            if c['kind'] == 'provisional_decision' and c.get('completion_id') == completion_id:
+                reported.add(c.get('text', '').lstrip('- '))
+                df_c = c.get('decision_fields')
+                if isinstance(df_c, dict) and df_c.get('decision'):
+                    reported.add(df_c['decision'])
         previous = {c['id']: c for c in checks if c['kind'] == 'undeclared_decision'
                     and c.get('completion_id') == completion_id}
         for f in review_obj.get('findings') or []:
@@ -304,9 +309,20 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
             title = dsv.clean_text(f.get('title'), 120)
             actual = dsv.clean_text(f.get('actual'), 300)
             location = dsv.clean_text(f.get('location'), 200)
+            ud_keys = ('screen', 'trigger', 'condition', 'decision', 'example')
+            has_structured = any(k in f for k in ud_keys)
+            df_ud = None
+            if has_structured:
+                df_ud = {
+                    k: (dsv.clean_text(f.get(k) or '', dsv.DECISION_FIELD_MAX_LEN) or '差分からは不明')
+                    for k in ud_keys
+                }
+                if location:
+                    df_ud['fix_target'] = location
             text = f'{title} ／ {actual} ／ {location}'
             fp = f'undeclared_decision:{completion_id}:{_sha16(text)}'
-            if fp in known or title in reported or actual in reported:
+            dec_val = (df_ud or {}).get('decision', '')
+            if fp in known or title in reported or actual in reported or (dec_val and dec_val in reported):
                 continue
             known.add(fp)
             # 再レビューで既存番号を明示した場合だけ同一判断として扱う。
@@ -315,11 +331,16 @@ def _apply_intent_review_checks(rec, completion_id, review_obj, new_gen, now_str
             if prior:
                 if prior['state'] == 'open' and not prior.get('human_answer'):
                     prior.update(text=text, fingerprint=fp, source=src)
+                    if df_ud is not None:
+                        prior['decision_fields'] = df_ud
                 continue
-            checks.append(dict(id=f'C{seq}', fingerprint=fp, completion_id=completion_id,
-                               kind='undeclared_decision', source=src, hearing_ids=[], text=text,
-                               state='open', linked_item=None, note='', created_at=now_str,
-                               resolved_at=None, resolved_by=None))
+            new_c = dict(id=f'C{seq}', fingerprint=fp, completion_id=completion_id,
+                         kind='undeclared_decision', source=src, hearing_ids=[], text=text,
+                         state='open', linked_item=None, note='', created_at=now_str,
+                         resolved_at=None, resolved_by=None)
+            if df_ud is not None:
+                new_c['decision_fields'] = df_ud
+            checks.append(new_c)
             seq += 1
     rec['next_check_seq'] = seq
 
@@ -542,22 +563,31 @@ def _detect_checks(relay_dir, repo, payload, provisional_diff_paths='', check_su
 
     # 1. 仮決め（主ソース：decisions.md）
     for raw in payload.get('decisions') or []:
-        line = dsv.clean_text(raw)
+        line = dsv.clean_text(raw, dsv.DECISION_TEXT_MAX_LEN)
         if not line:
             continue
         hids = _extract_hearing_ids(line)
         decision_hids.update(hids)
-        detected.append({
+        fields, has_labels = dsv.parse_decision_entry(raw)
+        entry = {
             'fingerprint': f'decision:{_sha16(line)}',
             'kind': 'provisional_decision',
             'source': 'decisions.md',
             'hearing_ids': hids,
             'text': line,
-        })
+        }
+        if has_labels and fields:
+            entry['decision_fields'] = fields
+        detected.append(entry)
 
-    known = {c['text'].lstrip('- ') for c in detected}
+    known = set()
+    for c in detected:
+        known.add(c['text'].lstrip('- '))
+        df_c = c.get('decision_fields')
+        if isinstance(df_c, dict) and df_c.get('decision'):
+            known.add(df_c['decision'])
     for body in author_decisions(payload.get('intent_snapshot') or ''):
-        line = dsv.clean_text(body)
+        line = dsv.clean_text(body, dsv.DECISION_TEXT_MAX_LEN)
         if line and line not in known:
             known.add(line)
             detected.append(dict(fingerprint=f'author:{_sha16(line)}', kind='provisional_decision',
@@ -807,26 +837,32 @@ def cmd_record(args):
     content_hash = str(payload.get('content_hash') or '').strip() or None
     ir_obj = payload.get('intent_review') if isinstance(payload.get('intent_review'), dict) else None
 
+    def _make_check(seq_num, d):
+        obj = {
+            'id': f'C{seq_num}',
+            'fingerprint': d['fingerprint'],
+            'completion_id': completion_id,
+            'kind': d['kind'],
+            'source': d['source'],
+            'hearing_ids': d['hearing_ids'],
+            'text': d['text'],
+            'state': 'open',
+            'linked_item': None,
+            'note': '',
+            'created_at': now_str,
+            'resolved_at': None,
+            'resolved_by': None,
+        }
+        if d.get('decision_fields'):
+            obj['decision_fields'] = d['decision_fields']
+        return obj
+
     apply_ir = False
     if existing is None:
         checks = []
         seq = 1
         for d in detected:
-            checks.append({
-                'id': f'C{seq}',
-                'fingerprint': d['fingerprint'],
-                'completion_id': completion_id,
-                'kind': d['kind'],
-                'source': d['source'],
-                'hearing_ids': d['hearing_ids'],
-                'text': d['text'],
-                'state': 'open',
-                'linked_item': None,
-                'note': '',
-                'created_at': now_str,
-                'resolved_at': None,
-                'resolved_by': None,
-            })
+            checks.append(_make_check(seq, d))
             seq += 1
         items[qid] = {
             'origin': 'finish',
@@ -856,21 +892,7 @@ def cmd_record(args):
             for d in detected:
                 if d['fingerprint'] in known_fps:
                     continue
-                checks.append({
-                    'id': f'C{seq}',
-                    'fingerprint': d['fingerprint'],
-                    'completion_id': completion_id,
-                    'kind': d['kind'],
-                    'source': d['source'],
-                    'hearing_ids': d['hearing_ids'],
-                    'text': d['text'],
-                    'state': 'open',
-                    'linked_item': None,
-                    'note': '',
-                    'created_at': now_str,
-                    'resolved_at': None,
-                    'resolved_by': None,
-                })
+                checks.append(_make_check(seq, d))
                 seq += 1
                 known_fps.add(d['fingerprint'])
             # A-05 巻き戻し防止：既に intent_review（review_generation >= 1）があれば絶対に上書きしない
@@ -893,21 +915,7 @@ def cmd_record(args):
             for d in detected:
                 if d['fingerprint'] in added_this_event:
                     continue
-                checks.append({
-                    'id': f'C{seq}',
-                    'fingerprint': d['fingerprint'],
-                    'completion_id': completion_id,
-                    'kind': d['kind'],
-                    'source': d['source'],
-                    'hearing_ids': d['hearing_ids'],
-                    'text': d['text'],
-                    'state': 'open',
-                    'linked_item': None,
-                    'note': '',
-                    'created_at': now_str,
-                    'resolved_at': None,
-                    'resolved_by': None,
-                })
+                checks.append(_make_check(seq, d))
                 seq += 1
                 added_this_event.add(d['fingerprint'])
             apply_ir = ir_obj is not None
@@ -1036,13 +1044,27 @@ def cmd_list(args):
         req = it.get('requester')
         req_tag = f" [依頼主:{req['tool']}:{req['short_id']}]" if isinstance(req, dict) else ''
         print(f"{it['id']} [{st_label}]{ir_tag}{req_tag}（残 {it['open_count']}/{it['total_checks']}） {it['summary']}")
-        for c in it['checks']:
-            if not args.all and c['state'] == 'resolved':
-                continue
+        visible_checks = [c for c in it['checks'] if args.all or c['state'] != 'resolved']
+        normal_checks = [c for c in visible_checks if c['state'] == 'resolved' or not c.get('likely_not_applicable')]
+        likely_na_checks = [c for c in visible_checks if c['state'] != 'resolved' and c.get('likely_not_applicable')]
+
+        def _print_list_check(c):
             h_desc = ''
             if c['hearings']:
                 h_desc = ' [' + ', '.join(f"#{h['number']}:{h['raw_state']}" for h in c['hearings']) + ']'
-            print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}{h_desc} {c['display_text']}")
+            extra = ''
+            if c.get('no_basis'):
+                extra += ' [根拠なし]'
+            if c.get('likely_not_applicable'):
+                extra += ' [起きない見込み]'
+            print(f"  - {c['id']} [{c['kind_label']}] {c['badge_label']}{extra}{h_desc} {c['display_text']}")
+
+        for c in normal_checks:
+            _print_list_check(c)
+        if likely_na_checks:
+            print('  [起きない見込み（人の了承後に --outcome not_applicable で閉じる）]')
+            for c in likely_na_checks:
+                _print_list_check(c)
         if args.all:
             for t in it.get('tasks') or []:
                 print(f"  - {t['id']} [{t['kind_label']}] {t['badge_label']} {t['text']}")
@@ -1117,8 +1139,17 @@ def cmd_show(args):
         badge = c['badge_label']
         if c.get('outcome') == 'unverified' and c.get('verify_when'):
             badge = f"未確認のまま進行（確かめる時期：{c['verify_when']}）"
-        print(f"  - {c['id']} [{c['kind_label']}] {badge}（source={c['source']}）")
-        print(f"    内容：{c['display_text']}")
+        extra = ''
+        if c.get('no_basis'):
+            extra += ' [根拠なし]'
+        if c.get('likely_not_applicable'):
+            extra += ' [起きない見込み]'
+        print(f"  - {c['id']} [{c['kind_label']}] {badge}{extra}（source={c['source']}）")
+        if c.get('decision_fields'):
+            for fline in dsv.format_decision_fields_lines(c['decision_fields'], indent='    '):
+                print(fline)
+        else:
+            print(f"    内容：{c['display_text']}")
         if c.get('human_answer'):
             oc = c.get('outcome') or ''
             tag = f"{oc} {c['cause']}" if oc == 'changed' and c.get('cause') else oc
@@ -1990,6 +2021,9 @@ def cmd_takeover(args):
                 'state': c['state'],
                 'badge_label': c['badge_label'],
                 'display_text': c['display_text'],
+                'decision_fields': c.get('decision_fields'),
+                'no_basis': bool(c.get('no_basis')),
+                'likely_not_applicable': bool(c.get('likely_not_applicable')),
                 'linked_item': c.get('linked_item'),
                 'linked_target_state': c.get('linked_target_state'),
                 'hearings': c.get('hearings') or [],
@@ -2105,9 +2139,20 @@ def cmd_takeover(args):
         if item['intent_markdown']:
             lines.extend(['- 意図メモ（intents/Qnn.md）：', '```markdown', item['intent_markdown'], '```'])
         if item['open_checks']:
-            lines.append('- 未解消チェック：')
-            for c in item['open_checks']:
-                lines.append(f'  - `{c["id"]}` [{c["kind_label"]}/{c["badge_label"]}] {c["display_text"]}')
+            normal_open = [c for c in item['open_checks'] if not c.get('likely_not_applicable')]
+            likely_na_open = [c for c in item['open_checks'] if c.get('likely_not_applicable')]
+
+            def _append_takeover_check(c):
+                tags = []
+                if c.get('no_basis'):
+                    tags.append('[根拠なし]')
+                tag_s = (' ' + ' '.join(tags)) if tags else ''
+                if c.get('decision_fields'):
+                    lines.append(f'  - `{c["id"]}` [{c["kind_label"]}/{c["badge_label"]}]{tag_s}')
+                    for fline in dsv.format_decision_fields_lines(c['decision_fields'], indent='    - '):
+                        lines.append(fline)
+                else:
+                    lines.append(f'  - `{c["id"]}` [{c["kind_label"]}/{c["badge_label"]}]{tag_s} {c["display_text"]}')
                 for h in c.get('hearings') or []:
                     q_txt = f'：{h["question"]}' if h.get('question') else ''
                     lines.append(f'    - ヒアリング #{h["number"]}（{h["raw_state"]}）{q_txt}')
@@ -2119,6 +2164,15 @@ def cmd_takeover(args):
                             lines.append(f'      - 指摘 [{f.get("severity")}] {f.get("title")}（再現：{f.get("repro") or "-"}）')
                     if bc.get('screenshot_paths'):
                         lines.append(f'    - 証跡スクショ（Read 可）：{", ".join(bc["screenshot_paths"])}')
+
+            if normal_open:
+                lines.append('- 未解消チェック：')
+                for c in normal_open:
+                    _append_takeover_check(c)
+            if likely_na_open:
+                lines.append('- 起きない見込み（人の了承後に `--outcome not_applicable` で閉じる）：')
+                for c in likely_na_open:
+                    _append_takeover_check(c)
         if item.get('unverified_checks'):
             lines.append('- 未確認のまま進行：')
             for c in item['unverified_checks']:
@@ -2499,6 +2553,28 @@ def cmd_refresh_cache(args):
     return 0
 
 
+def cmd_validate_decisions(args):
+    """decisions.md（または done.md の届け出：なし）が必須 6 欄を満たすか検査する。"""
+    dec_path = Path(args.decisions)
+    raw_dec = dec_path.read_text(encoding='utf-8') if dec_path.is_file() else ''
+    entries = dsv.split_decision_entries(raw_dec)
+    if entries:
+        ok, _, errors = dsv.validate_decisions_text(raw_dec)
+        if ok:
+            return 0
+        for e in errors:
+            print(e, file=sys.stderr)
+        return 1
+    if args.done:
+        done_path = Path(args.done)
+        raw_done = done_path.read_text(encoding='utf-8') if done_path.is_file() else ''
+        first_line = next((l for l in raw_done.splitlines() if l.strip()), '')
+        if dsv.DECISION_DECLARATION_NONE_MARK in first_line:
+            return 0
+    print('届け出がありません（decisions.md に欄形式で書くか、done.md の完了行に「届け出：なし（計算・権限・データ・業務を見た）」を記してください）', file=sys.stderr)
+    return 1
+
+
 def build_parser(command=None):
     p = argparse.ArgumentParser(description='agent-relay 完了ステータス台帳 CLI')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -2642,6 +2718,11 @@ def build_parser(command=None):
     prc.add_argument('repo')
     prc.add_argument('--json', action='store_true')
     prc.set_defaults(func=cmd_refresh_cache)
+
+    pvd = sub.add_parser('validate-decisions')
+    pvd.add_argument('decisions')
+    pvd.add_argument('--done', default='')
+    pvd.set_defaults(func=cmd_validate_decisions)
 
     if command in ('resolve', 'link'):
         return sub.choices[command]

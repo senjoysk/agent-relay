@@ -70,8 +70,13 @@ def _write_executable(path, content):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _fill_finding_defaults(findings):
+    base = {"screen": "", "trigger": "", "condition": "", "decision": "", "example": ""}
+    return [{**base, **f} if isinstance(f, dict) else f for f in (findings or [])]
+
+
 def _make_mock_codex(bin_dir, verdict="ok", findings=None, summary="問題なし", missing_flag=False, capture=False):
-    findings = findings or []
+    findings = _fill_finding_defaults(findings)
     p = bin_dir / "mock-codex"
     help_flags = (
         "--ignore-user-config --ignore-rules --skip-git-repo-check "
@@ -109,7 +114,7 @@ if out_path is not None:
 
 
 def _make_mock_claude(bin_dir, verdict="ok", findings=None, summary="Claude OK", record_args_file=None, try_read_repo=None):
-    findings = findings or []
+    findings = _fill_finding_defaults(findings)
     p = bin_dir / "mock-claude"
     help_flags = (
         "--safe-mode --restricted --tools --strict-mcp-config --mcp-config "
@@ -356,7 +361,11 @@ class TestIntentReviewStep2A(unittest.TestCase):
         self.assertNotIn("回答済 #5 ", prompt)
         self.assertLess(len(prompt), 10000)
         result = json.loads(out.read_text())
-        self.assertEqual(result["findings"][0]["severity"], "undeclared_decision")
+        f0 = result["findings"][0]
+        self.assertEqual(f0["severity"], "undeclared_decision")
+        self.assertIn("差分からは不明", prompt)
+        for fk in ("screen", "trigger", "condition", "decision", "example"):
+            self.assertEqual(f0[fk], "差分からは不明")
 
     def test_relay_intent_review_codex_and_claude_boundaries(self):
         bin_dir = self.tmp / "bin"
@@ -817,6 +826,7 @@ if "## 各チャンクの個別レビュー結果" in prompt:
         "findings": [{{
             "id": "F1", "severity": "mismatch", "title": "仕様ズレ確認",
             "expected": "v2", "actual": "v1", "location": "part1.txt:1",
+            "screen": "", "trigger": "", "condition": "", "decision": "", "example": "",
         }}],
     }}
 elif "チャンク 1/" in prompt:
@@ -827,6 +837,7 @@ elif "チャンク 1/" in prompt:
         "findings": [{{
             "id": "F1", "severity": "mismatch", "title": "part1 仕様ズレ",
             "expected": "v2", "actual": "v1", "location": "part1.txt:1",
+            "screen": "", "trigger": "", "condition": "", "decision": "", "example": "",
         }}],
     }}
 else:

@@ -25,6 +25,33 @@ REQUESTER_SESSION_RE = re.compile(r'^[A-Za-z0-9._:@/\-]{1,128}$')
 HUMAN_KINDS = ('provisional_decision', 'hearing_added', 'undeclared_decision')
 OUTCOMES = ('kept', 'changed', 'not_applicable', 'unverified')
 RESOLVE_OUTCOMES = ('kept', 'not_applicable', 'unverified')
+DECISION_FIELD_SPECS = (
+    ('screen', '画面', True),
+    ('trigger', 'きっかけ', True),
+    ('condition', '起きる条件', True),
+    ('decision', '決めたこと', True),
+    ('example', '例', True),
+    ('alternatives', 'ほかの案', False),
+    ('basis', 'よりどころ', True),
+    ('fix_target', '違ったら直す所', False),
+)
+DECISION_FIELD_KEYS = tuple(k for k, _, _ in DECISION_FIELD_SPECS)
+DECISION_REQUIRED_KEYS = tuple(k for k, _, req in DECISION_FIELD_SPECS if req)
+DECISION_LABEL_TO_KEY = {lbl: k for k, lbl, _ in DECISION_FIELD_SPECS}
+DECISION_KEY_TO_LABEL = {k: lbl for k, lbl, _ in DECISION_FIELD_SPECS}
+DECISION_FIELD_MAX_LEN = 2000
+DECISION_TEXT_MAX_LEN = 4000
+LIKELY_NOT_APPLICABLE_PHRASE = '今の前提では起きない'
+DECISION_DECLARATION_NONE_MARK = '届け出：なし（計算・権限・データ・業務を見た）'
+_DECISION_LABEL_ALT = '|'.join(re.escape(lbl) for _, lbl, _ in DECISION_FIELD_SPECS)
+_DECISION_LABEL_RE = re.compile(rf'(?:(?<=^)|(?<=[\s／/|]))({_DECISION_LABEL_ALT})\s*[:：]')
+_DECISION_LINE_START_LABEL_RE = re.compile(rf'^\s*({_DECISION_LABEL_ALT})\s*[:：]')
+_DECISION_EMPTY_TOKENS = frozenset({
+    '', '…', '...', '⋯', '・・・', '···', '-', '--', '---', '—', '―', '–', 'ー',
+    '同上', '同左', '上記', '同前', '省略', '記載なし', '未記入', 'n/a', 'na', 'tbd', 'todo',
+})
+_DECISION_NONE_TOKENS = frozenset({'なし', '無し', '特になし', 'とくになし', 'none'})
+_NO_BASIS_RE = re.compile(r'^なし(?:$|[（(：:\s。、])')
 AUTHOR_ERROR_CAUSES = (
     '未決定を手本にした',
     '決まっている手本を探さなかった',
@@ -100,6 +127,101 @@ def clean_text(text, max_len=TEXT_MAX_LEN):
     if len(s) > max_len:
         s = s[:max_len - 1] + '…'
     return s
+
+
+def split_decision_entries(raw_text):
+    """decisions.md の本文を 1 件ごとのテキストに分割する（1件1行・複数行ブロック両対応）。"""
+    entries = []
+    for raw in str(raw_text or '').splitlines():
+        line = raw.strip()
+        if not line or re.match(r'^#{1,6}\s', line):
+            continue
+        is_bullet = bool(re.match(r'^(?:[-*+]|\d+[.)])\s+', line))
+        m_start = _DECISION_LINE_START_LABEL_RE.match(line)
+        if entries and not is_bullet and m_start and m_start.group(1) != '画面':
+            entries[-1] = entries[-1] + '\n' + line
+        else:
+            entries.append(line)
+    return entries
+
+
+def parse_decision_entry(raw_text):
+    """1 件の届け出から欄ラベル（画面・きっかけ…）を切り出して (fields_dict, has_labels) を返す。"""
+    src = str(raw_text or '')
+    matches = list(_DECISION_LABEL_RE.finditer(src))
+    if not matches:
+        return {}, False
+    fields = {}
+    for idx, m in enumerate(matches):
+        key = DECISION_LABEL_TO_KEY[m.group(1)]
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
+        chunk = src[start:end]
+        chunk = re.sub(r'\s*[／|]\s*$', '', chunk)
+        val = clean_text(chunk, DECISION_FIELD_MAX_LEN)
+        if key not in fields or val:
+            fields[key] = val
+    return fields, True
+
+
+def is_empty_decision_value(val, allow_none=False):
+    """欄の値が空・プレースホルダ（…・同上 等）だけかを判定する。"""
+    s = clean_text(val or '', DECISION_FIELD_MAX_LEN).strip()
+    if not s:
+        return True
+    stripped = s.strip('（）()[]【】「」『』"\' ')
+    low = stripped.lower()
+    if low in _DECISION_EMPTY_TOKENS:
+        return True
+    if not allow_none and low in _DECISION_NONE_TOKENS:
+        return True
+    return False
+
+
+def validate_decisions_text(raw_text):
+    """decisions.md 全文の必須 6 欄を検査し (ok, entries, errors) を返す。"""
+    raw_entries = split_decision_entries(raw_text)
+    if not raw_entries:
+        return False, [], ['届け出がありません']
+    parsed = []
+    errors = []
+    for idx, entry in enumerate(raw_entries, 1):
+        fields, _ = parse_decision_entry(entry)
+        missing = []
+        for key, label, required in DECISION_FIELD_SPECS:
+            if not required:
+                continue
+            if is_empty_decision_value(fields.get(key, ''), allow_none=(key == 'basis')):
+                missing.append(label)
+        if missing:
+            errors.append(f'{idx}件目：不足または空の欄 → {"・".join(missing)}')
+        parsed.append(fields)
+    return (len(errors) == 0), parsed, errors
+
+
+def is_no_basis_decision(fields):
+    if not isinstance(fields, dict):
+        return False
+    basis = str(fields.get('basis') or '').strip()
+    return bool(_NO_BASIS_RE.match(basis))
+
+
+def is_likely_not_applicable_decision(fields):
+    if not isinstance(fields, dict):
+        return False
+    cond = str(fields.get('condition') or '')
+    return LIKELY_NOT_APPLICABLE_PHRASE in cond
+
+
+def format_decision_fields_lines(fields, indent='    '):
+    if not isinstance(fields, dict):
+        return []
+    lines = []
+    for key, label, _ in DECISION_FIELD_SPECS:
+        val = str(fields.get(key) or '').strip()
+        if val:
+            lines.append(f'{indent}{label}：{val}')
+    return lines
 
 
 def compute_scenario_hash(
@@ -323,6 +445,11 @@ def _validate_check(c):
         hist = c.get('answer_history')
         if not isinstance(hist, list) or not all(_validate_answer_entry(h) for h in hist):
             return False
+    if 'decision_fields' in c and c['decision_fields'] is not None:
+        df = c['decision_fields']
+        if (not isinstance(df, dict)
+                or any(k not in DECISION_FIELD_KEYS or not isinstance(v, str) for k, v in df.items())):
+            return False
     hids = c.get('hearing_ids')
     if not isinstance(hids, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in hids):
         return False
@@ -528,6 +655,24 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
             badge_cls = 'mid'
 
     raw_text = check.get('text') or ''
+    raw_df = check.get('decision_fields')
+    decision_fields = None
+    if isinstance(raw_df, dict):
+        cleaned_df = {
+            k: clean_text(raw_df[k], DECISION_FIELD_MAX_LEN)
+            for k in DECISION_FIELD_KEYS
+            if k in raw_df and isinstance(raw_df[k], str) and raw_df[k].strip()
+        }
+        if cleaned_df:
+            decision_fields = cleaned_df
+    no_basis = is_no_basis_decision(decision_fields)
+    likely_not_applicable = is_likely_not_applicable_decision(decision_fields)
+    if decision_fields and decision_fields.get('decision'):
+        disp_text = decision_fields['decision']
+    elif eff_kind in ('undeclared_decision', 'provisional_decision'):
+        disp_text = raw_text
+    else:
+        disp_text = display_check_text(raw_text)
     raw_ev = check.get('evidence')
     evidence = None
     if isinstance(raw_ev, dict):
@@ -562,7 +707,10 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
         'badge_label': badge_label,
         'badge_cls': badge_cls,
         'text': raw_text,
-        'display_text': raw_text if eff_kind == 'undeclared_decision' else display_check_text(raw_text),
+        'display_text': disp_text,
+        'decision_fields': decision_fields,
+        'no_basis': no_basis,
+        'likely_not_applicable': likely_not_applicable,
         'human_answer': check.get('human_answer', ''),
         'outcome': check.get('outcome', ''),
         'cause': check.get('cause', ''),
@@ -1187,6 +1335,20 @@ def _render_evidence_html(ev, evidence_url_prefix=''):
     return f'<div class="ds-ev"><span class="t {e(b_cls)}">{e(b_lbl)}</span>{summary_s}{shots_s}</div>'
 
 
+def _render_decision_fields_html(df):
+    if not isinstance(df, dict):
+        return ''
+    e = html.escape
+    rows = []
+    for key, label, _ in DECISION_FIELD_SPECS:
+        val = str(df.get(key) or '').strip()
+        if val:
+            rows.append(f'<div class="ds-df-row"><dt>{e(label)}</dt><dd>{e(val)}</dd></div>')
+    if not rows:
+        return ''
+    return f'<dl class="ds-df">{"".join(rows)}</dl>'
+
+
 def _render_unverified_box(unverified):
     if not unverified:
         return ''
@@ -1311,18 +1473,29 @@ def html_of(view, evidence_url_prefix=''):
             state_tag = ''
             if resolved or len(open_checks) > 1 or c['category'] in ('answered_ready', 'attention', 'linked_waiting', 'intent_mismatch'):
                 state_tag = f' <span class="t {e(c["badge_cls"])}">{e(c["badge_label"])}</span>'
+            extra_tags = ''
+            if c.get('no_basis'):
+                extra_tags += ' <span class="t mid">根拠なし</span>'
+            if c.get('likely_not_applicable'):
+                extra_tags += ' <span class="t out">起きない見込み</span>'
+            df_html = _render_decision_fields_html(c.get('decision_fields'))
             body = c.get('display_text') or display_check_text(c.get('text') or '')
+            body_html = '' if df_html else f' <span class="ds-body">{e(body)}</span>'
             note_part = f' <small>— {e(c["note"])}</small>' if c.get('note') else ''
             ev_part = _render_evidence_html(c.get('evidence'), evidence_url_prefix=evidence_url_prefix)
             cls_attr = ' class="ds-resolved"' if resolved else ''
             return (
                 f'<li{cls_attr}><span class="t out">{e(c["kind_label"])}</span>'
-                f'{state_tag}{h_tags} '
-                f'<span class="ds-body">{e(body)}</span>{note_part} '
-                f'<code class="ds-cid">{e(c["id"])}</code>{ev_part}</li>'
+                f'{state_tag}{extra_tags}{h_tags}{body_html}{note_part} '
+                f'<code class="ds-cid">{e(c["id"])}</code>{df_html}{ev_part}</li>'
             )
 
-        check_lis = [render_check_li(c, False) for c in open_checks]
+        normal_open = [c for c in open_checks if not c.get('likely_not_applicable')]
+        likely_na_open = [c for c in open_checks if c.get('likely_not_applicable')]
+        check_lis = [render_check_li(c, False) for c in normal_open]
+        if likely_na_open:
+            check_lis.append('<li class="ds-subhead">起きない見込み（人の了承後に not_applicable で閉じる）</li>')
+            check_lis.extend(render_check_li(c, False) for c in likely_na_open)
         check_lis.extend(render_check_li(c, True) for c in resolved_checks)
         qid_html = queue_view.render_qid_link(qid, full)
         summary_short = it.get('summary_short') or display_summary(qid, it.get('summary') or '')

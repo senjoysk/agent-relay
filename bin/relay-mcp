@@ -67,6 +67,7 @@ PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
     - その場面は起きないので判断しない → `relay_done_resolve` で `outcome="not_applicable"` と `reason`（起きない理由）を指定
     - 中身を確かめないまま作り手の案で進める → `relay_done_resolve` で `outcome="unverified"` と `verify_when`（いつ・何で確かめるか）を指定（完了は止めず、`relay_done_list(unverified=True)` で後から見つけて C番号指定で付け直せる）
   - 人に聞く前に監督が前提上起きるか確かめ、起きない候補は理由を添えてまとめて確認する。`unverified` になりそうなものは確認時期の案も添えて確認する。
+  - 届け出を人に渡すときは欄（画面・きっかけ・起きる条件・決めたこと・例・よりどころ等）をそのまま見せ、1行に縮めない（多ければ1回に出す件数を減らす）。「画面」「きっかけ」を監督自身が1文で言えないものは人に聞く前に調べ、コード内の呼び名は使わない。
 """
 
 TOOL_DEFS: List[Dict[str, Any]] = [

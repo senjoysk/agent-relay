@@ -332,6 +332,75 @@ class RelayMcpAndTakeoverTests(unittest.TestCase):
         self.assertEqual(by_cid["C5"]["outcome"], "changed")
         self.assertEqual(by_cid["C5"]["answer_history"][0]["verify_when"], "結合テスト時")
 
+    def test_mcp_takeover_displays_structured_decision_fields(self):
+        path = self.proj / "done-status.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        base_c = dict(ledger["items"]["Q10"]["checks"][0])
+        ledger["items"]["Q10"]["checks"].extend([
+            dict(
+                base_c,
+                id="C3",
+                kind="provisional_decision",
+                source="decisions.md",
+                fingerprint="fp_struct_1",
+                text="決めたことA",
+                decision_fields={
+                    "screen": "管理 → 取り込み",
+                    "trigger": "取り込むを押したとき",
+                    "condition": "上限超えのとき",
+                    "decision": "最小値0.01で入れる",
+                    "example": "40時間・0.01 → 0.01",
+                    "basis": "なし",
+                },
+            ),
+            dict(
+                base_c,
+                id="C4",
+                kind="provisional_decision",
+                source="decisions.md",
+                fingerprint="fp_struct_2",
+                text="決めたことB",
+                decision_fields={
+                    "screen": "管理 → 取り込み",
+                    "trigger": "取り込むを押したとき",
+                    "condition": "今の前提では起きない：空環境に1回だけのため",
+                    "decision": "既存案件は比較のみ",
+                    "example": "既存Aあり → 更新しない",
+                    "basis": "#10",
+                },
+            ),
+        ])
+        ledger["items"]["Q10"]["next_check_seq"] = 5
+        path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        replies = self._run_mcp_session([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "relay_takeover", "arguments": {"project": "demo", "item": "Q10", "format": "markdown"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "relay_takeover", "arguments": {"project": "demo", "item": "Q10", "format": "json"}},
+            },
+        ])
+        md_text = replies[0]["result"]["content"][0]["text"]
+        self.assertFalse(replies[0]["result"]["isError"], md_text)
+        self.assertIn("    - 画面：管理 → 取り込み", md_text)
+        self.assertIn("    - よりどころ：なし", md_text)
+        self.assertIn("[根拠なし]", md_text)
+        self.assertIn("- 起きない見込み（人の了承後に `--outcome not_applicable` で閉じる）：", md_text)
+
+        js = json.loads(replies[1]["result"]["content"][0]["text"])
+        by_cid = {c["id"]: c for c in js["items"][0]["open_checks"]}
+        self.assertTrue(by_cid["C3"]["no_basis"])
+        self.assertFalse(by_cid["C3"]["likely_not_applicable"])
+        self.assertEqual(by_cid["C3"]["decision_fields"]["screen"], "管理 → 取り込み")
+        self.assertTrue(by_cid["C4"]["likely_not_applicable"])
+
     def test_requester_inference_and_mcp_isolation(self):
         claude = {"CLAUDE_CODE_SESSION_ID": "demo-1"}
         codex = {"CODEX_THREAD_ID": "demo-2"}

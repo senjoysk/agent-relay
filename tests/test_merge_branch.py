@@ -98,10 +98,17 @@ if "--resume" in args:
     item = args[args.index("--resume")+1].split("-")[1]
     assert not (sync.parent / "repo" / (item + ".txt")).exists()
     lane = pathlib.Path((sync / ("started_" + item)).read_text())
+    p_text = args[args.index("-p") + 1]
+    (sync / f"resume_prompt_{item}.txt").write_text(p_text, encoding="utf-8")
     if item == "Q01":
-        (lane / "decisions.md").write_text("未入力はゼロとする")
+        (lane / "decisions.md").write_text(
+            "- Q01 画面：管理 → 取り込み ／ きっかけ：管理者がCSVを選んで取り込むを押したとき"
+            " ／ 起きる条件：未入力の行があるとき ／ 決めたこと：未入力はゼロで入れる"
+            " ／ 例：空欄の行 → 0.00 ／ ほかの案：エラーにする／空のままにする ／ よりどころ：なし ／ 違ったら直す所：Import.py\\n",
+            encoding="utf-8",
+        )
     else:
-        (lane / "done.md").write_text("- Q02 完了 届け出：なし（計算・権限・データ・業務を見た）")
+        (lane / "done.md").write_text("- Q02 完了 届け出：なし（計算・権限・データ・業務を見た）", encoding="utf-8")
     sys.exit(0)
 """
         self.stub.write_text(STUB_CLAUDE.replace("lane_dir =", resume + "lane_dir =")
@@ -111,9 +118,40 @@ if "--resume" in args:
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("業務の前提\ninit", (self.sync / "prompt_Q01.txt").read_text())
         items = json.loads((self.d / "done-status.json").read_text())["items"]
-        self.assertEqual(items["Q01"]["checks"][0]["kind"], "provisional_decision")
+        c0 = items["Q01"]["checks"][0]
+        self.assertEqual(c0["kind"], "provisional_decision")
+        self.assertEqual(c0["decision_fields"]["screen"], "管理 → 取り込み")
+        self.assertEqual(c0["decision_fields"]["alternatives"], "エラーにする／空のままにする")
+        self.assertEqual(c0["decision_fields"]["basis"], "なし")
         self.assertEqual(items["Q02"]["checks"], [])
         self.assertIn("届け出：なし", items["Q02"]["summary"])
+
+    def test_incomplete_decision_fields_returns_missing_names_and_holds(self):
+        self.write_project('LANES=1\nREQUIRE_DECISION_DECLARATION=1\n', todo=("Q01 甲",))
+        stub_patch = """
+if "--resume" in args:
+    sync = pathlib.Path(os.environ["TEST_SYNC_DIR"])
+    p_text = args[args.index("-p") + 1]
+    (sync / "resume_missing.txt").write_text(p_text, encoding="utf-8")
+    sys.exit(0)
+"""
+        first_write = (
+            '(lane_dir / "decisions.md").write_text('
+            '"- Q01 決めたこと：未入力はゼロ ／ 例：… ／ よりどころ：なし\\n", encoding="utf-8")\n'
+            '(lane_dir / "done.md").write_text'
+        )
+        self.stub.write_text(
+            STUB_CLAUDE.replace("lane_dir =", stub_patch + "lane_dir =")
+            .replace('(lane_dir / "done.md").write_text', first_write)
+            .replace('"commit", "-m"', '"commit", "-q", "-m"')
+        )
+        r = subprocess.run([str(RELAY), "demo", "1"], env=self.env, capture_output=True,
+                           text=True, timeout=45)
+        self.assertFalse((self.repo / "Q01.txt").exists(), r.stdout + r.stderr)
+        self.assertTrue((self.d / "lanes" / "1" / "HOLD").exists(), r.stdout + r.stderr)
+        prompt = (self.sync / "resume_missing.txt").read_text(encoding="utf-8")
+        for missing_lbl in ("画面", "きっかけ", "起きる条件", "例"):
+            self.assertIn(missing_lbl, prompt)
 
     def test_merges_into_custom_branch_and_leaves_main_untouched(self):
         self.make_branch("feature/work", "feature.txt")

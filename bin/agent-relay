@@ -2672,7 +2672,11 @@ business_prompt() {
     fi
   fi
   if [ "${REQUIRE_DECISION_DECLARATION:-0}" = 1 ]; then
-    echo "要件・回答・項目にない計算や数え方、権限や通知先、データの消去・0・未入力・保存や確定条件、業務手順や状態別の扱いを決めたら $1/decisions.md に1件1行で届け出る。色・文言・部品の作りは除く。該当なしなら $1/done.md の完了行に「届け出：なし（計算・権限・データ・業務を見た）」を記す。"
+    cat <<EOF
+要件・回答・項目にない計算や数え方、権限や通知先、データの消去・0・未入力・保存や確定条件、業務手順や状態別の扱いを決めたら $1/decisions.md に1件1行で次の欄をそろえて届け出る（色・文言・部品の作りは除く）。
+書式：- <Q番号> 画面：<どの画面・タブ・一覧か。なければ「画面なし（API／取り込み 等）」> ／ きっかけ：<だれが何をしたときか> ／ 起きる条件：<どんなデータ・状態か。今の前提で起きないなら「今の前提では起きない：理由」> ／ 決めたこと：<画面の言葉や値の動きで書く> ／ 例：<具体例（計算なら数字の例、権限・手順なら具体ケース）> ／ ほかの案：<選ばなかった案（任意）> ／ よりどころ：<回答済み番号など。なければ「なし」> ／ 違ったら直す所：<ファイル・要件（任意）>
+必須6欄（画面・きっかけ・起きる条件・決めたこと・例・よりどころ）のいずれかが欠ける・空・「…」「同上」だけの行は受け付けない（よりどころのみ「なし」を許容）。該当なしなら $1/done.md の完了行に「届け出：なし（計算・権限・データ・業務を見た）」を記す。
+EOF
   fi
 }
 
@@ -2680,16 +2684,17 @@ ensure_declaration() {
   local n=$1 item=$2 lane_dir="$DIR/lanes/$1" wt="$LANE_ROOT/$1" work_tmp="$DIR/lanes/$1/work"
   [ "${REQUIRE_DECISION_DECLARATION:-0}" = 1 ] && [[ "$item" =~ ^Q[0-9]+$ ]] || return 0
   grep -q '[^[:space:]]' "$lane_dir/done.md" 2>/dev/null || return 0
-  local sid model log prompt before attempt
+  local sid model log prompt before attempt decl_err
   for attempt in 1 2 3; do
-    grep -q '[^[:space:]]' "$lane_dir/decisions.md" 2>/dev/null && return 0
-    awk 'NF {exit !index($0,"届け出：なし（計算・権限・データ・業務を見た）")}' "$lane_dir/done.md" && return 0
+    decl_err=$("$DONE" validate-decisions "$lane_dir/decisions.md" --done "$lane_dir/done.md" 2>&1) && return 0
     sid=$(cat "$lane_dir/session" 2>/dev/null)
     [ -n "$sid" ] && [ "$attempt" -lt 3 ] || break
     model=$(cat "$lane_dir/model" 2>/dev/null)
     log="$DIR/log/$(date +%Y%m%d-%H%M%S)-L$n-declaration-$attempt.jsonl"
     echo "$log" >> "$lane_dir/logs"
-    prompt="$item の届け出がありません。差分を確認し、完了報告のみ書き直してください。state・コード・コミットは変更しない。
+    prompt="$item の届け出に不足があります。差分を確認し、完了報告（decisions.md または done.md）のみ書き直してください。state・コード・コミットは変更しない。
+不足内容：
+$decl_err
 $(business_prompt "$lane_dir")"
     before=$(git -C "$wt" rev-parse HEAD)
     watch_prepare "$lane_dir"
