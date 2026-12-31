@@ -1119,8 +1119,7 @@ def cmd_show(args):
     return 0
 
 
-CAUSES = ('未決定を手本にした', '決まっている手本を探さなかった',
-          '業務の意味を確かめなかった', '考え方が書かれていなかった', 'その他')
+CAUSES = dsv.CAUSES
 
 
 def record_answer(check, args, outcome):
@@ -2147,21 +2146,34 @@ def cmd_link(args):
     todo_lines, done_lines, stopped_lines = queue_view.parse_sections(relay_dir)
     running_set = queue_view.running_items(relay_dir)
     t_state = dsv.classify_target_item(target, data['items'], todo_lines, done_lines, stopped_lines, running_set)
-    if t_state not in ('todo', 'running', 'provisional', 'publish_pending'):
+    if t_state not in ('todo', 'running', 'provisional', 'publish_pending', 'done', 'legacy_done'):
         t_label = dsv.LINK_TARGET_LABELS.get(t_state, t_state)
-        hint = '既に完了しているため、確認のうえ直接 resolve してください' if t_state in ('done', 'legacy_done') else '「次にやる」にある実行対象を指定してください'
-        print(f'エラー：リンク先 {target} の状態が「{t_label}」のためリンクできない（{hint}）', file=sys.stderr)
+        print(f'エラー：リンク先 {target} の状態が「{t_label}」のためリンクできない（「次にやる」・実行中・完了済みの対象を指定してください）', file=sys.stderr)
         return 1
 
     c = selected[0]
     if not record_answer(c, args, 'changed'):
         return 1
-    c['state'] = 'linked'
+    before_statuses = _snapshot_statuses(data)
+    now_str = _now_str()
     c['linked_item'] = target
-    c['resolved_at'] = None
-    c['resolved_by'] = None
     if note:
         c['note'] = note
+    if t_state in ('done', 'legacy_done'):
+        c['state'] = 'resolved'
+        c['resolved_at'] = now_str
+        c['resolved_by'] = 'linked_done'
+        fwd, _ = _apply_transitions(data, before_statuses, now_str)
+        _save_ledger(relay_dir, data)
+        st_after = dsv.derive_status(rec)
+        out = f"{origin} の {c['id']} を {target}（{dsv.LINK_TARGET_LABELS[t_state]}）に紐づけて閉じた（現在：{st_after}）"
+        if fwd:
+            out += '／連鎖解消：' + '・'.join(f'{o}:{cid}' for o, cid, _ in fwd)
+        print(out)
+        return 0
+    c['state'] = 'linked'
+    c['resolved_at'] = None
+    c['resolved_by'] = None
     _save_ledger(relay_dir, data)
     print(f"{origin} の {c['id']} を {target}（{dsv.LINK_TARGET_LABELS[t_state]}）に紐づけた")
     return 0

@@ -56,11 +56,11 @@ PLAYBOOK_TEXT = """# agent-relay 監督・代理引き継ぎプロトコル
 ## 4. 代理・監督の判断基準
 - 進めてよい作業：
   - `CHECK:` の実画面確認（または `relay_browser_check` 実行）→ 問題なければ `relay_done_resolve`
-  - 明白な不具合・意図ズレ → `relay_queue_insert` で修正キューを積み、`relay_done_link` で元項目へ紐づける（修正項目が完全 done になると自動で連鎖解消される）
+  - 明白な不具合・意図ズレ → `relay_queue_insert` で修正キューを積み、`relay_done_link` で元項目へ紐づける（修正項目が完全 done になると自動で連鎖解消され、既に完全 done ならその場で閉じる）
   - `publish_pending` の公開作業完了後 → `relay_done_resolve_publish` でチェック済み分のみ一括消化して完全 done へ進める
 - 必ず人へ確認する作業：
   - 仮決め（provisional_decision）・未届け（undeclared_decision）の採否・仕様変更判断
-  - これらと hearing_added は人の回答を human_answer に記録。維持なら resolve で outcome=kept、変更なら link で cause を指定する。回答を推測しない。
+  - これらと hearing_added は人の回答を human_answer に記録。維持なら resolve で outcome=kept、変更なら link で cause を指定する（紐づけ先が完全完了済みでもそのまま紐づけて閉じられる）。回答を推測しない。
   - 未回答のヒアリング（hearing_added）への回答や、要件解釈が割れる点
 """
 
@@ -147,7 +147,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
     },
     {
         "name": "relay_done_link",
-        "description": "仮完了項目のチェックを別対処キュー（target_item）へ紐づける。target_item が完全 done になると自動で連鎖解消される。",
+        "description": "仮完了項目のチェックを別対処キュー（target_item）へ紐づける。target_item が未完了なら完了待ちになり完全 done で自動連鎖解消され、既に完全完了（done / legacy_done）ならその場でチェックを閉じる。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -157,7 +157,7 @@ TOOL_DEFS: List[Dict[str, Any]] = [
                 "origin_item": {"type": "string", "pattern": "^Q\\d+$"},
                 "human_answer": {"type": "string", "description": "業務判断・ヒアリングには人の回答と原因が必須"},
                 "outcome": {"type": "string", "enum": ["changed"]},
-                "cause": {"type": "string", "enum": ["未決定を手本にした", "決まっている手本を探さなかった", "業務の意味を確かめなかった", "考え方が書かれていなかった", "その他"]},
+                "cause": {"type": "string", "enum": list(dsv.CAUSES)},
                 "target_item": {"type": "string", "pattern": "^Q\\d+$"},
                 "check_id": {"type": "string"},
                 "note": {"type": "string"},

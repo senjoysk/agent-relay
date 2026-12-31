@@ -188,6 +188,74 @@ class RelayMcpAndTakeoverTests(unittest.TestCase):
         self.assertIn("現状を維持", replies[-1]["result"]["content"][0]["text"])
         self.assertIn("計算を変更", replies[-1]["result"]["content"][0]["text"])
 
+    def test_mcp_link_to_done_item_and_premise_cause(self):
+        path = self.proj / "done-status.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        # Q10 の C1 を仮決め（provisional_decision）にし、Q10 には C2 (PUBLISH: viewer) が残る
+        ledger["items"]["Q10"]["checks"][0]["kind"] = "provisional_decision"
+        ledger["items"]["Q10"]["checks"][0]["source"] = "decisions.md"
+        # Q13 を完全完了（done）項目として追加
+        ledger["items"]["Q13"] = {
+            "origin": "finish",
+            "completion_id": "Q13:1",
+            "finished_at": "2026-12-27 13:00:00",
+            "base_oid": self.c1,
+            "head_oid": self.c2,
+            "commits": [self.c2],
+            "summary": "Q13 前提の仕様変更を反映",
+            "next_check_seq": 1,
+            "checks": [],
+        }
+        path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def call(name, **args):
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "relay_done_" + name, "arguments": dict(project="demo", **args)},
+            }
+
+        replies = self._run_mcp_session([
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
+            # 必須項目欠け・不正原因は完全完了先でもエラー
+            call("link", origin_item="Q10", target_item="Q13", check_id="C1", cause="前提の機能・決まりが変わった"),
+            call("link", origin_item="Q10", target_item="Q13", check_id="C1", human_answer="機能廃止のため閉じる"),
+            call("link", origin_item="Q10", target_item="Q13", check_id="C1", human_answer="機能廃止のため閉じる", cause="不正な原因"),
+            # 完全完了（Q13）へ原因「前提の機能・決まりが変わった」で紐づけて閉じる
+            call(
+                "link",
+                origin_item="Q10",
+                target_item="Q13",
+                check_id="C1",
+                human_answer="機能廃止のため閉じる",
+                cause="前提の機能・決まりが変わった",
+            ),
+            call("show", item="Q10"),
+        ])
+        init_res, list_res, err_no_ans, err_no_cause, err_bad_cause, ok_link, show_res = replies
+        # initialize の instructions に完全完了済みでも紐づけられる旨が入っている
+        self.assertIn("完全完了済み", init_res["result"]["instructions"])
+        # tools/list の cause enum に新原因が含まれる
+        link_tool = next(t for t in list_res["result"]["tools"] if t["name"] == "relay_done_link")
+        self.assertIn("前提の機能・決まりが変わった", link_tool["inputSchema"]["properties"]["cause"]["enum"])
+        self.assertTrue(err_no_ans["result"]["isError"])
+        self.assertTrue(err_no_cause["result"]["isError"])
+        self.assertTrue(err_bad_cause["result"]["isError"])
+        self.assertFalse(ok_link["result"]["isError"], ok_link["result"]["content"][0]["text"])
+        self.assertIn("Q10 の C1 を Q13（完全完了）に紐づけて閉じた", ok_link["result"]["content"][0]["text"])
+        self.assertFalse(show_res["result"]["isError"])
+        item = json.loads(show_res["result"]["content"][0]["text"])
+        self.assertEqual(item["status"], "publish_pending")
+        c1 = next(c for c in item["checks"] if c["id"] == "C1")
+        self.assertEqual(c1["state"], "resolved")
+        self.assertEqual(c1["human_answer"], "機能廃止のため閉じる")
+        self.assertEqual(c1["outcome"], "changed")
+        self.assertEqual(c1["cause"], "前提の機能・決まりが変わった")
+        self.assertEqual(c1["linked_item"], "Q13")
+        self.assertEqual(c1["resolved_by"], "linked_done")
+
     def test_requester_inference_and_mcp_isolation(self):
         claude = {"CLAUDE_CODE_SESSION_ID": "demo-1"}
         codex = {"CODEX_THREAD_ID": "demo-2"}

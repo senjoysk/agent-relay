@@ -353,10 +353,11 @@ class DoneStatusTest(unittest.TestCase):
         _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld10), 'continue'])
         _run_cmd([str(BIN_DIR / 'relay-done'), 'record', str(self.proj), str(self.repo), str(ld10 / 'finish-state.json')])
 
-        # 自己リンク・不在・legacy_done 拒否
+        # 自己リンク・不在・止めたものは拒否（直接 resolve 案内の行き止まり文言を出さない）
         self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q10']).returncode, 0)
-        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q999']).returncode, 0)
-        self.assertNotEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q01']).returncode, 0)
+        r_miss = _run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q999'])
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertNotIn('直接 resolve', r_miss.stderr)
 
         # Q10 -> Q11（次にやる）へリンク
         self.assertEqual(_run_cmd([str(BIN_DIR / 'relay-done'), 'link', str(self.proj), 'Q10', 'Q11', '修正待ち']).returncode, 0)
@@ -925,6 +926,144 @@ console.log(panelInner);
         self.assertEqual(rec_by_cid['C2']['badge_label'], 'Q21 で修正解消')
         self.assertEqual(rec_by_cid['C2']['summary'], '緑枠を修正')
         self.assertEqual(rec_by_cid['C2']['screenshots'], [])
+
+    def test_link_to_done_and_legacy_done_closes_check_and_separates_premise_cause(self):
+        (self.proj / 'queue.md').write_text(
+            '次の番号：Q20\n\n'
+            '## 次にやる\n'
+            '- Q10 仮決めあり（公開あり）\n'
+            '- Q11 仮決めあり（公開なし）\n'
+            '- Q12 完全完了する修正\n'
+            '- Q13 仮完了のまま\n'
+            '- Q14 公開待ちのまま\n'
+            '- Q15 実行中の修正\n'
+            '- Q16 Q11に依存する項目\n'
+            '\n## 止めたもの（人が見る）\n'
+            '- Q17 保留中の項目\n'
+            '\n## 済んだもの\n'
+            '- Q01 導入前の完了項目\n',
+            encoding='utf-8',
+        )
+
+        def run(action, *args):
+            return _run_cmd([str(BIN_DIR / 'relay-done'), action, str(self.proj), *args])
+
+        def finish_and_record(lane_n, qid, state_text, done_text, dec_text=''):
+            ld = self._make_lane(lane_n, qid, state_text, done_text=done_text, dec_text=dec_text)
+            r_fin = _run_cmd([str(BIN_DIR / 'relay-ops'), 'finish-lane', str(self.proj), str(ld), 'continue'])
+            self.assertEqual(r_fin.returncode, 0, r_fin.stderr)
+            r_rec = run('record', str(self.repo), str(ld / 'finish-state.json'))
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
+            (ld / 'phase').write_text('reaped\n', encoding='utf-8')
+
+        # Q10: 仮決め2件 + PUBLISH: viewer
+        finish_and_record(1, 'Q10', 'CONTINUE\nPUBLISH: viewer\n', '- Q10 完了\n',
+                          '- 仮決めA\n- 仮決めB\n')
+        # Q11: 仮決め1件（PUBLISHなし）
+        finish_and_record(2, 'Q11', 'CONTINUE\n', '- Q11 完了\n', '- 仮決めC\n')
+        # Q12: 完全完了（done）
+        finish_and_record(3, 'Q12', 'CONTINUE\n', '- Q12 機能を整理して廃止\n')
+        # Q13: 仮完了（provisional）
+        finish_and_record(4, 'Q13', 'CONTINUE\nCHECK: 確認待ち\n', '- Q13 仮完了\n')
+        # Q14: 公開待ち（publish_pending）
+        finish_and_record(5, 'Q14', 'CONTINUE\nPUBLISH: viewer\n', '- Q14 公開待ち\n')
+        # Q16: Q11 へのリンク元（Q11 が完全完了したら連鎖解消されるか確認）
+        finish_and_record(6, 'Q16', 'CONTINUE\nCHECK: Q11待ち\n', '- Q16 完了\n')
+        self.assertEqual(run('link', 'Q16', 'Q11').returncode, 0)
+        # Q15: 実行中（running）
+        ld15 = self.proj / 'lanes' / '7'
+        ld15.mkdir(parents=True, exist_ok=True)
+        (ld15 / 'item').write_text('Q15\n', encoding='utf-8')
+        (ld15 / 'phase').write_text('running\n', encoding='utf-8')
+
+        # 1) --human-answer / --cause なし・不正な原因は完全完了先でも拒否
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1').returncode, 0)
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1', '--human-answer', '閉じてよい').returncode, 0)
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1', '--cause', '前提の機能・決まりが変わった').returncode, 0)
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1', '--human-answer', '  ',
+                                '--cause', '前提の機能・決まりが変わった').returncode, 0)
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1', '--human-answer', '閉じてよい',
+                                '--cause', '選択肢にない原因').returncode, 0)
+        # resolve --outcome changed は引き続き拒否
+        self.assertNotEqual(run('resolve', 'Q10', 'C1', '--human-answer', '変更', '--outcome', 'changed').returncode, 0)
+
+        # 2) 止めたもの（Q17）・不在（Q999）は拒否（直接 resolve 案内なし）
+        for bad_q in ('Q17', 'Q999'):
+            r_bad = run('link', 'Q10', bad_q, 'C1', '--human-answer', '変更', '--cause', 'その他')
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertNotIn('直接 resolve', r_bad.stderr)
+
+        # 3) 実行中（Q15）・仮完了（Q13）・公開待ち（Q14）への link は従来どおり linked
+        for target_q in ('Q15', 'Q13', 'Q14'):
+            r_lk = run('link', 'Q10', target_q, 'C2', '--human-answer', '別項目で直す', '--cause', '業務の意味を確かめなかった')
+            self.assertEqual(r_lk.returncode, 0, r_lk.stderr)
+            _, data, _ = dsv.load_ledger(self.proj)
+            c2 = next(c for c in data['items']['Q10']['checks'] if c['id'] == 'C2')
+            self.assertEqual(c2['state'], 'linked')
+            self.assertEqual(c2['linked_item'], target_q)
+            self.assertIsNone(c2['resolved_at'])
+            self.assertIsNone(c2['resolved_by'])
+
+        # 4) 完全完了（Q12）へ link（原因：前提の機能・決まりが変わった）→ その場で resolved・resolved_by=linked_done
+        r_done = run('link', 'Q10', 'Q12', 'C1', '--human-answer', '機能廃止のため不要',
+                     '--cause', '前提の機能・決まりが変わった', '確認メモ')
+        self.assertEqual(r_done.returncode, 0, r_done.stderr)
+        self.assertIn('Q10 の C1 を Q12（完全完了）に紐づけて閉じた', r_done.stdout)
+        _, data, _ = dsv.load_ledger(self.proj)
+        c1 = next(c for c in data['items']['Q10']['checks'] if c['id'] == 'C1')
+        self.assertEqual(c1['state'], 'resolved')
+        self.assertEqual(c1['human_answer'], '機能廃止のため不要')
+        self.assertEqual(c1['outcome'], 'changed')
+        self.assertEqual(c1['cause'], '前提の機能・決まりが変わった')
+        self.assertEqual(c1['linked_item'], 'Q12')
+        self.assertEqual(c1['resolved_by'], 'linked_done')
+        self.assertTrue(c1['resolved_at'])
+        self.assertEqual(c1['note'], '確認メモ')
+        # まだ C2 が残っているので Q10 は provisional
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'provisional')
+        # すでに閉じた C1 は再 link で上書きできない
+        self.assertNotEqual(run('link', 'Q10', 'Q12', 'C1', '--human-answer', '上書き', '--cause', 'その他').returncode, 0)
+
+        # 5) 最後の要確認（C2）も legacy_done（Q01）へ link → Q10 は PUBLISH が残るため publish_pending に切り替わる
+        r_leg = run('link', 'Q10', 'Q01', 'C2', '--human-answer', '既存仕様に合わせた', '--cause', '決まっている手本を探さなかった')
+        self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
+        self.assertIn('Q10 の C2 を Q01（台帳外で済み）に紐づけて閉じた', r_leg.stdout)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q10']), 'publish_pending')
+        c2 = next(c for c in data['items']['Q10']['checks'] if c['id'] == 'C2')
+        self.assertEqual(c2['state'], 'resolved')
+        self.assertEqual(c2['linked_item'], 'Q01')
+        self.assertEqual(c2['resolved_by'], 'linked_done')
+
+        # 6) PUBLISH なしの Q11 で最後の要確認を完全完了（Q12）へ link → Q11 は done になり、Q16 も連鎖解消される
+        r_q11 = run('link', 'Q11', 'Q12', 'C1', '--human-answer', '前提変更により不要',
+                    '--cause', '前提の機能・決まりが変わった')
+        self.assertEqual(r_q11.returncode, 0, r_q11.stderr)
+        self.assertIn('Q11 の C1 を Q12（完全完了）に紐づけて閉じた', r_q11.stdout)
+        self.assertIn('連鎖解消：Q16:C1', r_q11.stdout)
+        _, data, _ = dsv.load_ledger(self.proj)
+        self.assertEqual(dsv.derive_status(data['items']['Q11']), 'done')
+        self.assertEqual(dsv.derive_status(data['items']['Q16']), 'done')
+        self.assertEqual(data['items']['Q11']['checks'][0]['resolved_by'], 'linked_done')
+        self.assertEqual(data['items']['Q16']['checks'][0]['resolved_by'], 'Q11')
+
+        # 7) 週別集計（--weekly）：作り手の誤り（changed_author_error / author_error_causes）と前提変更（changed_premise）を分けて数える
+        week = next(iter(json.loads(run('list', '--weekly').stdout).values()))
+        self.assertEqual(week['kept'], 0)
+        self.assertEqual(week['changed'], 3)
+        self.assertEqual(week['changed_author_error'], 1)
+        self.assertEqual(week['changed_premise'], 2)
+        self.assertEqual(week['causes'], {
+            '前提の機能・決まりが変わった': 2,
+            '決まっている手本を探さなかった': 1,
+        })
+        self.assertEqual(week['author_error_causes'], {
+            '決まっている手本を探さなかった': 1,
+        })
+        # view のバッジ表示が linked_done を分かりやすく出す
+        view = dsv.build_view(self.proj)
+        q11_view = next(it for it in view['all_items'] if it['id'] == 'Q11')
+        self.assertEqual(q11_view['checks'][0]['badge_label'], '解消済（Q12に紐づけ）')
 
 
 if __name__ == '__main__':

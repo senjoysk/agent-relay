@@ -23,6 +23,15 @@ CID_RE = re.compile(r'^C\d+$')
 VALID_REQUESTER_TOOLS = ('claude', 'codex', 'gemini', 'agy')
 REQUESTER_SESSION_RE = re.compile(r'^[A-Za-z0-9._:@/\-]{1,128}$')
 HUMAN_KINDS = ('provisional_decision', 'hearing_added', 'undeclared_decision')
+AUTHOR_ERROR_CAUSES = (
+    '未決定を手本にした',
+    '決まっている手本を探さなかった',
+    '業務の意味を確かめなかった',
+    '考え方が書かれていなかった',
+    'その他',
+)
+PREMISE_CHANGE_CAUSE = '前提の機能・決まりが変わった'
+CAUSES = AUTHOR_ERROR_CAUSES + (PREMISE_CHANGE_CAUSE,)
 VALID_KINDS = (
     'undeclared_decision',
     'provisional_decision',
@@ -434,6 +443,8 @@ def evaluate_check(check, ledger_items, cache, todo_lines, done_lines, stopped_l
             badge_label = '解消済（意図レビューOK）'
         elif by == 'browser_check':
             badge_label = '解消済（ブラウザ確認OK）'
+        elif by == 'linked_done':
+            badge_label = f'解消済（{linked}に紐づけ）' if linked else '解消済（完了済項目に紐づけ）'
         else:
             badge_label = f'解消済（{by}完了）'
         badge_cls = 'ok'
@@ -707,11 +718,24 @@ def decision_weeks(data):
             if not c.get('answered_at'):
                 continue
             year, week, _ = datetime.date.fromisoformat(c['answered_at'][:10]).isocalendar()
-            row = weeks.setdefault(f'{year}-W{week:02}', dict(kept=0, changed=0, causes={}))
-            row[c['outcome']] += 1
-            if c.get('cause'):
+            row = weeks.setdefault(
+                f'{year}-W{week:02}',
+                dict(kept=0, changed=0, changed_author_error=0, changed_premise=0, causes={}, author_error_causes={}),
+            )
+            outcome = c['outcome']
+            row[outcome] += 1
+            cause = c.get('cause') or ''
+            if outcome == 'changed':
+                if cause == PREMISE_CHANGE_CAUSE:
+                    row['changed_premise'] += 1
+                else:
+                    row['changed_author_error'] += 1
+            if cause:
                 causes = row['causes']
-                causes[c['cause']] = causes.get(c['cause'], 0) + 1
+                causes[cause] = causes.get(cause, 0) + 1
+                if cause != PREMISE_CHANGE_CAUSE:
+                    err_causes = row['author_error_causes']
+                    err_causes[cause] = err_causes.get(cause, 0) + 1
     for row in weeks.values():
         for key in ('kept', 'changed'):
             row[key + '_percent'] = round(100 * row[key] / (row['kept'] + row['changed']), 1)
@@ -935,6 +959,11 @@ def build_view(relay_dir):
                 elif QID_RE.match(by):
                     r_cls = 'ok'
                     r_lbl = f'{by} で修正解消'
+                    r_summary = c.get('note') or ev.get('summary') or ''
+                elif by == 'linked_done':
+                    r_cls = 'ok'
+                    linked_q = c.get('linked_item') or ''
+                    r_lbl = f'{linked_q} に紐づけて解消' if linked_q else '完了済項目に紐づけて解消'
                     r_summary = c.get('note') or ev.get('summary') or ''
                 elif by == 'manual':
                     r_cls = 'ok'
