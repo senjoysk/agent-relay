@@ -318,8 +318,10 @@ def _load_requesters_store(d):
     p = pathlib.Path(d) / "requesters.json"
     if p.is_symlink():
         return None, f"requesters.json に symlink は使えない：{p}"
-    if not p.is_file():
+    if not p.exists():
         return {"schema_version": 1, "items": {}}, ""
+    if not p.is_file():
+        return None, f"requesters.json が通常ファイルではない：{p}"
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -352,6 +354,108 @@ def _sync_requester_to_done_status(d, qid, req_obj):
         items[qid]["requester"] = req_obj
     raw = (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
     _durable_write_bytes(lp, raw, mode=0o644)
+
+
+def _valid_requester_fields(rec):
+    """依頼主辞書が有効なら (tool, sid, label, assignment_id) を返す。不正なら None。"""
+    if not isinstance(rec, dict):
+        return None
+    tool = str(rec.get("tool") or "").strip().lower()
+    sid = str(rec.get("session_id") or "").strip()
+    if tool not in VALID_REQUESTER_TOOLS or not REQUESTER_SESSION_RE.match(sid):
+        return None
+    label = _clean_requester_label(rec.get("label") or "")
+    aid = str(rec.get("assignment_id") or rec.get("recorded_at") or "").strip()
+    return tool, sid, label, aid
+
+
+def _safe_append_handover(d, lines, warnings):
+    """handover への追記に失敗しても finish を止めない。"""
+    clean = [l.rstrip() for l in (lines or []) if str(l).strip()]
+    if not clean:
+        return
+    try:
+        append_handover_lines(d, clean)
+    except Exception as exc:
+        warnings.append(f"⚠ handover への警告記録に失敗：{exc}")
+
+
+def _inherit_requesters_for_new_items(d, parent_item, created_qids, fstate, fpath):
+    """新規作成した子項目へ親項目の依頼主を requesters.json へ一括保存する。
+    - 親に依頼主がない／非 Q 項目の場合は何もしない。
+    - 子の既存キー（形式不正含む）は上書きせず保持する。
+    - 過去 done-status.json は変更しない。
+    - 読取・保存失敗時は例外を捕捉して (False, err_msg, warnings) を返し finish を止めない。
+    """
+    extra_warnings = []
+    if not created_qids or not _QID_RE.fullmatch(str(parent_item or "")):
+        return True, "", extra_warnings
+    try:
+        store, err = _load_requesters_store(d)
+    except Exception as exc:
+        return False, f"requesters.json の読取失敗：{exc}", extra_warnings
+    if err or store is None:
+        return False, err or "requesters.json の読取に失敗", extra_warnings
+
+    items = store.setdefault("items", {})
+    parent_valid = _valid_requester_fields(items.get(parent_item))
+    if not parent_valid:
+        return True, "", extra_warnings
+    p_tool, p_sid, p_label, p_aid = parent_valid
+
+    # 再開時に既に採番済みの assignment_id があれば再利用する
+    prev_entries = fstate.get("inherit_entries")
+    prev_aids = {}
+    if isinstance(prev_entries, list):
+        for ent in prev_entries:
+            if isinstance(ent, dict) and isinstance(ent.get("qid"), str) and isinstance(ent.get("assignment_id"), str):
+                prev_aids[ent["qid"]] = ent["assignment_id"]
+
+    entries = []
+    invalid_existing = []
+    for qid in created_qids:
+        if not _QID_RE.fullmatch(qid):
+            continue
+        if qid in items:
+            if _valid_requester_fields(items.get(qid)) is None:
+                invalid_existing.append(qid)
+            continue
+        entries.append({
+            "qid": qid,
+            "assignment_id": prev_aids.get(qid) or secrets.token_hex(8),
+        })
+
+    if invalid_existing:
+        extra_warnings.append(
+            f"⚠ 依頼主引き継ぎの保護：{'・'.join(invalid_existing)} に形式不正の既存記録があるため上書きせず保持した"
+        )
+    if not entries:
+        return True, "", extra_warnings
+
+    # 公開までの番号保護と見張りの旧完了誤通知抑止のため、保存前に最小の継承対応をジャーナルへ記録する
+    fstate["inherit_entries"] = entries
+    fstate["inherit_parent"] = {
+        "item": parent_item,
+        "tool": p_tool,
+        "session_id": p_sid,
+        "assignment_id": p_aid,
+    }
+    _save_finish_state(fpath, fstate)
+
+    now_str = datetime.datetime.fromtimestamp(_now_epoch()).strftime("%Y-%m-%d %H:%M:%S")
+    for ent in entries:
+        items[ent["qid"]] = {
+            "tool": p_tool,
+            "session_id": p_sid,
+            "label": p_label,
+            "recorded_at": now_str,
+            "assignment_id": ent["assignment_id"],
+        }
+    try:
+        _save_requesters_store(d, store)
+    except Exception as exc:
+        return False, f"requesters.json の保存失敗：{exc}", extra_warnings
+    return True, "", extra_warnings
 
 
 def _record_requester_entry(d, qid, tool, sid, label=""):
@@ -620,6 +724,18 @@ def sha256_text(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _extract_line_item_id(line):
+    """箇条書き行（'- ...'）から先頭の項目 ID を抽出する。'Q20：続き' のような直結コロンも Q20 として扱う。"""
+    body = line[2:].strip() if line.startswith("- ") else line.strip()
+    if not body:
+        return ""
+    m = re.match(r"^(Q\d+)(?:\s|[：:]|$)", body)
+    if m:
+        return m.group(1)
+    tok = body.split()
+    return tok[0].rstrip("：:") if tok else ""
+
+
 def parse_todo_section(text):
     """queue.md の「## 次にやる」の範囲 (start, end) と項目リスト [(item_id, line)] を返す。"""
     m = re.search(r"^## 次にやる\n", text, re.M)
@@ -632,9 +748,7 @@ def parse_todo_section(text):
     items = []
     for line in body.splitlines():
         if line.startswith("- "):
-            tok = line[2:].strip().split()
-            item_id = tok[0].rstrip("：:") if tok else ""
-            items.append((item_id, line))
+            items.append((_extract_line_item_id(line), line))
     return start, end, items
 
 
@@ -649,9 +763,9 @@ def _section_ids(text, heading_regex):
     ids = set()
     for line in body.splitlines():
         if line.startswith("- "):
-            tok = line[2:].strip().split()
-            if tok:
-                ids.add(tok[0].rstrip("：:"))
+            iid = _extract_line_item_id(line)
+            if iid:
+                ids.add(iid)
     return ids
 
 
@@ -2522,8 +2636,8 @@ def _id_counts(q_text):
     stopped = re.search(r"^## 止めたもの[^\n]*\n(.*?)(?=^## |\Z)", q_text, re.M | re.S)
     ids = [i for i, _ in todo] + list(done_ids(q_text))
     if stopped:
-        ids += [l[2:].split()[0].rstrip("：:") for l in stopped.group(1).splitlines()
-                if l.startswith("- ") and l[2:].split()]
+        ids += [_extract_line_item_id(l) for l in stopped.group(1).splitlines()
+                if l.startswith("- ") and _extract_line_item_id(l)]
     return collections.Counter(i for i in ids if _QID_RE.fullmatch(i))
 
 
@@ -2625,10 +2739,12 @@ def _hold_additions(base, raw_new, raw_notes, errors, running, allowed_groups, i
     if kind in ("approve_halt", "approve_skip"):
         pending = f" 【承認待ち：{item or '要承認の区切り'}が足した。人が了承したら「次にやる」へ移す】"
     held = []
+    held_new_ids = []
     for iid, line, _ in parsed:
         if iid not in used:
             used.add(iid)
             held.append(f"{line}{pending} 【{reason}】")
+            held_new_ids.append(iid)
     text = insert_stopped_lines(base, held)
     note_issues, hold_targets = [], {}
     for raw in raw_notes.splitlines():
@@ -2660,7 +2776,7 @@ def _hold_additions(base, raw_new, raw_notes, errors, running, allowed_groups, i
         if target not in running_ids and find_item_in_todo(text, target):
             text = skip_item_in_queue(text, target, f"{reason}。反映していない追記：{' ／ '.join(notes)}")
             moved.append(target)
-    return text, note_issues, moved
+    return text, note_issues, moved, held_new_ids
 
 
 def _queue_note(change, told):
@@ -2928,6 +3044,7 @@ def cmd_finish_lane(argv):
             "bump_next_q_to": bump_to,
             "steps": {
                 "handover": False,
+                "requester_inherit": False,
                 "queue": False,
                 "inbox_last": False,
                 "decisions": False,
@@ -2961,77 +3078,151 @@ def cmd_finish_lane(argv):
         merged_hashes = fstate["merged_hashes"]
 
         if not steps.get("queue"):
-            q_text = before_text = read_text(q_path)
-            if fstate.get("bump_next_q_to") is not None:
-                cur_n, m_next = next_q_number(q_text)
-                if m_next is not None and fstate["bump_next_q_to"] > cur_n:
-                    q_text = bump_next_q(q_text, fstate["bump_next_q_to"], m_next)
-
+            before_text = read_text(q_path)
             done_lines = [l.strip() for l in raw_done.splitlines() if l.strip()]
-            formatted_done = []
-            if done_lines:
-                if item and item != "inbox":
-                    q_text, _ = remove_item_from_todo(q_text, item)
-                for idx, dl in enumerate(done_lines):
-                    line = dl if dl.startswith("- ") else f"- {dl}"
-                    if idx == 0 and merged_hashes and merged_hashes not in line:
-                        line = f"{line}（{merged_hashes}）"
-                    formatted_done.append(line)
-                q_text = insert_done_lines(q_text, formatted_done)
 
-            running = [r for r in active_lanes(d) if r[0] != lane_dir.name]
-            allowed_groups = set(load_exclusive_groups(d))
+            # queue.md 交換開始後に steps.queue 保存前で停止した再開時の最小ハッシュ判定
+            already_applied_queue = False
+            if fstate.get("queue_write_started"):
+                cur_sha = sha256_text(before_text)[:16]
+                b_sha = str(fstate.get("queue_before_sha") or "")
+                a_sha = str(fstate.get("queue_after_sha") or "")
+                if a_sha and cur_sha == a_sha and a_sha != b_sha:
+                    already_applied_queue = True
+                elif b_sha and cur_sha == b_sha:
+                    already_applied_queue = False
+                else:
+                    print(
+                        f"エラー：レーン{lane_dir.name}（{item}）の queue.md が交換再開前に変更され適用状態を確定できない（finish-state.json を保持して停止）",
+                        file=sys.stderr,
+                    )
+                    return 1
 
-            # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
-            def skip_self(text):
-                if kind == "approve_skip" and not done_lines and item and item != "inbox":
-                    st_first = (state_text.splitlines() or [""])[0].strip()
-                    why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
-                    return skip_item_in_queue(text, item, why)
-                return text
-
-            base = q_text
-            proposal, info = _apply_additions(base, raw_new, raw_notes, kind, item)
-            issued_new_ids = info["new_ids"]
-            note_issues = info["note_issues"]
-            try:
-                q_text, errors, moved_notes = _place_new_prerequisites(
-                    skip_self(base), skip_self(proposal), set(issued_new_ids), running, allowed_groups
-                )
-            except Exception as e:  # 検査の失敗で完了の記録や追加依頼を失わない
-                errors = [{"items": [], "cause": f"整合性を検査できない（{type(e).__name__}）"}]
-            if errors:
-                causes = " / ".join(e["cause"] for e in errors)
-                ref = save_rejected(d, f"lane{lane_dir.name}-{item or 'item'}",
-                                    [("原因", causes), ("new.md", raw_new), ("notes.md", raw_notes)])
-                q_text, note_issues, stopped = _hold_additions(
-                    base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
-                )
-                q_text = skip_self(q_text)
-                told.update(stopped)
-                tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
-                msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
-                warnings.append(msg)
-                append_handover_lines(d, [msg])
+            if already_applied_queue:
+                q_text = before_text
+                issued_new_ids = list(fstate.get("issued_new_ids") or [])
             else:
-                warnings.extend(moved_notes)
-                if info["held"]:
-                    joined_ids = "・".join(info["held"])
-                    prefix = f"要承認 {item} が足した" if item else "要承認が足した"
-                    warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
-                    told.update(info["held"])
-            for rej in info["rejected"]:
-                append_handover_lines(d, [f"NEW（形式外）：{rej}"])
-                warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
-            for bid in info["legacy"]:
-                warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
-            for label, unm in note_issues:
-                append_handover_lines(d, [f"NOTE（{label}）：{unm}"])
-                warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
+                q_text = before_text
+                if fstate.get("bump_next_q_to") is not None:
+                    cur_n, m_next = next_q_number(q_text)
+                    if m_next is not None and fstate["bump_next_q_to"] > cur_n:
+                        q_text = bump_next_q(q_text, fstate["bump_next_q_to"], m_next)
 
-            if q_path.exists() or q_text:
-                atomic_write(q_path, q_text)
-                change = queue_changed(d, before_text, q_text, "finish", item)
+                formatted_done = []
+                if done_lines:
+                    if item and item != "inbox":
+                        q_text, _ = remove_item_from_todo(q_text, item)
+                    for idx, dl in enumerate(done_lines):
+                        line = dl if dl.startswith("- ") else f"- {dl}"
+                        if idx == 0 and merged_hashes and merged_hashes not in line:
+                            line = f"{line}（{merged_hashes}）"
+                        formatted_done.append(line)
+                    q_text = insert_done_lines(q_text, formatted_done)
+
+                running = [r for r in active_lanes(d) if r[0] != lane_dir.name]
+                allowed_groups = set(load_exclusive_groups(d))
+
+                # 要承認 + SKIP_ON_STOP=1 で done.md が空だった場合のみ「止めたもの」へ移す
+                def skip_self(text):
+                    if kind == "approve_skip" and not done_lines and item and item != "inbox":
+                        st_first = (state_text.splitlines() or [""])[0].strip()
+                        why = st_first[5:].strip() if st_first.startswith("STOP:") else st_first
+                        return skip_item_in_queue(text, item, why)
+                    return text
+
+                base = q_text
+                proposal, info = _apply_additions(base, raw_new, raw_notes, kind, item)
+                issued_new_ids = info["new_ids"]
+                note_issues = info["note_issues"]
+                try:
+                    q_text, errors, moved_notes = _place_new_prerequisites(
+                        skip_self(base), skip_self(proposal), set(issued_new_ids), running, allowed_groups
+                    )
+                except Exception as e:  # 検査の失敗で完了の記録や追加依頼を失わない
+                    errors = [{"items": [], "cause": f"整合性を検査できない（{type(e).__name__}）"}]
+                raw_created_candidates = []
+                if errors:
+                    causes = " / ".join(e["cause"] for e in errors)
+                    ref = save_rejected(d, f"lane{lane_dir.name}-{item or 'item'}",
+                                        [("原因", causes), ("new.md", raw_new), ("notes.md", raw_notes)])
+                    q_text, note_issues, stopped, held_new_ids = _hold_additions(
+                        base, raw_new, raw_notes, errors, running, allowed_groups, item, kind, ref
+                    )
+                    raw_created_candidates = list(held_new_ids)
+                    q_text = skip_self(q_text)
+                    told.update(stopped)
+                    tail = f"。前提待ちになる {'・'.join(stopped)} も「止めたもの」へ移した" if stopped else ""
+                    msg = f"⚠ 整合性の保留：{item or '区切り'} の追加・追記は不整合になるので反映せず {ref} に退避した（{causes}）{tail}"
+                    warnings.append(msg)
+                    _safe_append_handover(d, [msg], warnings)
+                else:
+                    if kind in ("approve_halt", "approve_skip"):
+                        raw_created_candidates = list(info["held"])
+                    elif parse_todo_section(base)[0] is not None:
+                        raw_created_candidates = list(info["new_ids"])
+                    warnings.extend(moved_notes)
+                    if info["held"]:
+                        joined_ids = "・".join(info["held"])
+                        prefix = f"要承認 {item} が足した" if item else "要承認が足した"
+                        warnings.append(f"{prefix} {joined_ids} を承認待ちにした")
+                        told.update(info["held"])
+                for rej in info["rejected"]:
+                    _safe_append_handover(d, [f"NEW（形式外）：{rej}"], warnings)
+                    warnings.append(f"⚠ new.md の形式外の行を飛ばした：{rej}")
+                for bid in info["legacy"]:
+                    warnings.append(f"{bid} に [仕切り] がある。今は [排他:All] と書く")
+                for label, unm in note_issues:
+                    _safe_append_handover(d, [f"NOTE（{label}）：{unm}"], warnings)
+                    warnings.append(f"⚠ notes.md の行を反映せず handover に移した（{label}）：{unm}")
+
+                # 実際に今回新規追加された Q 番号だけを厳密抽出（既存・他レーン実行中/予約・未挿入・即時取消・重複を除外）
+                _, _, before_todo = parse_todo_section(before_text)
+                existed_before = (
+                    {i for i, _ in before_todo}
+                    | done_ids(before_text)
+                    | stopped_ids(before_text)
+                    | {r[1] for r in running}
+                    | reserved_lane_q_ids(d, exclude_lane=lane_dir.name)
+                )
+                _, _, after_todo_chk = parse_todo_section(q_text)
+                present_after = {i for i, _ in after_todo_chk} | stopped_ids(q_text)
+                after_counts = _id_counts(q_text)
+                created_new_ids = []
+                seen_created = set()
+                for cid in raw_created_candidates:
+                    if not _QID_RE.fullmatch(str(cid or "")):
+                        continue
+                    if cid in seen_created or cid in existed_before or cid not in present_after:
+                        continue
+                    if after_counts.get(cid, 0) != 1:
+                        continue
+                    seen_created.add(cid)
+                    created_new_ids.append(cid)
+
+                # queue.md 交換（親の完了・停止が外部から見える瞬間）より前に、足した項目の依頼主を記録する
+                if not steps.get("requester_inherit"):
+                    ok_inh, err_inh, inh_warns = _inherit_requesters_for_new_items(
+                        d, item, created_new_ids, fstate, fpath
+                    )
+                    if inh_warns:
+                        warnings.extend(inh_warns)
+                        _safe_append_handover(d, inh_warns, warnings)
+                    if not ok_inh:
+                        targets_str = "・".join(created_new_ids) or "（対象不明）"
+                        fail_msg = f"⚠ 依頼主の引き継ぎ失敗：{item} → {targets_str}（{err_inh}）"
+                        warnings.append(fail_msg)
+                        _safe_append_handover(d, [fail_msg], warnings)
+                    steps["requester_inherit"] = True
+                    _save_finish_state(fpath, fstate)
+
+                if q_path.exists() or q_text:
+                    fstate["issued_new_ids"] = issued_new_ids
+                    fstate["queue_before_sha"] = sha256_text(before_text)[:16]
+                    fstate["queue_after_sha"] = sha256_text(q_text)[:16]
+                    fstate["queue_write_started"] = True
+                    _save_finish_state(fpath, fstate)
+                    atomic_write(q_path, q_text)
+                    change = queue_changed(d, before_text, q_text, "finish", item)
 
             # 完了ステータス台帳（done-status.json）へ記録すべき完了イベントかを厳密判定（B1）
             _, _, todo_after = parse_todo_section(q_text)
@@ -3152,9 +3343,12 @@ def cmd_finish_lane(argv):
                 told.update(re.findall(r"Q\d+", first))
             atomic_write(lane_dir / "queue_note", _queue_note(change, told))
             if warnings:
-                existing_w = read_text(lane_dir / "warnings")
-                sep = "" if not existing_w or existing_w.endswith("\n") else "\n"
-                atomic_write(lane_dir / "warnings", existing_w + sep + "\n".join(warnings) + "\n")
+                try:
+                    existing_w = read_text(lane_dir / "warnings")
+                    sep = "" if not existing_w or existing_w.endswith("\n") else "\n"
+                    atomic_write(lane_dir / "warnings", existing_w + sep + "\n".join(warnings) + "\n")
+                except OSError:
+                    pass
                 for w in warnings:
                     print(w, file=sys.stderr)
 
@@ -3553,18 +3747,36 @@ def _queue_edit_end(q_path, edit_path, base_path, sha_path):
     return 1
 
 
-def reserved_lane_q_ids(d):
-    """稼働中・残存レーンの newnums に払い出し済みの Q 番号を集める。"""
+def reserved_lane_q_ids(d, exclude_lane=None):
+    """稼働中・残存レーンの newnums および未公開の継承対象 Q 番号を集める。"""
     lanes_dir = pathlib.Path(d) / "lanes"
     if not lanes_dir.is_dir():
         return set()
     ids = set()
+    excl = str(exclude_lane) if exclude_lane is not None else None
     for p in lanes_dir.iterdir():
         if not p.is_dir():
+            continue
+        if excl is not None and p.name == excl:
             continue
         raw = read_text(p / "newnums")
         for m in re.finditer(r"\bQ\d+\b", raw):
             ids.add(m.group(0))
+        if read_text(p / "phase").strip() not in ("reaped", "held"):
+            fp = p / "finish-state.json"
+            if fp.is_file():
+                try:
+                    fs = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(fs, dict):
+                        steps = fs.get("steps")
+                        if not (isinstance(steps, dict) and steps.get("queue")):
+                            entries = fs.get("inherit_entries")
+                            if isinstance(entries, list):
+                                for ent in entries:
+                                    if isinstance(ent, dict) and isinstance(ent.get("qid"), str) and _QID_RE.fullmatch(ent["qid"]):
+                                        ids.add(ent["qid"])
+                except (OSError, ValueError):
+                    pass
     return ids
 
 

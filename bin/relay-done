@@ -936,16 +936,22 @@ def cmd_record(args):
         items[qid]['intent_review'] = _build_intent_review_meta(ir_obj, 1, rel_report)
         _apply_intent_review_checks(items[qid], completion_id, ir_obj, 1, now_str)
 
-    # 依頼主情報があれば requesters.json から自動引き継ぎ
-    req_map = dsv.load_requesters(relay_dir)
-    if qid in req_map and not isinstance(items[qid].get('requester'), dict):
-        r0 = req_map[qid]
-        items[qid]['requester'] = {
-            'tool': r0['tool'],
-            'session_id': r0['session_id'],
-            'label': r0['label'],
-            'recorded_at': r0['recorded_at'],
-        }
+    # 依頼主情報があれば requesters.json から自動引き継ぎ（新規完了世代では最新の担当を同期し、正常未担当なら旧担当を残さない）
+    req_status, req_map, invalid_req_qids = dsv.load_requesters_checked(relay_dir)
+    if req_status in ('ok', 'missing'):
+        if qid in req_map and (new_event or not isinstance(items[qid].get('requester'), dict)):
+            r0 = req_map[qid]
+            req_rec = {
+                'tool': r0['tool'],
+                'session_id': r0['session_id'],
+                'label': r0['label'],
+                'recorded_at': r0['recorded_at'],
+            }
+            if r0.get('assignment_id'):
+                req_rec['assignment_id'] = r0['assignment_id']
+            items[qid]['requester'] = req_rec
+        elif new_event and qid not in req_map and qid not in invalid_req_qids:
+            items[qid].pop('requester', None)
 
     fwd, rev = _apply_transitions(data, before_statuses, now_str)
     _save_ledger(relay_dir, data)
@@ -2513,6 +2519,7 @@ def cmd_repair(args):
                 targets.append(ld)
 
     repaired = 0
+    incomplete = 0
     for ld in targets:
         fpath = ld / 'finish-state.json'
         try:
@@ -2520,7 +2527,23 @@ def cmd_repair(args):
         except (OSError, ValueError) as exc:
             print(f'エラー：{fpath} を読めない（{exc}）', file=sys.stderr)
             return 1
+        if not isinstance(fstate, dict):
+            print(f'エラー：レーン{ld.name} の finish-state.json が不正なため repair できない', file=sys.stderr)
+            incomplete += 1
+            continue
         if fstate.get('done_recorded'):
+            continue
+        steps = fstate.get('steps')
+        dp = fstate.get('done_payload')
+        if (
+            isinstance(steps, dict)
+            and (not steps.get('queue') or ('requester_inherit' in steps and not steps.get('requester_inherit')))
+        ) or not (isinstance(dp, dict) and dp.get('recorded') is True):
+            print(
+                f'エラー：レーン{ld.name} は finish-lane が未完了のため repair できない（ループ再開または finish-lane の再実行で復旧してください）',
+                file=sys.stderr,
+            )
+            incomplete += 1
             continue
         rec_args = argparse.Namespace(
             dir=str(relay_dir),
@@ -2541,6 +2564,8 @@ def cmd_repair(args):
         if (ld / 'phase').is_file() and (ld / 'phase').read_text(encoding='utf-8').strip() == 'finishing':
             (ld / 'phase').write_text('reaped\n', encoding='utf-8')
         repaired += 1
+    if incomplete > 0:
+        return 1
     if repaired == 0:
         print('未記録の finish-state.json はなかった')
     return 0

@@ -367,25 +367,43 @@ def normalize_requester(raw):
     }
 
 
-def load_requesters(relay_dir):
-    """<DIR>/requesters.json を純粋に読み取り {Qnn: normalized_requester} を返す。"""
+def load_requesters_checked(relay_dir):
+    """<DIR>/requesters.json を状態付きで読み取り (status, valid_map, invalid_qids) を返す。
+    status:
+      - 'missing': ファイル未作成（正常に 0 件）
+      - 'ok': 正常読取
+      - 'error': symlink・読取失敗・JSON 破損・形式不正
+    """
     path = Path(relay_dir) / REQUESTERS_FILENAME
-    if not path.is_file() or path.is_symlink():
-        return {}
+    if path.is_symlink():
+        return 'error', {}, set()
+    if not path.exists():
+        return 'missing', {}, set()
+    if not path.is_file():
+        return 'error', {}, set()
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        return {}
+        return 'error', {}, set()
     if not isinstance(raw, dict) or not isinstance(raw.get('items'), dict):
-        return {}
+        return 'error', {}, set()
     out = {}
+    invalid_qids = set()
     for qid, rec in raw['items'].items():
         if not isinstance(qid, str) or not QID_RE.match(qid):
             continue
         norm = normalize_requester(rec)
         if norm:
             out[qid] = norm
-    return out
+        else:
+            invalid_qids.add(qid)
+    return 'ok', out, invalid_qids
+
+
+def load_requesters(relay_dir):
+    """<DIR>/requesters.json を純粋に読み取り {Qnn: normalized_requester} を返す。"""
+    status, out, _ = load_requesters_checked(relay_dir)
+    return out if status == 'ok' else {}
 
 
 def is_checks_cleared(item_rec):

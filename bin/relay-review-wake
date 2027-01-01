@@ -367,18 +367,16 @@ def _inspect_loop_health(proj_dir, stop_view):
     return "STOPPED", "未起動または停止済み", _sha16("STOPPED|not_running")
 
 
-def _inspect_lanes(proj_dir):
-    """レーン状態を走査し (held_map, finishing_unrecorded) を返す。
-    - held_map: {qid: (lane_no, reason, recorded_cid)}
-    - finishing_unrecorded: {qid: pending_cid_or_empty}（phase==finishing で done_recorded 未完了）
-    """
+def _scan_lanes_raw(proj_dir):
+    """レーン状態を 1 回の走査で読み込み (held_map, finishing_unrecorded, pending_inherited) を返す。"""
     lanes_dir = proj_dir / "lanes"
     held = {}
     finishing_unrecorded = {}
+    pending_inherited = {}
     try:
         names = sorted((p.name for p in lanes_dir.iterdir() if p.name.isdigit()), key=int)
     except OSError:
-        return held, finishing_unrecorded
+        return held, finishing_unrecorded, pending_inherited
     for name in names:
         ld = lanes_dir / name
         item = _read_text(ld / "item").strip()
@@ -395,7 +393,31 @@ def _inspect_lanes(proj_dir):
             held[item] = (int(name), why, recorded_cid)
         if phase == "finishing" and not done_recorded:
             finishing_unrecorded[item] = payload_cid
+        if phase not in ("reaped", "held") and isinstance(fstate, dict):
+            steps = fstate.get("steps")
+            if not (isinstance(steps, dict) and steps.get("queue")):
+                entries = fstate.get("inherit_entries")
+                if isinstance(entries, list):
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        qid = str(ent.get("qid") or "").strip()
+                        aid = str(ent.get("assignment_id") or "").strip()
+                        if QID_RE.match(qid) and aid:
+                            pending_inherited.setdefault(qid, set()).add(aid)
+    return held, finishing_unrecorded, pending_inherited
+
+
+def _inspect_lanes(proj_dir):
+    """レーン状態を走査し (held_map, finishing_unrecorded) を返す。
+    - held_map: {qid: (lane_no, reason, recorded_cid)}
+    - finishing_unrecorded: {qid: pending_cid_or_empty}（phase==finishing で done_recorded 未完了）
+    """
+    held, finishing_unrecorded, _ = _scan_lanes_raw(proj_dir)
     return held, finishing_unrecorded
+
+
+_ORIG_INSPECT_LANES = _inspect_lanes
 
 
 def _find_held_lanes(proj_dir):
@@ -445,6 +467,54 @@ def _item_cid(item):
     )
 
 
+def _collect_unowned_items(
+    req_status,
+    req_map,
+    invalid_req_qids,
+    ledger_state,
+    ledger_items,
+    todo_map,
+    running_set,
+    held_map,
+    stopped_map,
+    done_map,
+    view,
+):
+    """持ち主のない「次にやる・実行中・仮完了・公開待ち」の Q 番号一覧を返す（表示専用）。
+    - HOLD と「止めたもの」、完全完了、取り消し、inbox 等の非 Q 項目は対象外。
+    - requesters.json / done-status.json の読取異常や、片方のみに担当がある項目は除外する。
+    """
+    if req_status == "error" or ledger_state not in ("ok", "missing"):
+        return []
+    candidates = set()
+    for q in todo_map:
+        if QID_RE.match(q):
+            candidates.add(q)
+    for q in running_set:
+        if QID_RE.match(q) and q not in done_map:
+            candidates.add(q)
+    if ledger_state == "ok" and isinstance(ledger_items, dict):
+        for q, rec in ledger_items.items():
+            if not QID_RE.match(q) or not isinstance(rec, dict):
+                continue
+            if q in done_map and _is_canceled_done_line(done_map[q]):
+                continue
+            if view.derive_status(rec) in ("provisional", "publish_pending"):
+                candidates.add(q)
+    unowned = []
+    for q in candidates:
+        if q in held_map or q in stopped_map:
+            continue
+        if q in req_map or q in invalid_req_qids:
+            continue
+        if ledger_state == "ok" and isinstance(ledger_items, dict):
+            rec = ledger_items.get(q)
+            if isinstance(rec, dict) and rec.get("requester") is not None:
+                continue
+        unowned.append(q)
+    return sorted(unowned, key=_qid_sort_key)
+
+
 def _scan_once(
     home,
     sid,
@@ -457,9 +527,11 @@ def _scan_once(
     awaiting_mono=None,
     now_mono=None,
     now_epoch=None,
+    unowned_out=None,
 ):
     """全案件を 1 回走査し、(events, watch_items, next_recheck_sec, state_dirty) を返す。
     watch_items: {"active": {proj: [qid]}, "paused": {proj: [qid]}, "awaiting": {proj: [qid]}}
+    unowned_out が辞書で渡された場合、案件ごとの未担当項目（表示専用）を書き込む。
     """
     key = "claude:" + sid
     if awaiting_mono is None:
@@ -468,6 +540,8 @@ def _scan_once(
         now_mono = time.monotonic()
     if now_epoch is None:
         now_epoch = time.time()
+    if isinstance(unowned_out, dict):
+        unowned_out.clear()
 
     proj_dirs = _iter_project_dirs(home)
     events = []
@@ -483,7 +557,10 @@ def _scan_once(
 
     for proj_dir in proj_dirs:
         proj = proj_dir.name
-        req_map = view.load_requesters(proj_dir)
+        if hasattr(view, "load_requesters_checked"):
+            req_status, req_map, invalid_req_qids = view.load_requesters_checked(proj_dir)
+        else:
+            req_status, req_map, invalid_req_qids = "ok", view.load_requesters(proj_dir), set()
         my_qids = sorted(
             (qid for qid, owner in req_map.items() if isinstance(owner, dict) and owner.get("key") == key),
             key=_qid_sort_key,
@@ -498,7 +575,11 @@ def _scan_once(
         ledger_state, ledger, _ = view.load_ledger(proj_dir)
         ledger_items = (ledger.get("items") or {}) if ledger_state == "ok" else {}
         warning = view.decision_warning(ledger) if ledger_state == "ok" else ""
-        held_map, finishing_unrecorded = _inspect_lanes(proj_dir)
+        if _inspect_lanes is _ORIG_INSPECT_LANES:
+            held_map, finishing_unrecorded, pending_inherited = _scan_lanes_raw(proj_dir)
+        else:
+            held_map, finishing_unrecorded = _inspect_lanes(proj_dir)
+            pending_inherited = {}
         todo_lines, done_lines, stopped_lines = queue_view.parse_sections(proj_dir)
         todo_map = {}
         for line in todo_lines:
@@ -516,6 +597,23 @@ def _scan_once(
             if q:
                 done_map[q] = line
         running_set = queue_view.running_items(proj_dir)
+
+        if isinstance(unowned_out, dict):
+            unowned_list = _collect_unowned_items(
+                req_status,
+                req_map,
+                invalid_req_qids,
+                ledger_state,
+                ledger_items,
+                todo_map,
+                running_set,
+                held_map,
+                stopped_map,
+                done_map,
+                view,
+            )
+            if unowned_list:
+                unowned_out[proj] = unowned_list
 
         active_qids = []
         paused_qids = []
@@ -708,6 +806,20 @@ def _scan_once(
                 if changed_prev:
                     _save_prev()
                 active_qids.append(qid)
+                continue
+
+            # requesters.json 先行保存直後〜queue.md 交換前の未公開継承項目は旧完了を誤通知せず新世代を待つ
+            if owner_recorded_at and owner_recorded_at in (pending_inherited.get(qid) or ()):
+                _clear_awaiting()
+                changed_prev = False
+                for old_key in ("stopped_sig", "hold_sig", "missing_record_sig", "done_line_sig", "canceled_sig"):
+                    if prev.pop(old_key, None) is not None:
+                        changed_prev = True
+                if _record_expected_base_cid():
+                    changed_prev = True
+                if changed_prev:
+                    _save_prev()
+                paused_qids.append(qid)
                 continue
 
             # notes.md 等による正規の取り消し（canceled）は残存する旧 CID より優先して取り消し確定する
@@ -959,7 +1071,31 @@ def _format_pending_tail(watch_items):
     return f"見張り中の担当残り（計 {total}件）：{' / '.join(parts)}"
 
 
-def _format_notification(events, watch_items, *, hook_event_name="Stop"):
+def _format_unowned_lines(projects, unowned_by_proj, sid=""):
+    """通知対象案件に持ち主のない項目がある場合、案件ごとに 1 行だけ添え書きを返す。"""
+    if not unowned_by_proj:
+        return []
+    seen = []
+    for proj in projects:
+        if proj and proj not in seen:
+            seen.append(proj)
+    sid_disp = sid or "<session_id>"
+    out = []
+    for proj in seen:
+        qids = unowned_by_proj.get(proj) or []
+        if not qids:
+            continue
+        head = "・".join(qids[:8])
+        more = f" ほか{len(qids) - 8}件" if len(qids) > 8 else ""
+        sample = qids[0]
+        out.append(
+            f"依頼主の記録がない項目（{proj}）：{head}{more}。"
+            f"この会話の続きなら agent-relay {proj} requester set {sample} claude:{sid_disp}"
+        )
+    return out
+
+
+def _format_notification(events, watch_items, *, hook_event_name="Stop", unowned_by_proj=None, sid=""):
     lines = []
     for ev in events:
         kind = ev["kind"]
@@ -1025,6 +1161,8 @@ def _format_notification(events, watch_items, *, hook_event_name="Stop"):
                 f"agent-relay {proj} のループが停止しています（状態：{st}／理由：{reason}）。"
                 f"未完了の担当項目（{p_list}）が進みません。状況を確認してください。"
             )
+    event_projs = [ev.get("project") for ev in events if isinstance(ev, dict) and ev.get("project")]
+    lines.extend(_format_unowned_lines(event_projs, unowned_by_proj, sid=sid))
     tail = _format_pending_tail(watch_items)
     if tail:
         lines.append(tail)
@@ -1033,7 +1171,7 @@ def _format_notification(events, watch_items, *, hook_event_name="Stop"):
     return "\n".join(lines)
 
 
-def _format_timeout_notice(watch_items, seconds, *, hook_event_name="Stop"):
+def _format_timeout_notice(watch_items, seconds, *, hook_event_name="Stop", unowned_by_proj=None, sid=""):
     hrs = seconds / 3600.0
     span = f"約{hrs:.1f}時間" if hrs >= 1.0 else f"{int(seconds)}秒"
     tail = _format_pending_tail(watch_items)
@@ -1043,7 +1181,11 @@ def _format_timeout_notice(watch_items, seconds, *, hook_event_name="Stop"):
         action = "見張りが切れました。短く応答して待機に戻ると自動で張り直されます（必要なら進捗も確認してください）。"
     else:
         action = "見張りが切れました。張り直すため、確認コマンド（agent-relay <案件> done-status 等）を実行してください。"
-    return f"agent-relay の見張りが上限時間（{span}）に達しました。{tail}\n{action}"
+    lines = [f"agent-relay の見張りが上限時間（{span}）に達しました。{tail}"]
+    watch_projs = sorted(_merge_watch_by_proj(watch_items).keys())
+    lines.extend(_format_unowned_lines(watch_projs, unowned_by_proj, sid=sid))
+    lines.append(action)
+    return "\n".join(lines)
 
 
 def _has_any_owned_item(home, sid, view):
@@ -1132,6 +1274,7 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
         deadline = time.monotonic() + max(0.0, float(seconds))
         previous_stamp = None
         last_watch_items = {"active": {}, "paused": {}, "awaiting": {}}
+        last_unowned_by_proj = {}
         had_consistent_scan = False
         awaiting_mono = {}
         next_recheck_sec = None
@@ -1145,11 +1288,13 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
                 consistent = False
                 events = []
                 watch_items = last_watch_items
+                unowned_by_proj = {}
                 dirty = False
                 for _attempt in range(4):
                     stamp_before = _build_stamp(home, _iter_project_dirs(home))
                     cand_state = copy.deepcopy(state)
                     cand_mono = dict(awaiting_mono)
+                    cand_unowned = {}
                     events, watch_items, next_recheck_sec, dirty = _scan_once(
                         home,
                         sid,
@@ -1159,11 +1304,13 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
                         stop_view,
                         record_grace_seconds=record_grace,
                         awaiting_mono=cand_mono,
+                        unowned_out=cand_unowned,
                     )
                     stamp_after = _build_stamp(home, _iter_project_dirs(home))
                     if stamp_after == stamp_before:
                         state = cand_state
                         awaiting_mono = cand_mono
+                        unowned_by_proj = cand_unowned
                         previous_stamp = stamp_after
                         consistent = True
                         had_consistent_scan = True
@@ -1177,11 +1324,18 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
                         continue
                 else:
                     last_watch_items = watch_items
+                    last_unowned_by_proj = unowned_by_proj
                     if dirty:
                         _atomic_write_json(state_path, state)
                     if events:
                         print(
-                            _format_notification(events, watch_items, hook_event_name=hook_event_name),
+                            _format_notification(
+                                events,
+                                watch_items,
+                                hook_event_name=hook_event_name,
+                                unowned_by_proj=unowned_by_proj,
+                                sid=sid,
+                            ),
                             file=sys.stderr,
                         )
                         return 2
@@ -1194,7 +1348,13 @@ def watch_session(home, sid, *, seconds=None, poll_interval=None, record_grace=N
                     not had_consistent_scan and _has_any_owned_item(home, sid, view)
                 ):
                     print(
-                        _format_timeout_notice(last_watch_items, seconds, hook_event_name=hook_event_name),
+                        _format_timeout_notice(
+                            last_watch_items,
+                            seconds,
+                            hook_event_name=hook_event_name,
+                            unowned_by_proj=last_unowned_by_proj,
+                            sid=sid,
+                        ),
                         file=sys.stderr,
                     )
                     return 2
